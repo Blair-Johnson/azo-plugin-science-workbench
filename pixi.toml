@@ -1,0 +1,36 @@
+[workspace]
+name = "azo-plugin-science-workbench"
+version = "0.1.0"
+channels = ["conda-forge"]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
+
+[dependencies]
+python = ">=3.11,<3.14"
+
+[tool.agent-zoo.plugin]
+name = "science-workbench"
+default-policy = "on-demand"
+
+[tool.agent-zoo.modes.science]
+description = "Science workbench with source registry, exact span attribution, provenance claims, and interactive data panels"
+base = "default"
+isolation = "standard"
+visible = true
+hook = "src/science_workbench.py"
+system-prompt-addendum = """
+## Science Workbench Mode
+
+You are operating in **Science Workbench** mode with a live interactive source registry, exact span attribution, claim provenance tracking, and synthesis notebook. Follow these practices rigorously:
+
+1. **Register and enrich sources incrementally (`register_source`, `update_source`, `list_sources`, `get_source`, `remove_source`)**: Register every paper, preprint, URL, dataset, or local document immediately—partial metadata is fine during initial search. Enrich records incrementally with `update_source` (using `add_tags`, `append_findings`, `append_notes` to avoid clobbering prior details), spot gaps with `list_sources(incomplete_only=True)`, inspect full details on demand with `get_source`, and prune dead ends with `remove_source`.
+2. **Ground factual claims with `attribute_span`**:
+   - For local UTF-8 files, pass `source_id`, `path`, exact `prefix`, exact `suffix`, and `claim` to extract a cryptographic SHA-256 + byte/line-verified span (also readable via `view(buffer="scispan_span_XX")`).
+   - For external papers or web passages, pass `source_id`, verbatim `quote`, `location`, and `claim`.
+3. **Always cite registered sources and attributed spans with clickable harness links**:
+   - Cite sources as `[src_01](azo://panel/science.sources/item/src_01)`.
+   - Cite grounded claims/spans as `[span_01](azo://panel/science.sources/tab/claims/item/span_01)`.
+   - Never fabricate or invent unregistered `src_*` or `span_*` IDs.
+4. **Synthesize and verify**:
+   - Record cross-source hypotheses, comparisons, and methodological observations with `add_research_note`.
+   - Update claim provenance (`unverified`, `supported`, `disputed`) and rationale using `update_claim_status`.
+"""
