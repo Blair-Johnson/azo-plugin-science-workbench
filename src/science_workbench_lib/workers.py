@@ -1,0 +1,1724 @@
+"""Visible worker RLM orchestration for Science Workbench.
+
+Covers three workflows:
+1. ``verify_source`` -> spawns a visible ``science-verifier`` RLM session to perform
+   multi-source independent metadata verification + abstract/full-text acquisition,
+   supporting honest incomplete/failure outcomes (``partial``, ``unverifiable``, ``conflict``, ``failed``).
+2. ``ask_source`` -> spawns a visible ``science-reader`` RLM session (NO grep/glob/tree/terminal)
+   with the paper's ENTIRE unabbreviated full text in context, supporting batched questions,
+   fresh-by-default sessions, and optional ``resume_last=True`` when text SHA-256 is unchanged.
+3. Interactive ``ask`` jump-in (panel ``a`` key / ``/sources ask``) -> spawns a live interactive
+   ``science-reader`` session loaded with the paper's full text and emits ``attach_session``
+   so the user jumps straight into chatting with the paper.
+
+Also implements ``ScienceJobHandler`` with full restart/reload durability
+(``SessionReady(restored=True)`` / ``SessionRestored`` -> ``ObserveSession`` -> ``AdoptSession``
+and ``persistence_fingerprint(state)``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import json
+import re
+from typing import Any
+
+from agent_utils.core.events import (
+    Event,
+    IoCompleted,
+    IoFailed,
+    IoProgress,
+    RenderRequested,
+    SessionRestored,
+    TimerFired,
+)
+from agent_utils.core.io import StartTimer
+from agent_utils.core.pipeline import EmitFn
+from agent_utils.core.state import State
+from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+from agent_utils.core.tool import Tool
+from agent_utils.features.interrupts import InterruptQueued
+from agent_zoo.core.config_helpers import llm_models_mapping, merged_named_profiles
+from agent_zoo.core.feature_state import inherited_session_spec_kwargs, session_state
+from agent_zoo.core.profiles import enabled_profile_keys, resolve_agent_profile
+from agent_zoo.durability import session_cwd
+from agent_zoo.events import (
+    AdoptSession,
+    CheckpointRequested,
+    ConfigureSessionLifecycle,
+    EmitNotice,
+    ExternalSessionExited,
+    ObserveSession,
+    PublishView,
+    SessionArtifact,
+    SessionObservation,
+    SessionProgress,
+    SessionReady,
+    SessionSource,
+    SessionSpawnResult,
+    SessionSpec,
+    ShutdownRequested,
+    SpawnSession,
+)
+from agent_zoo.features.rlm.models import extract_result_doc
+from agent_zoo.features.ui_panels import notify_panel
+
+from science_workbench_lib.config import format_local_tools_guidance
+from science_workbench_lib.corpus_driver import (
+    IngestFileToCorpusRequest,
+    SaveCorpusBlobRequest,
+)
+from science_workbench_lib.panels import publish_active_panels
+from science_workbench_lib.state import (
+    PANEL_SOURCES_ID,
+    allocate_job_id,
+    append_verification_log,
+    compute_access_tier,
+    count_lines,
+    effective_corpus_key,
+    get_source_tracked_text,
+    normalize_source_record_inplace,
+    ref_abstract_buffer_id,
+    ref_buffer_id,
+    ref_fulltext_buffer_id,
+    revalidate_source_spans,
+    set_source_buffer_metadata,
+    sha256_text,
+    utc_now_iso,
+    validate_verification_status,
+    workbench_config,
+    workbench_runtime,
+    workbench_state,
+)
+
+MODE_VERIFIER = "science-verifier"
+MODE_READER = "science-reader"
+
+TAG_VERIFY_SPAWN = "science_verify_spawn"
+TAG_ASK_SPAWN = "science_ask_spawn"
+TAG_INTERACTIVE_SPAWN = "science_interactive_spawn"
+TAG_JOB_ADOPT = "science_job_adopt"
+TAG_JOB_OBSERVE = "science_job_observe"
+TAG_JOB_REOBSERVE_TIMER = "science_job_reobserve_timer"
+TAG_JOB_LIFECYCLE = "science_job_lifecycle"
+TAG_VERIFY_FILE_INGEST = "science_verify_file_ingest"
+TAG_VERIFY_BLOB_SAVE = "science_verify_blob_save"
+
+_SCIENCE_JOB_TAGS = frozenset(
+    {
+        TAG_VERIFY_SPAWN,
+        TAG_ASK_SPAWN,
+        TAG_INTERACTIVE_SPAWN,
+        TAG_JOB_ADOPT,
+        TAG_JOB_OBSERVE,
+        TAG_JOB_REOBSERVE_TIMER,
+        TAG_JOB_LIFECYCLE,
+    }
+)
+_RECONCILE_HOLD = "science_worker_reconcile"
+MAX_REOBSERVE_RETRIES = 6
+REOBSERVE_DELAY_S = 0.5
+MAX_TERMINAL_JOBS = 25
+MAX_INLINE_ANSWER_CHARS = 6000
+
+
+def _clean_inline(text: str) -> str:
+    return " ".join(str(text or "").strip().split())
+
+
+_NON_AUTHOR_WORDS = frozenset(
+    {
+        "anonymous",
+        "anon",
+        "unknown",
+        "authors",
+        "author",
+        "various",
+        "submitted",
+        "submission",
+        "double-blind",
+        "blind",
+        "tbd",
+        "n/a",
+        "none",
+        "et",
+        "al",
+    }
+)
+
+
+def _extract_first_surname(authors: str) -> tuple[str, bool]:
+    """Extract a clean surname from ``authors``; returns ``(surname, has_multiple)`` or ``("", False)``."""
+    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(authors or "")).strip()
+    if not raw:
+        return "", False
+    has_et_al = bool(re.search(r"\bet\s+al\.?\b", raw, re.IGNORECASE))
+    cleaned = re.sub(r"\bet\s+al\.?", "", raw, flags=re.IGNORECASE).strip(" ,;.")
+    parts = [p.strip() for p in re.split(r"[,;&]|\band\b", cleaned) if p.strip()]
+    if not parts:
+        return "", False
+    first = parts[0]
+    tokens = [re.sub(r"^[^A-Za-z]+|[^A-Za-z'\-]+$", "", tok) for tok in first.split()]
+    tokens = [tok for tok in tokens if tok]
+    if not tokens:
+        return "", False
+    surname = tokens[-1]
+    if surname.lower() in _NON_AUTHOR_WORDS or len(surname) < 2:
+        return "", False
+    has_multi = has_et_al or len(parts) > 1
+    return surname, has_multi
+
+
+def _short_source_label(src: Mapping[str, Any]) -> str:
+    sid = str(src.get("id") or "src")
+    year = src.get("year")
+    title = _clean_inline(str(src.get("title") or ""))
+    surname, has_multi = _extract_first_surname(str(src.get("authors") or ""))
+    if surname:
+        author_bit = f"{surname} et al." if has_multi else surname
+        return f"{sid} {author_bit} ({year})" if year else f"{sid} {author_bit}"
+    if title:
+        short = title[:32].rstrip() + ("…" if len(title) > 32 else "")
+        return f"{sid} {short} ({year})" if year else f"{sid} {short}"
+    return sid
+
+
+def _worker_session_id(prefix: str, *, parent_sid: str, job_id: str, source_id: str) -> str:
+    """Build a compact, globally distinct session ID (avoids truncated-prefix collisions in /attach)."""
+    digest = sha256_text(f"{parent_sid}:{job_id}:{source_id}:{utc_now_iso()}")[:8]
+    return f"{prefix}_{digest}"
+
+
+def _state_root_str(state: State) -> str:
+    cfg = getattr(state, "config", None)
+    if isinstance(cfg, Mapping):
+        for key in ("state_root", "store_root"):
+            val = str(cfg.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _project_name(state: State) -> str:
+    try:
+        return str(session_state(state).project_name or "default").strip() or "default"
+    except Exception:
+        return "default"
+
+
+def _queue_interrupt(state: State, emit: EmitFn, text: str) -> None:
+    pending = getattr(state, "pending_interrupts", None)
+    if not isinstance(pending, list):
+        pending = []
+        setattr(state, "pending_interrupts", pending)
+    pending.append(text)
+    emit(InterruptQueued(source="science_workbench"))
+
+
+def _prune_terminal_jobs(jobs: dict[str, dict[str, Any]]) -> None:
+    terminal = [
+        (jid, rec)
+        for jid, rec in jobs.items()
+        if str(rec.get("status") or "") in {"completed", "failed", "orphaned", "cancelled"}
+    ]
+    if len(terminal) <= MAX_TERMINAL_JOBS:
+        return
+    terminal.sort(key=lambda pair: str(pair[1].get("finished_at") or pair[1].get("created_at") or ""))
+    for jid, _ in terminal[: len(terminal) - MAX_TERMINAL_JOBS]:
+        jobs.pop(jid, None)
+
+
+def resolve_science_role_profile(
+    state: State,
+    role: str,
+    *,
+    override_profile: str = "",
+) -> tuple[str, str, str]:
+    """Resolve ``(model_name, extra_system_prompt, profile_label)`` for a worker role.
+
+    Accepts either a named Agent Zoo profile OR a direct LLM model key configured in
+    ``science-workbench/config.yaml`` (or passed explicitly via tool ``profile`` argument).
+    Empty string inherits the active session model.
+    """
+    cfg = workbench_config(state)
+    state_cfg = getattr(state, "config", None)
+    zoo_cfg: Mapping[str, Any] = state_cfg if isinstance(state_cfg, Mapping) else {}
+    llm_cfg = zoo_cfg.get("llm") if isinstance(zoo_cfg.get("llm"), Mapping) else {}
+    active_model = str(
+        getattr(state, "active_model", "") or llm_cfg.get("default") or ""
+    ).strip()
+
+    configured = str(getattr(cfg.profiles, role, "") or "").strip()
+    requested = str(override_profile or "").strip() or configured
+    if not requested:
+        return active_model, "", "inherit"
+
+    raw_profiles, _ = merged_named_profiles(zoo_cfg)
+    llm_registry = llm_models_mapping(zoo_cfg)
+
+    if requested in raw_profiles:
+        resolved = resolve_agent_profile(
+            zoo_cfg,
+            requested,
+            fallback_model=active_model,
+            strict=False,
+        )
+        return resolved.llm or active_model, resolved.system_prompt, resolved.key
+
+    if requested in llm_registry:
+        return requested, "", requested
+
+    if raw_profiles or llm_registry:
+        enabled = enabled_profile_keys(zoo_cfg, require_llm_registry=False)
+        models = sorted(llm_registry.keys())[:10]
+        hints: list[str] = []
+        if enabled:
+            hints.append(f"profiles: {', '.join(enabled)}")
+        if models:
+            hints.append(f"models: {', '.join(models)}")
+        hint_str = f" Available {', '.join(hints)}." if hints else ""
+        raise ValueError(f"Unknown profile or model {requested!r} for role {role!r}.{hint_str}")
+
+    return requested, "", requested
+
+
+# ---------------------------------------------------------------------------
+# Prompt Builders
+# ---------------------------------------------------------------------------
+
+
+def _build_verifier_prompt(
+    src: Mapping[str, Any],
+    *,
+    notes: str,
+    local_tools_block: str,
+) -> str:
+    sid = str(src["id"])
+    meta_lines = [
+        f"- **Source ID:** `{sid}`",
+        f"- **Title:** {src.get('title') or '(missing)'}",
+        f"- **Authors:** {src.get('authors') or '(missing)'}",
+        f"- **Year:** {src.get('year') if src.get('year') is not None else '(missing)'}",
+        f"- **Venue:** {src.get('venue') or '(missing)'}",
+        f"- **DOI:** {src.get('doi') or '(missing)'}",
+        f"- **URL:** {src.get('url') or '(missing)'}",
+        f"- **Local path:** {src.get('local_path') or '(none)'}",
+        f"- **Current verification_status:** {src.get('verification_status', 'unverified')}",
+        f"- **Current access_tier:** {src.get('access_tier', 'none')}",
+    ]
+    abstract = str(src.get("abstract") or "").strip()
+    if abstract:
+        preview = abstract if len(abstract) <= 1000 else abstract[:1000].rstrip() + "…"
+        meta_lines.append(f"- **Current abstract:** {preview}")
+
+    notes_section = f"\n### Focus Notes from Main Researcher\n{notes.strip()}\n" if notes.strip() else ""
+
+    return f"""\
+## Reference Due-Diligence & Full-Text Acquisition Task
+
+Verify the bibliographic metadata and acquire the best publicly available abstract and full text for `{sid}`.
+
+### Current Record
+{chr(10).join(meta_lines)}
+{notes_section}
+{local_tools_block}
+
+### Rigor & Honesty Rules
+1. **Multi-point independent verification**: Cross-check canonical metadata (exact title, full author list, publication year, venue, DOI, canonical URL) across **at least two independent authoritative sources** (e.g., Crossref, Semantic Scholar, OpenAlex, arXiv, PubMed/PMC, ACL Anthology, IEEE/ACM/publisher landing pages, DBLP).
+2. **Acquire best available text**:
+   - Prefer official HTML, XML/JATS, or LaTeX source when available.
+   - Otherwise download the official PDF (or use `local_path` if provided) and extract clean UTF-8 text/Markdown using the local extraction tools above.
+   - Verify that the acquired full text / abstract ACTUALLY belongs to the canonical paper (same title, authors, year — catch wrong PDFs, errata, or title collisions!).
+3. **Be strictly honest about gaps or failures**:
+   - Set `"verification_status"` to:
+     - `"verified"`: canonical metadata confirmed across >=2 independent sources AND any acquired text matches the paper. (If the paper is paywalled so only the abstract could be obtained, you may still mark `"verified"` with `"access_tier": "abstract_only"` ONLY if metadata + abstract are solidly confirmed, and explain why full text was unavailable in `"reason"`.)
+     - `"partial"`: only 1 source found, or minor metadata fields remain uncertain, or text extraction was incomplete.
+     - `"unverifiable"`: paper could not be reliably located/confirmed in public sources.
+     - `"conflict"`: independent sources disagree materially, OR the provided `local_path`/URL does not match the claimed citation.
+   - **Never fabricate DOIs, venues, authors, abstracts, or full text.**
+
+### Required Output Contract (`finish_rlm`)
+Create a local buffer containing ONLY valid JSON for `verification_report`:
+```json
+{{
+  "verification_status": "verified | partial | unverifiable | conflict",
+  "access_tier": "full_text | abstract_only | none",
+  "source_format": "markdown | text | html | latex | pdf_extracted | ocr_markdown",
+  "canonical_metadata": {{
+    "title": "",
+    "authors": "",
+    "year": null,
+    "venue": "",
+    "doi": "",
+    "url": "",
+    "local_path": "",
+    "citations": null
+  }},
+  "sources_consulted": ["https://..."],
+  "content_matches_metadata": true,
+  "reason": "Concise, honest summary of verification evidence, discrepancies, or access limits.",
+  "fulltext_path": "",
+  "abstract_text": ""
+}}
+```
+- **Delivering full text**: Either place the full unabbreviated UTF-8 text/Markdown in a local buffer mapped to `"acquired_fulltext"` in `finish_rlm(outputs=...)`, OR write it to a local UTF-8 text/Markdown file and put its path in `"fulltext_path"` (prefer `"fulltext_path"` for very large papers, or `"acquired_fulltext"` buffer for moderate papers).
+- **Delivering abstract**: Put the clean verbatim abstract in `"abstract_text"` inside `verification_report` (or map a local buffer to `"acquired_abstract"`).
+- Call `finish_rlm(outputs={{...}}, summary=...)` mapping your JSON report buffer to `"verification_report"` (plus optional `"acquired_abstract"` / `"acquired_fulltext"` buffers).
+"""
+
+
+def _build_reader_header(
+    src: Mapping[str, Any],
+    *,
+    buffer_kind: str,
+    text_chars: int,
+    text_lines: int,
+) -> str:
+    sid = str(src["id"])
+    tier_note = (
+        "FULL UNABBREVIATED TEXT"
+        if buffer_kind == "fulltext"
+        else "ABSTRACT ONLY (full text not yet acquired — state clearly whenever a question requires full-text details not present in the abstract)"
+    )
+    parts = [
+        f"## Source Context: `{sid}` — {src.get('title') or '(untitled)'}",
+        f"- **Authors:** {src.get('authors') or '(unknown)'}",
+        f"- **Year / Venue:** {src.get('year') or 'n.d.'} · {src.get('venue') or '(unspecified)'}",
+    ]
+    if src.get("doi"):
+        parts.append(f"- **DOI:** {src['doi']}")
+    if src.get("url"):
+        parts.append(f"- **URL:** {src['url']}")
+    parts.append(f"- **Verification:** {src.get('verification_status', 'unverified')} | **Material:** {tier_note} ({text_chars:,} chars, {text_lines:,} lines)")
+    return "\n".join(parts)
+
+
+def _build_ask_prompt(
+    src: Mapping[str, Any],
+    questions: Sequence[str],
+    *,
+    buffer_kind: str,
+    text: str,
+    inline_text: bool,
+    is_resume: bool,
+) -> str:
+    q_lines = "\n".join(f"{idx}. {q}" for idx, q in enumerate(questions, start=1))
+    sid = str(src["id"])
+    instructions = (
+        "### Answering Requirements\n"
+        "- Answer EVERY numbered question thoroughly, precisely, and grounded strictly in the provided text.\n"
+        "- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n"
+        "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor regex spans via `attribute_span`.\n"
+        "- If the text does NOT state the answer to a question, explicitly say **\"Not stated in the provided text.\"** — never speculate or fill in from outside memory.\n"
+        "- Write your complete structured answers into a local scratch buffer and call `finish_rlm(outputs={local_buf: \"answers\"}, summary=...)` with a crisp 2-4 sentence summary."
+    )
+
+    if is_resume:
+        return (
+            f"## Follow-Up Questions on `{sid}`\n\n"
+            f"Using the full text already loaded in this session, answer these follow-up question(s):\n\n"
+            f"{q_lines}\n\n"
+            f"{instructions}"
+        )
+
+    header = _build_reader_header(
+        src,
+        buffer_kind=buffer_kind,
+        text_chars=len(text),
+        text_lines=count_lines(text),
+    )
+
+    if inline_text:
+        return (
+            f"{header}\n\n"
+            f"### Questions to Answer ({len(questions)})\n{q_lines}\n\n"
+            f"{instructions}\n\n"
+            f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
+            f"<<<BEGIN_SOURCE_TEXT>>>\n"
+            f"{text}\n"
+            f"<<<END_SOURCE_TEXT>>>"
+        )
+
+    return (
+        f"{header}\n\n"
+        f"The complete unabbreviated text ({len(text):,} chars, {count_lines(text):,} lines) is attached as "
+        f"a local input buffer with path `input://source_text`.\n"
+        f"**Mandatory full-coverage reading:** Call `list_buffers()` to get the buffer ID for `input://source_text`, "
+        f"then read the ENTIRE buffer sequentially from line 1 to the final line using `view(buffer=<id>, ...)` "
+        f"before finalizing your answers. Do NOT skip sections.\n\n"
+        f"### Questions to Answer ({len(questions)})\n{q_lines}\n\n"
+        f"{instructions}"
+    )
+
+
+def _build_interactive_reader_system_message(
+    src: Mapping[str, Any],
+    *,
+    buffer_kind: str,
+    text: str,
+    inline_text: bool,
+    extra_prompt: str = "",
+) -> str:
+    sid = str(src["id"])
+    header = _build_reader_header(
+        src,
+        buffer_kind=buffer_kind,
+        text_chars=len(text),
+        text_lines=count_lines(text),
+    )
+    parts = [
+        "## Interactive Paper Interrogation Session",
+        "You are in a live **interactive** `science-reader` session with a human researcher.",
+        "- Answer the user's questions directly in normal conversation grounded strictly in the paper text below.",
+        "- Cite exact numbers, equations, tables, section headers, and short verbatim quotes; clearly state when something is not reported in the paper.",
+    ]
+    if extra_prompt.strip():
+        parts.append(extra_prompt.strip())
+    parts.append(header)
+    if inline_text:
+        parts.append(
+            f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
+            f"<<<BEGIN_SOURCE_TEXT>>>\n{text}\n<<<END_SOURCE_TEXT>>>"
+        )
+    else:
+        parts.append(
+            f"The complete unabbreviated text ({len(text):,} chars, {count_lines(text):,} lines) is attached as "
+            f"a local input buffer with path `input://source_text`. Call `list_buffers()` to find its buffer ID "
+            f"and read it thoroughly with `view(buffer=<id>, ...)` to answer the user's questions."
+        )
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Launch Helpers (used by Tools, Panel Actions, and Slash Commands)
+# ---------------------------------------------------------------------------
+
+
+def launch_verify_source(
+    state: State,
+    source_id: str,
+    *,
+    notes: str = "",
+    profile: str = "",
+) -> tuple[bool, str]:
+    """Dispatch a visible ``science-verifier`` RLM session for ``source_id``."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    sid = str(source_id or "").strip()
+    src = durable.sources.get(sid)
+    if src is None:
+        return False, f"Unknown source_id {sid!r}."
+
+    # Avoid duplicate concurrent verification for the same source.
+    for existing in durable.active_jobs.values():
+        if (
+            existing.get("job_type") == "verify"
+            and existing.get("source_id") == sid
+            and existing.get("status") in {"spawning", "running"}
+        ):
+            csid = existing.get("child_session_id") or existing.get("job_id")
+            return False, f"Verification is already running for {sid} (session {csid})."
+
+    try:
+        model_name, extra_prompt, profile_label = resolve_science_role_profile(
+            state,
+            "verifier",
+            override_profile=profile,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    job_id = allocate_job_id(durable, "sciver")
+    parent_sid = str(session_state(state).session_id or "")
+    child_sid = _worker_session_id("rlm", parent_sid=parent_sid, job_id=job_id, source_id=sid)
+    short_label = _short_source_label(src)
+    title = f"verify: {short_label}"
+    inherited = inherited_session_spec_kwargs(state)
+
+    local_tools_block = format_local_tools_guidance(cfg, config_path=rt.config_path)
+    prompt = _build_verifier_prompt(src, notes=notes, local_tools_block=local_tools_block)
+
+    prior_status = str(src.get("verification_status") or "unverified")
+    src["verification_status"] = "verifying"
+    src["status"] = "verifying"
+    append_verification_log(
+        src,
+        status="verifying",
+        actor="science-verifier",
+        reason=f"Dispatched verification worker {child_sid}" + (f" ({notes.strip()[:80]})" if notes.strip() else ""),
+    )
+
+    spawn_req = SpawnSession(
+        session_id=child_sid,
+        source=SessionSource(kind="fresh"),
+        spec=SessionSpec(
+            **inherited,
+            kind="rlm",
+            pipeline_key=MODE_VERIFIER,
+            model=model_name,
+            parent_session_id=parent_sid,
+            title=title,
+            startup_system_message=extra_prompt,
+            first_user_message=prompt,
+        ),
+        watch=True,
+        result_key=job_id,
+        expected_outputs=(),
+        launch_metadata={
+            "science_job_id": job_id,
+            "science_job_type": "verify",
+            "source_id": sid,
+            "profile": profile_label,
+        },
+    )
+    op_id = state.io.submit(spawn_req, tag=TAG_VERIFY_SPAWN, meta={"job_id": job_id, "source_id": sid})
+    durable.active_jobs[job_id] = {
+        "job_id": job_id,
+        "job_type": "verify",
+        "source_id": sid,
+        "prior_status": prior_status,
+        "child_session_id": child_sid,
+        "instance_id": "",
+        "title": title,
+        "profile": profile_label,
+        "model_name": model_name,
+        "status": "spawning",
+        "created_at": utc_now_iso(),
+        "finished_at": "",
+        "summary": "",
+        "error": "",
+    }
+    rt.job_ops[op_id] = job_id
+    state.dirty = True
+    publish_active_panels(state)
+    return (
+        True,
+        f"Dispatched verifier for [{sid}] ({short_label}) — verification results will arrive on completion.",
+    )
+
+
+def launch_ask_source(
+    state: State,
+    source_id: str,
+    questions: str | Sequence[str],
+    *,
+    allow_abstract_only: bool = False,
+    resume_last: bool = False,
+    profile: str = "",
+) -> tuple[bool, str]:
+    """Dispatch a visible ``science-reader`` RLM session to answer 1..N questions on full text."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    sid = str(source_id or "").strip()
+    src = durable.sources.get(sid)
+    if src is None:
+        return False, f"Unknown source_id {sid!r}."
+
+    if isinstance(questions, str):
+        q_list = [questions.strip()] if questions.strip() else []
+    elif isinstance(questions, Sequence):
+        q_list = [str(q).strip() for q in questions if str(q).strip()]
+    else:
+        q_list = []
+
+    if not q_list:
+        return False, "questions must include at least one non-empty question."
+    max_q = cfg.limits.max_batch_questions
+    if len(q_list) > max_q:
+        return False, f"Too many questions ({len(q_list)}); maximum per ask_source batch is {max_q}."
+
+    fulltext = get_source_tracked_text(durable, rt, sid, "fulltext")
+    abstract = get_source_tracked_text(durable, rt, sid, "abstract")
+    if fulltext and fulltext.strip():
+        buffer_kind = "fulltext"
+        text = fulltext
+    elif allow_abstract_only and abstract and abstract.strip():
+        buffer_kind = "abstract"
+        text = abstract
+    else:
+        has_abs = bool(abstract and abstract.strip())
+        if has_abs:
+            return (
+                False,
+                f"{sid} only has an abstract tracked (access_tier=abstract_only); full text is required by default. "
+                f"Run verify_source({sid!r}) or set_source_text({sid!r}, kind='fulltext', ...) first, "
+                "or pass allow_abstract_only=True only for abstract-level screening.",
+            )
+        return (
+            False,
+            f"{sid} has no tracked full text or abstract (access_tier=none). "
+            f"Acquire text via verify_source({sid!r}) or set_source_text({sid!r}, ...) first.",
+        )
+
+    try:
+        model_name, extra_prompt, profile_label = resolve_science_role_profile(
+            state,
+            "reader",
+            override_profile=profile,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    text_sha = sha256_text(text)
+    resumed_note = ""
+    resume_sid = ""
+    if resume_last:
+        last_sid = str(src.get("last_reader_session_id") or "").strip()
+        last_sha = str(src.get("last_reader_text_sha256") or "").strip()
+        last_buf = str(src.get("last_reader_buffer") or "").strip()
+        if last_sid and last_sha == text_sha and last_buf == buffer_kind:
+            resume_sid = last_sid
+        elif last_sid and last_sha != text_sha:
+            resumed_note = " (source text changed since last reader session; started fresh session)"
+        else:
+            resumed_note = " (no prior reader session for this source; started fresh session)"
+
+    job_id = allocate_job_id(durable, "sciask")
+    parent_sid = str(session_state(state).session_id or "")
+    child_sid = resume_sid or _worker_session_id("rlm", parent_sid=parent_sid, job_id=job_id, source_id=sid)
+    is_resume = bool(resume_sid)
+    short_label = _short_source_label(src)
+    title = f"ask: {short_label}"
+    inherited = inherited_session_spec_kwargs(state)
+
+    inline_text = len(text) <= cfg.limits.max_reader_inline_chars
+    prompt = _build_ask_prompt(
+        src,
+        q_list,
+        buffer_kind=buffer_kind,
+        text=text,
+        inline_text=inline_text,
+        is_resume=is_resume,
+    )
+    inputs: tuple[SessionArtifact, ...] = ()
+    if not is_resume and not inline_text:
+        inputs = (
+            SessionArtifact(
+                name="source_text",
+                data=text,
+                kind="buffer",
+                metadata={"source_id": sid, "buffer_kind": buffer_kind, "sha256": text_sha},
+            ),
+        )
+
+    spawn_req = SpawnSession(
+        session_id=child_sid,
+        source=(
+            SessionSource(kind="resume", session_id=resume_sid)
+            if is_resume
+            else SessionSource(kind="fresh")
+        ),
+        spec=SessionSpec(
+            **inherited,
+            kind="rlm",
+            pipeline_key=MODE_READER,
+            model=model_name,
+            parent_session_id=parent_sid,
+            title=title,
+            startup_system_message="" if is_resume else extra_prompt,
+            first_user_message=prompt,
+        ),
+        watch=True,
+        result_key=job_id,
+        inputs=inputs,
+        expected_outputs=("answers",),
+        launch_metadata={
+            "science_job_id": job_id,
+            "science_job_type": "ask",
+            "source_id": sid,
+            "buffer_kind": buffer_kind,
+            "question_count": len(q_list),
+            "resumed": is_resume,
+            "profile": profile_label,
+        },
+    )
+    op_id = state.io.submit(spawn_req, tag=TAG_ASK_SPAWN, meta={"job_id": job_id, "source_id": sid})
+    durable.active_jobs[job_id] = {
+        "job_id": job_id,
+        "job_type": "ask",
+        "source_id": sid,
+        "child_session_id": child_sid,
+        "instance_id": "",
+        "title": title,
+        "profile": profile_label,
+        "model_name": model_name,
+        "buffer_kind": buffer_kind,
+        "text_sha256": text_sha,
+        "questions": list(q_list),
+        "resumed": is_resume,
+        "status": "spawning",
+        "created_at": utc_now_iso(),
+        "finished_at": "",
+        "summary": "",
+        "error": "",
+    }
+    rt.job_ops[op_id] = job_id
+    state.dirty = True
+    q_noun = "question" if len(q_list) == 1 else "questions"
+    mode_tag = "resumed" if is_resume else "fresh"
+    return (
+        True,
+        f"Dispatched reader for [{sid}] ({len(q_list)} {q_noun}, {buffer_kind}, {mode_tag}){resumed_note} — "
+        "answers will arrive on completion.",
+    )
+
+
+def launch_interactive_source_reader(
+    state: State,
+    source_id: str,
+    *,
+    profile: str = "",
+) -> tuple[bool, str]:
+    """Spawn a live interactive ``science-reader`` session for the user and attach once ready."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    sid = str(source_id or "").strip()
+    src = durable.sources.get(sid)
+    if src is None:
+        return False, f"Unknown source_id {sid!r}."
+
+    fulltext = get_source_tracked_text(durable, rt, sid, "fulltext")
+    abstract = get_source_tracked_text(durable, rt, sid, "abstract")
+    if fulltext and fulltext.strip():
+        buffer_kind = "fulltext"
+        text = fulltext
+    elif abstract and abstract.strip():
+        buffer_kind = "abstract"
+        text = abstract
+    else:
+        return (
+            False,
+            f"{sid} has no tracked full text or abstract yet. Press [v] to verify & acquire text first.",
+        )
+
+    try:
+        model_name, extra_prompt, profile_label = resolve_science_role_profile(
+            state,
+            "interactive_reader",
+            override_profile=profile,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    job_id = allocate_job_id(durable, "sciint")
+    parent_sid = str(session_state(state).session_id or "")
+    child_sid = _worker_session_id("ask", parent_sid=parent_sid, job_id=job_id, source_id=sid)
+    short_label = _short_source_label(src)
+    title = f"ask: {short_label}"
+    inherited = inherited_session_spec_kwargs(state)
+
+    inline_text = len(text) <= cfg.limits.max_reader_inline_chars
+    sys_msg = _build_interactive_reader_system_message(
+        src,
+        buffer_kind=buffer_kind,
+        text=text,
+        inline_text=inline_text,
+        extra_prompt=extra_prompt,
+    )
+    inputs: tuple[SessionArtifact, ...] = ()
+    if not inline_text:
+        inputs = (
+            SessionArtifact(
+                name="source_text",
+                data=text,
+                kind="buffer",
+                metadata={"source_id": sid, "buffer_kind": buffer_kind, "sha256": sha256_text(text)},
+            ),
+        )
+
+    spawn_req = SpawnSession(
+        session_id=child_sid,
+        source=SessionSource(kind="fresh"),
+        spec=SessionSpec(
+            **inherited,
+            kind="default",
+            pipeline_key=MODE_READER,
+            model=model_name,
+            parent_session_id=parent_sid,
+            title=title,
+            startup_system_message=sys_msg,
+            first_user_message="",
+        ),
+        wait_ready=True,
+        ready_timeout_s=30.0,
+        watch=False,
+        result_key="",
+        inputs=inputs,
+        launch_metadata={
+            "science_job_id": job_id,
+            "science_job_type": "interactive_reader",
+            "source_id": sid,
+            "buffer_kind": buffer_kind,
+            "profile": profile_label,
+        },
+    )
+    op_id = state.io.submit(spawn_req, tag=TAG_INTERACTIVE_SPAWN, meta={"job_id": job_id, "source_id": sid})
+    durable.active_jobs[job_id] = {
+        "job_id": job_id,
+        "job_type": "interactive_reader",
+        "source_id": sid,
+        "child_session_id": child_sid,
+        "instance_id": "",
+        "title": title,
+        "profile": profile_label,
+        "model_name": model_name,
+        "buffer_kind": buffer_kind,
+        "status": "spawning",
+        "created_at": utc_now_iso(),
+        "finished_at": "",
+        "summary": "",
+        "error": "",
+    }
+    rt.job_ops[op_id] = job_id
+    tier_note = "full text" if buffer_kind == "fulltext" else "abstract only"
+    return True, f"Launching interactive reader for {sid} ({tier_note})..."
+
+
+# ---------------------------------------------------------------------------
+# Verifier JSON Parsing & Ingestion Helpers
+# ---------------------------------------------------------------------------
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Empty verification_report output.")
+    # Strip optional markdown code fences around JSON.
+    fence_match = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("verification_report must be a JSON object.")
+    return parsed
+
+
+def _apply_verifier_report(
+    state: State,
+    job: dict[str, Any],
+    outputs: Mapping[str, str],
+    summary: str,
+    emit: EmitFn,
+) -> None:
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    sid = str(job.get("source_id") or "")
+    src = durable.sources.get(sid)
+    if src is None:
+        _queue_interrupt(state, emit, f"[Science verification complete: {sid}] Source was removed before completion.")
+        return
+
+    raw_report = str(outputs.get("verification_report") or "").strip()
+    if not raw_report:
+        # Try single returned buffer fallback if the verifier named it slightly differently.
+        for key, val in outputs.items():
+            if "report" in key.lower() or "verif" in key.lower():
+                raw_report = str(val).strip()
+                break
+
+    if not raw_report:
+        src["verification_status"] = "failed"
+        src["status"] = "failed"
+        src["verification_summary"] = "Verification worker completed without returning verification_report."
+        append_verification_log(
+            src,
+            status="failed",
+            actor="science-verifier",
+            reason="Worker exited without required verification_report JSON buffer.",
+        )
+        publish_active_panels(state)
+        _queue_interrupt(
+            state,
+            emit,
+            f"[Science verification failed: {sid}] Worker did not return verification_report JSON. "
+            f"Summary: {_clean_inline(summary) or '(none)'}",
+        )
+        return
+
+    try:
+        report = _extract_json_object(raw_report)
+    except Exception as exc:
+        src["verification_status"] = "failed"
+        src["status"] = "failed"
+        src["verification_summary"] = f"Malformed verification_report JSON: {exc}"
+        append_verification_log(
+            src,
+            status="failed",
+            actor="science-verifier",
+            reason=f"Malformed verification_report JSON: {exc}",
+        )
+        publish_active_panels(state)
+        _queue_interrupt(
+            state,
+            emit,
+            f"[Science verification failed: {sid}] Malformed verification_report JSON ({exc}).",
+        )
+        return
+
+    raw_status = str(report.get("verification_status") or "partial").strip().lower()
+    if raw_status not in {"verified", "partial", "unverifiable", "conflict", "failed"}:
+        raw_status = "partial"
+
+    reason = str(report.get("reason") or summary or "").strip()
+    seen_vs: set[str] = set()
+    sources_consulted: list[str] = []
+    for raw_u in report.get("sources_consulted") or []:
+        u = str(raw_u).strip()
+        if u and u not in seen_vs:
+            seen_vs.add(u)
+            sources_consulted.append(u)
+    source_format = str(report.get("source_format") or "").strip()
+    content_matches = report.get("content_matches_metadata")
+    if content_matches is False and raw_status == "verified":
+        raw_status = "conflict"
+        reason = f"Content/metadata mismatch reported by verifier. {reason}".strip()
+    # Structurally enforce multi-point verification (>=2 independent sources for 'verified').
+    if raw_status == "verified" and len(sources_consulted) < 2:
+        raw_status = "partial"
+        note = "Auto-downgraded from verified to partial: fewer than 2 independent sources reported."
+        reason = f"{reason} ({note})" if reason else note
+
+    allow_ingestion = raw_status in {"verified", "partial"} and content_matches is not False
+
+    # Apply canonical metadata corrections (only non-empty values when verified/partial).
+    meta = report.get("canonical_metadata")
+    updated_meta: list[str] = []
+    if isinstance(meta, Mapping) and allow_ingestion:
+        for field_name in ("title", "authors", "venue", "doi", "url", "local_path"):
+            val = meta.get(field_name)
+            if isinstance(val, str) and val.strip():
+                if str(src.get(field_name) or "").strip() != val.strip():
+                    src[field_name] = val.strip()
+                    updated_meta.append(field_name)
+        if meta.get("year") is not None and str(meta.get("year")).strip():
+            try:
+                yr = int(meta["year"])
+                if src.get("year") != yr:
+                    src["year"] = yr
+                    updated_meta.append("year")
+            except (TypeError, ValueError):
+                pass
+        if meta.get("citations") is not None and str(meta.get("citations")).strip():
+            try:
+                cites = int(meta["citations"])
+                if src.get("citations") != cites:
+                    src["citations"] = cites
+                    updated_meta.append("citations")
+            except (TypeError, ValueError):
+                pass
+
+    # Ingest acquired abstract (from buffer or JSON field) and fulltext (from buffer or file path)
+    # ONLY when content matches metadata and status is verified/partial (never overwrite with mismatched text!).
+    acquired_abs = str(outputs.get("acquired_abstract") or report.get("abstract_text") or "").strip() if allow_ingestion else ""
+    acquired_full = str(outputs.get("acquired_fulltext") or "") if allow_ingestion else ""
+    fulltext_path = str(report.get("fulltext_path") or "").strip() if allow_ingestion else ""
+
+    ckey = effective_corpus_key(state, durable)
+    proj = _project_name(state)
+    sroot = _state_root_str(state)
+    stale_all: list[str] = []
+
+    if acquired_abs:
+        abs_buf, abs_changed = set_source_buffer_metadata(
+            src,
+            rt,
+            kind="abstract",
+            text=acquired_abs,
+            source_format=source_format,
+        )
+        if abs_changed:
+            reval = revalidate_source_spans(
+                durable, rt, sid, "abstract", max_span_chars=cfg.limits.max_span_chars
+            )
+            stale_all.extend(reval["stale"])
+        op = state.io.submit(
+            SaveCorpusBlobRequest(
+                state_root=sroot,
+                project_name=proj,
+                corpus_key=ckey,
+                source_id=sid,
+                kind="abstract",
+                text=acquired_abs,
+            ),
+            tag=TAG_VERIFY_BLOB_SAVE,
+            meta={"source_id": sid, "kind": "abstract"},
+        )
+        rt.corpus_ops[op] = {"op_type": "verifier_blob", "source_id": sid, "kind": "abstract"}
+
+    if acquired_full and acquired_full.strip():
+        ft_buf, ft_changed = set_source_buffer_metadata(
+            src,
+            rt,
+            kind="fulltext",
+            text=acquired_full,
+            source_format=source_format or "text",
+        )
+        if ft_changed:
+            reval = revalidate_source_spans(
+                durable, rt, sid, "fulltext", max_span_chars=cfg.limits.max_span_chars
+            )
+            stale_all.extend(reval["stale"])
+        op = state.io.submit(
+            SaveCorpusBlobRequest(
+                state_root=sroot,
+                project_name=proj,
+                corpus_key=ckey,
+                source_id=sid,
+                kind="fulltext",
+                text=acquired_full,
+            ),
+            tag=TAG_VERIFY_BLOB_SAVE,
+            meta={"source_id": sid, "kind": "fulltext"},
+        )
+        rt.corpus_ops[op] = {"op_type": "verifier_blob", "source_id": sid, "kind": "fulltext"}
+    elif fulltext_path:
+        # Defer final status announcement until file ingestion finishes?
+        # Even better: set status now and ingest the file asynchronously so fulltext is persisted immediately!
+        op = state.io.submit(
+            IngestFileToCorpusRequest(
+                state_root=sroot,
+                project_name=proj,
+                corpus_key=ckey,
+                source_id=sid,
+                kind="fulltext",
+                path=fulltext_path,
+                cwd=session_cwd(state),
+                ocr_command=cfg.local_tools.ocr_command,
+                pdf_text_command=cfg.local_tools.pdf_text_command,
+            ),
+            tag=TAG_VERIFY_FILE_INGEST,
+            meta={"source_id": sid, "kind": "fulltext"},
+        )
+        rt.corpus_ops[op] = {
+            "op_type": "verifier_file_ingest",
+            "source_id": sid,
+            "kind": "fulltext",
+            "source_format": source_format or "text",
+            "verification_status": raw_status,
+            "reason": reason,
+            "sources_consulted": sources_consulted,
+            "updated_meta": updated_meta,
+            "stale_spans": stale_all,
+        }
+        src["verification_status"] = raw_status
+        src["status"] = raw_status
+        src["verification_sources"] = sources_consulted
+        src["verification_summary"] = reason
+        append_verification_log(
+            src,
+            status=raw_status,
+            actor="science-verifier",
+            reason=reason or f"Verification finished ({raw_status})",
+            changed_fields=updated_meta or None,
+            sources_consulted=sources_consulted or None,
+        )
+        publish_active_panels(state)
+        return
+
+    src["verification_status"] = raw_status
+    src["status"] = raw_status
+    src["access_tier"] = compute_access_tier(src)
+    src["verification_sources"] = sources_consulted
+    src["verification_summary"] = reason
+    append_verification_log(
+        src,
+        status=raw_status,
+        actor="science-verifier",
+        reason=reason or f"Verification finished ({raw_status})",
+        changed_fields=updated_meta or None,
+        sources_consulted=sources_consulted or None,
+    )
+    publish_active_panels(state)
+    emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+    _queue_interrupt(
+        state,
+        emit,
+        _format_verification_interrupt(
+            src,
+            updated_meta=updated_meta,
+            stale_spans=stale_all,
+            reason=reason,
+        ),
+    )
+
+
+def _format_verification_interrupt(
+    src: Mapping[str, Any],
+    *,
+    updated_meta: Sequence[str],
+    stale_spans: Sequence[str],
+    reason: str,
+    ingest_warning: str = "",
+) -> str:
+    sid = str(src["id"])
+    label = _short_source_label(src)
+    vstatus = str(src.get("verification_status") or "unverified")
+    tier = str(src.get("access_tier") or "none")
+    lines = [f"[Science verification: {label} -> {vstatus} | access={tier}]"]
+    if tier == "full_text":
+        lines.append(
+            f"Full text ready: {ref_fulltext_buffer_id(sid)} "
+            f"({int(src.get('fulltext_chars') or 0):,} chars, {int(src.get('fulltext_lines') or 0):,} lines)"
+        )
+    elif tier == "abstract_only":
+        lines.append(f"Abstract ready: {ref_abstract_buffer_id(sid)} (full text not acquired)")
+    if updated_meta:
+        lines.append(f"Metadata updated: {', '.join(updated_meta)}")
+    if stale_spans:
+        lines.append(f"WARNING: Stale spans invalidated by updated text (re-attribute): {', '.join(stale_spans)}")
+    if ingest_warning:
+        lines.append(f"Ingestion warning: {ingest_warning}")
+    if reason:
+        lines.append(f"Evidence: {reason}")
+    return "\n".join(lines)
+
+
+def _apply_ask_result(
+    state: State,
+    job: dict[str, Any],
+    outputs: Mapping[str, str],
+    summary: str,
+    emit: EmitFn,
+) -> None:
+    durable = workbench_state(state)
+    cfg = workbench_config(state)
+    sid = str(job.get("source_id") or "")
+    src = durable.sources.get(sid)
+    if src is not None:
+        src["last_reader_session_id"] = str(job.get("child_session_id") or "")
+        src["last_reader_text_sha256"] = str(job.get("text_sha256") or "")
+        src["last_reader_buffer"] = str(job.get("buffer_kind") or "fulltext")
+
+    answers = str(outputs.get("answers") or "").strip()
+    if not answers and outputs:
+        answers = str(next(iter(outputs.values())) or "").strip()
+
+    questions = job.get("questions") or []
+    q_count = len(questions)
+    q_noun = "question" if q_count == 1 else "questions"
+    buf_kind = str(job.get("buffer_kind") or "fulltext")
+    label = _short_source_label(src) if src is not None else sid
+    header = f"[Science reader complete: {label} ({q_count} {q_noun}, {buf_kind})]"
+    caution = (
+        "\nNote: Answered from ABSTRACT ONLY (full text not yet acquired)."
+        if buf_kind == "abstract"
+        else ""
+    )
+    inline_cap = cfg.limits.max_inline_answer_chars
+
+    if answers and len(answers) <= inline_cap:
+        body = f"{header}{caution}\n{answers}"
+    elif answers:
+        bm = getattr(state, "buffer_manager", None)
+        buf_note = ""
+        if bm is not None:
+            buf_id, _ = bm.create_scratch_buffer(
+                answers,
+                path=f"<ask_source:{sid}>",
+                turn=int(getattr(state, "step", 0) or 0),
+            )
+            buf_note = f"\nFull answers ({len(answers):,} chars) stored in buffer `{buf_id}` — inspect with `view(buffer={buf_id!r})`."
+        preview = answers[:1800].rstrip() + "…"
+        body = f"{header}{caution}\nSummary: {_clean_inline(summary) or '(see buffer)'}{buf_note}\n\nPreview:\n{preview}"
+    else:
+        body = f"{header}{caution}\nSummary: {_clean_inline(summary) or '(no answer text returned)'}"
+
+    _queue_interrupt(state, emit, body)
+
+
+# ---------------------------------------------------------------------------
+# Tools: VerifySource & AskSource
+# ---------------------------------------------------------------------------
+
+
+class VerifySource(Tool):
+    """Dispatch a visible verification RLM worker to cross-check metadata and acquire full text."""
+
+    name = "verify_source"
+    group = "Science Workbench"
+    reads: set[str] = set()
+    writes: set[str] = set()
+
+    def call(
+        self,
+        state: State,
+        source_id: str,
+        notes: str = "",
+        profile: str = "",
+    ) -> str:
+        """Dispatch a visible ``science-verifier`` sub-agent to verify a registered source.
+
+        The verifier independently cross-checks bibliographic metadata across >=2 authoritative
+        sources, acquires the best available abstract and full text (using configured local
+        PDF/OCR tools when needed), confirms the acquired text matches the canonical paper,
+        and reports an honest status (``verified``, ``partial``, ``unverifiable``, or ``conflict``).
+
+        Args:
+            source_id: Registered source ID (e.g. ``src_01``).
+            notes: Optional verification hints (e.g. suspect DOI, local PDF path, specific arXiv version).
+            profile: Optional profile or model override (defaults to ``profiles.verifier`` in config.yaml).
+        """
+        ok, msg = launch_verify_source(state, source_id, notes=notes, profile=profile)
+        return msg if ok else f"ERROR: {msg}"
+
+
+class AskSource(Tool):
+    """Ask one or a batch of questions about a source via a full-text ``science-reader`` RLM."""
+
+    name = "ask_source"
+    group = "Science Workbench"
+    reads: set[str] = set()
+    writes: set[str] = set()
+
+    def call(
+        self,
+        state: State,
+        source_id: str,
+        questions: list[str] | str,
+        allow_abstract_only: bool = False,
+        resume_last: bool = False,
+        profile: str = "",
+    ) -> str:
+        """Dispatch a visible ``science-reader`` RLM with the paper's full unabbreviated text in context.
+
+        The reader has NO grep, glob, tree, or terminal tools — preventing snippet-peeking and
+        forcing thorough full-text reading. Send all related questions in a single batch!
+
+        Args:
+            source_id: Registered source ID (e.g. ``src_01``).
+            questions: A single question string or a list of questions (up to 12) to answer in one pass.
+            allow_abstract_only: Set True ONLY to ask screening questions on an ``abstract_only`` source.
+                Defaults to False (requires tracked full text).
+            resume_last: Set True to resume the last reader session for this source (only if the tracked
+                text SHA-256 is unchanged). Defaults to False (fresh session to avoid compaction).
+            profile: Optional profile or model override (defaults to ``profiles.reader`` in config.yaml).
+        """
+        ok, msg = launch_ask_source(
+            state,
+            source_id,
+            questions,
+            allow_abstract_only=allow_abstract_only,
+            resume_last=resume_last,
+            profile=profile,
+        )
+        return msg if ok else f"ERROR: {msg}"
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle & Restart-Recovery Handler for Science Worker Sessions
+# ---------------------------------------------------------------------------
+
+
+class ScienceJobHandler:
+    """Handle progress, completion, failure, interactive attach, and restart recovery for worker RLMs."""
+
+    handles = (
+        IoProgress,
+        IoCompleted,
+        IoFailed,
+        TimerFired,
+        ExternalSessionExited,
+        SessionReady,
+        SessionRestored,
+        ShutdownRequested,
+    )
+    optional_reads = {"buffer_manager", "config"}
+    writes = {"pending_interrupts", "dirty"}
+
+    @staticmethod
+    def persistence_fingerprint(state: State) -> tuple[Any, ...]:
+        """Contribute active science worker states to ``SessionPersistenceController``."""
+        durable = workbench_state(state)
+        if not durable.active_jobs:
+            return ()
+        return tuple(
+            sorted(
+                (
+                    str(jid),
+                    str(rec.get("status") or ""),
+                    str(rec.get("instance_id") or ""),
+                )
+                for jid, rec in durable.active_jobs.items()
+            )
+        )
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        if isinstance(event, SessionReady):
+            if event.restored:
+                self._reconcile_on_restore(state)
+            return
+
+        if isinstance(event, SessionRestored):
+            self._reconcile_on_restore(state)
+            return
+
+        if isinstance(event, ShutdownRequested):
+            if str(getattr(event, "spawned_policy", "") or "").strip().lower() == "leave":
+                state.io.submit(
+                    ConfigureSessionLifecycle(spawned_policy="leave"),
+                    tag=TAG_JOB_LIFECYCLE,
+                )
+            return
+
+        if isinstance(event, TimerFired):
+            rt = workbench_runtime(state)
+            if event.op_id in rt.reobserve_timers:
+                job_id, attempt = rt.reobserve_timers.pop(event.op_id)
+                durable = workbench_state(state)
+                job = durable.active_jobs.get(job_id)
+                if job is not None and job.get("status") in {"spawning", "running"}:
+                    op_id = state.io.submit(
+                        ObserveSession(
+                            session_id=str(job.get("child_session_id") or ""),
+                            instance_id=str(job.get("instance_id") or ""),
+                            result_key=job_id,
+                            include_result=True,
+                        ),
+                        tag=TAG_JOB_OBSERVE,
+                    )
+                    rt.observe_ops[op_id] = job_id
+                    rt.reobserve_attempts[job_id] = attempt
+                else:
+                    self._finish_reconcile_if_idle(state)
+                event.stop()
+            return
+
+        if isinstance(event, ExternalSessionExited):
+            self._handle_external_exited(event, state, emit)
+            return
+
+        if isinstance(event, IoProgress):
+            self._handle_progress(event, state)
+            return
+
+        if isinstance(event, IoCompleted):
+            self._handle_completed(event, state, emit)
+            return
+
+        if isinstance(event, IoFailed):
+            self._handle_failed(event, state, emit)
+            return
+
+    def _reconcile_on_restore(self, state: State) -> None:
+        rt = workbench_runtime(state)
+        durable = workbench_state(state)
+        key = (
+            str(session_state(state).session_id or ""),
+            int(getattr(state.io, "generation", 1) or 1),
+        )
+        if rt.reconciled_key == key:
+            return
+        rt.reconciled_key = key
+        rt.observe_ops.clear()
+        rt.reobserve_timers.clear()
+        rt.reobserve_attempts.clear()
+
+        submitted = 0
+        for job_id, job in list(durable.active_jobs.items()):
+            if job.get("job_type") == "interactive_reader":
+                continue
+            if job.get("status") not in {"spawning", "running"}:
+                continue
+            op_id = state.io.submit(
+                ObserveSession(
+                    session_id=str(job.get("child_session_id") or ""),
+                    instance_id=str(job.get("instance_id") or ""),
+                    result_key=job_id,
+                    include_result=True,
+                ),
+                tag=TAG_JOB_OBSERVE,
+            )
+            rt.observe_ops[op_id] = job_id
+            submitted += 1
+        if submitted > 0:
+            state.readiness.hold(_RECONCILE_HOLD, reason="reconciling Science Workbench worker jobs")
+        else:
+            state.readiness.release(_RECONCILE_HOLD)
+
+    @staticmethod
+    def _finish_reconcile_if_idle(state: State) -> None:
+        rt = workbench_runtime(state)
+        if not rt.observe_ops and not rt.reobserve_timers:
+            state.readiness.release(_RECONCILE_HOLD)
+
+    def _handle_progress(self, event: IoProgress, state: State) -> None:
+        rt = workbench_runtime(state)
+        job_id = rt.job_ops.get(event.op_id)
+        if not job_id:
+            return
+        durable = workbench_state(state)
+        job = durable.active_jobs.get(job_id)
+        if job is None:
+            return
+        payload = event.payload
+        if isinstance(payload, SessionProgress):
+            if payload.instance_id:
+                job["instance_id"] = payload.instance_id
+            if payload.session_id:
+                job["child_session_id"] = payload.session_id
+            if payload.status:
+                job["status"] = payload.status
+            state.dirty = True
+
+    def _handle_external_exited(
+        self,
+        event: ExternalSessionExited,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if event.result is None and not event.artifacts:
+            return
+        durable = workbench_state(state)
+        job = durable.active_jobs.get(str(event.result_key or ""))
+        if job is None and event.session_id:
+            for cand in durable.active_jobs.values():
+                if cand.get("status") in {"spawning", "running"} and cand.get("child_session_id") == event.session_id:
+                    job = cand
+                    break
+        if job is not None and job.get("status") in {"spawning", "running"}:
+            raw = dict(event.result) if isinstance(event.result, Mapping) else {}
+            if event.artifacts:
+                outputs = dict(raw.get("outputs") or {}) if isinstance(raw.get("outputs"), Mapping) else {}
+                for art in event.artifacts:
+                    if art.name and art.data is not None:
+                        outputs[art.name] = str(art.data)
+                raw["outputs"] = outputs
+            self._complete_worker_job(job, raw, state, emit)
+
+    def _handle_completed(self, event: IoCompleted, state: State, emit: EmitFn) -> None:
+        rt = workbench_runtime(state)
+        durable = workbench_state(state)
+
+        # 1. Restore observation completion
+        if event.op_id in rt.observe_ops:
+            job_id = rt.observe_ops.pop(event.op_id)
+            job = durable.active_jobs.get(job_id)
+            if job is not None and job.get("status") in {"spawning", "running"}:
+                self._handle_restore_observation(job, event.value, state, emit)
+            self._finish_reconcile_if_idle(state)
+            event.stop()
+            return
+
+        # 2. Spawn / adopt completion
+        job_id = rt.job_ops.pop(event.op_id, None)
+        if job_id is None:
+            if event.tag in _SCIENCE_JOB_TAGS:
+                event.stop()
+            return
+        event.stop()
+        job = durable.active_jobs.get(job_id)
+        if job is None:
+            return
+
+        if job.get("job_type") == "interactive_reader":
+            self._handle_interactive_ready(job, event.value, state, emit)
+            return
+
+        doc = extract_result_doc(event.value)
+        if not doc:
+            self._fail_worker_job(job, "worker exited before calling finish_rlm", state, emit, orphaned=True)
+            return
+        self._complete_worker_job(job, doc, state, emit)
+
+    def _handle_failed(self, event: IoFailed, state: State, emit: EmitFn) -> None:
+        rt = workbench_runtime(state)
+        durable = workbench_state(state)
+
+        if event.op_id in rt.observe_ops:
+            job_id = rt.observe_ops.pop(event.op_id)
+            job = durable.active_jobs.get(job_id)
+            if job is not None and job.get("status") in {"spawning", "running"}:
+                self._fail_worker_job(job, f"restore observation failed: {event.error}", state, emit, orphaned=True)
+            self._finish_reconcile_if_idle(state)
+            event.stop()
+            return
+
+        job_id = rt.job_ops.pop(event.op_id, None)
+        if job_id is None:
+            if event.tag in _SCIENCE_JOB_TAGS:
+                event.stop()
+            return
+        event.stop()
+        job = durable.active_jobs.get(job_id)
+        if job is None:
+            return
+
+        if job.get("job_type") == "interactive_reader":
+            job["status"] = "failed"
+            job["error"] = _clean_inline(str(event.error or "failed to launch interactive reader"))
+            job["finished_at"] = utc_now_iso()
+            msg = f"Failed to launch interactive reader for {job.get('source_id')}: {job['error']}"
+            notify_panel(state, PANEL_SOURCES_ID, msg)
+            emit(EmitNotice(text=msg, level="error"))
+            return
+
+        self._fail_worker_job(job, str(event.error or "worker failed"), state, emit)
+
+    def _handle_restore_observation(
+        self,
+        job: dict[str, Any],
+        value: Any,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        rt = workbench_runtime(state)
+        job_id = str(job["job_id"])
+        if isinstance(value, SessionObservation):
+            if value.result is not None:
+                self._complete_worker_job(job, value.result, state, emit)
+                return
+            live = value.live_info
+            is_live_running = bool(value.alive is True and not (live is not None and live.is_terminal))
+            if value.alive is None and not is_live_running:
+                attempt = int(rt.reobserve_attempts.get(job_id, 0) or 0)
+                if attempt < MAX_REOBSERVE_RETRIES:
+                    timer_op = state.io.submit(
+                        StartTimer(delay_s=REOBSERVE_DELAY_S),
+                        tag=TAG_JOB_REOBSERVE_TIMER,
+                    )
+                    rt.reobserve_timers[timer_op] = (job_id, attempt + 1)
+                    return
+            if is_live_running:
+                job["instance_id"] = value.instance_id or (live.instance_id if live else job.get("instance_id", ""))
+                job["status"] = "running"
+                op_id = state.io.submit(
+                    AdoptSession(
+                        session_id=str(job.get("child_session_id") or ""),
+                        instance_id=str(job.get("instance_id") or ""),
+                        process_identity=live.process_identity if live else None,
+                        websocket_url=live.websocket_url if live else "",
+                        result_key=job_id,
+                        watch=True,
+                    ),
+                    tag=TAG_JOB_ADOPT,
+                )
+                rt.job_ops[op_id] = job_id
+                state.dirty = True
+                return
+            self._fail_worker_job(
+                job,
+                "worker session was no longer alive after reload/restart",
+                state,
+                emit,
+                orphaned=True,
+            )
+
+    def _handle_interactive_ready(
+        self,
+        job: dict[str, Any],
+        value: Any,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        sid = str(job.get("source_id") or "")
+        session_id = str(job.get("child_session_id") or "")
+        instance_id = str(job.get("instance_id") or "")
+        if isinstance(value, SessionSpawnResult):
+            if value.session_id:
+                session_id = value.session_id
+            if value.instance_id:
+                instance_id = value.instance_id
+        elif isinstance(value, Mapping):
+            session_id = str(value.get("session_id") or session_id)
+            instance_id = str(value.get("instance_id") or instance_id)
+
+        job["child_session_id"] = session_id
+        job["instance_id"] = instance_id
+        job["status"] = "completed"
+        job["finished_at"] = utc_now_iso()
+        notice = f"Attaching to interactive reader for {sid} ({job.get('title', session_id)})"
+        state.io.submit(
+            PublishView(attach={"session_id": session_id, "kind": "default"}),
+            tag="frontend",
+        )
+        emit(EmitNotice(text=notice, level="info"))
+
+    def _complete_worker_job(
+        self,
+        job: dict[str, Any],
+        raw_doc: Any,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if job.get("status") in {"completed", "failed", "orphaned", "cancelled"}:
+            return
+        doc = extract_result_doc(raw_doc)
+        outputs: dict[str, str] = {}
+        raw_outputs = doc.get("outputs")
+        if isinstance(raw_outputs, Mapping):
+            for k, v in raw_outputs.items():
+                outputs[str(k)] = str(v)
+        raw_artifacts = doc.get("artifacts")
+        if isinstance(raw_artifacts, Sequence):
+            for art in raw_artifacts:
+                name = getattr(art, "name", None) or (art.get("name") if isinstance(art, Mapping) else None)
+                data = getattr(art, "data", None) if hasattr(art, "data") else (art.get("data") if isinstance(art, Mapping) else None)
+                if name and data is not None and str(name) not in outputs:
+                    outputs[str(name)] = str(data)
+
+        summary = _clean_inline(str(doc.get("summary") or ""))
+        job["status"] = "completed"
+        job["summary"] = summary
+        job["error"] = ""
+        job["finished_at"] = utc_now_iso()
+        state.dirty = True
+
+        if job.get("job_type") == "verify":
+            _apply_verifier_report(state, job, outputs, summary, emit)
+        elif job.get("job_type") == "ask":
+            _apply_ask_result(state, job, outputs, summary, emit)
+
+        _prune_terminal_jobs(workbench_state(state).active_jobs)
+        emit(CheckpointRequested(reason=f"science_job_completed:{job['job_id']}"))
+
+    def _fail_worker_job(
+        self,
+        job: dict[str, Any],
+        reason: str,
+        state: State,
+        emit: EmitFn,
+        *,
+        orphaned: bool = False,
+    ) -> None:
+        if job.get("status") in {"completed", "failed", "orphaned", "cancelled"}:
+            return
+        clean_reason = _clean_inline(reason)
+        job["status"] = "orphaned" if orphaned else "failed"
+        job["error"] = clean_reason
+        job["finished_at"] = utc_now_iso()
+        state.dirty = True
+
+        sid = str(job.get("source_id") or "")
+        durable = workbench_state(state)
+        if job.get("job_type") == "verify":
+            src = durable.sources.get(sid)
+            if src is not None:
+                src["verification_status"] = "failed"
+                src["status"] = "failed"
+                src["verification_summary"] = f"Verification worker failed: {clean_reason}"
+                append_verification_log(
+                    src,
+                    status="failed",
+                    actor="science-verifier",
+                    reason=clean_reason,
+                )
+                publish_active_panels(state)
+            _queue_interrupt(
+                state,
+                emit,
+                f"[Science verification failed: {sid}] {clean_reason}. "
+                f"Re-run verify_source({sid!r}) or update metadata manually.",
+            )
+        elif job.get("job_type") == "ask":
+            _queue_interrupt(
+                state,
+                emit,
+                f"[Science reader failed: {sid}] {clean_reason}. Re-run ask_source({sid!r}, ...) to retry.",
+            )
+
+        _prune_terminal_jobs(durable.active_jobs)
+        emit(CheckpointRequested(reason=f"science_job_failed:{job['job_id']}"))

@@ -28,16 +28,20 @@ from agent_zoo.features.ui_panels import (
     publish_panel,
 )
 
+from science_workbench_lib.citation_renderer import expand_science_citations
 from science_workbench_lib.state import (
     PANEL_CATALOG_ID,
     PANEL_SOURCES_ID,
     PLUGIN_ID,
     ScienceWorkbenchState,
+    effective_corpus_key,
     format_bibtex_document,
     format_bibtex_entry,
     next_opened_seq,
     note_link,
     notes_for_source,
+    ref_abstract_buffer_id,
+    ref_fulltext_buffer_id,
     source_link,
     span_buffer_id,
     span_link,
@@ -47,22 +51,31 @@ from science_workbench_lib.state import (
 )
 
 
-def _source_status_tone(status: str) -> str:
+def _verify_status_tone(status: str) -> str:
     norm = str(status or "unverified").lower()
     if norm == "verified":
         return "ok"
-    if norm == "reading":
+    if norm in ("verifying", "partial"):
         return "warn"
-    if norm == "conflict":
+    if norm in ("conflict", "failed", "unverifiable"):
         return "error"
     return "muted"
+
+
+def _access_tier_label(tier: str) -> tuple[str, str]:
+    norm = str(tier or "none").lower()
+    if norm == "full_text":
+        return ("full", "ok")
+    if norm == "abstract_only":
+        return ("abs", "warn")
+    return ("—", "muted")
 
 
 def _claim_status_tone(status: str) -> str:
     norm = str(status or "unverified").lower()
     if norm == "supported":
         return "ok"
-    if norm == "disputed":
+    if norm in ("disputed", "stale"):
         return "error"
     return "warn"
 
@@ -73,6 +86,8 @@ def _claim_marker(status: str) -> tuple[str, str]:
         return ("✓", "ok")
     if norm == "disputed":
         return ("✗", "error")
+    if norm == "stale":
+        return ("!", "error")
     return ("○", "muted")
 
 
@@ -97,12 +112,24 @@ def _collapsed_summary(durable: ScienceWorkbenchState) -> str:
     st = workbench_stats(durable)
     bits = [
         f"{st['sources']} source{'s' if st['sources'] != 1 else ''}",
-        f"{st['spans']} claim{'s' if st['spans'] != 1 else ''}",
-        f"{st['supported_spans']} supported",
+        f"{st['verified_sources']} verified",
+        f"{st['fulltext_sources']} full-text",
+        f"{st['spans']} span{'s' if st['spans'] != 1 else ''}",
     ]
+    if st["stale_spans"]:
+        bits.append(f"{st['stale_spans']} stale")
     if st["notes"]:
         bits.append(f"{st['notes']} note{'s' if st['notes'] != 1 else ''}")
     return " · ".join(bits)
+
+
+def _link_citations(durable: ScienceWorkbenchState, text: str) -> str:
+    return expand_science_citations(
+        str(text or ""),
+        source_ids=durable.sources.keys(),
+        span_ids=durable.spans.keys(),
+        note_ids=durable.notes.keys(),
+    )
 
 
 def _source_detail_node(
@@ -116,7 +143,8 @@ def _source_detail_node(
     notes = notes_for_source(durable, sid)
     venue = str(src.get("venue") or "").strip() or "—"
     cites = "—" if src.get("citations") is None else str(src["citations"])
-    status = str(src.get("status") or "unverified")
+    vstatus = str(src.get("verification_status") or "unverified")
+    access = str(src.get("access_tier") or "none")
     doi = str(src.get("doi") or "").strip()
     tags = ", ".join(src.get("tags") or ())
 
@@ -125,7 +153,8 @@ def _source_detail_node(
         meta_parts.append(str(src["year"]))
     if src.get("citations") is not None:
         meta_parts.append(f"{cites} cites")
-    meta_parts.append(status)
+    meta_parts.append(vstatus)
+    meta_parts.append(access)
     if src.get("pinned"):
         meta_parts.append("★")
 
@@ -137,7 +166,7 @@ def _source_detail_node(
 
     header = HeaderNode(
         badge=f"@{sid}",
-        badge_tone="tool",
+        badge_tone=_verify_status_tone(vstatus),
         meta=" · ".join(meta_parts),
         title=str(src.get("title") or ""),
         subtitle=str(src.get("authors") or "").strip() or None,
@@ -152,18 +181,56 @@ def _source_detail_node(
     if src.get("local_path"):
         lines.append(f"**Local file:** `{src['local_path']}`")
 
+    # Tracked readonly buffers summary
+    buf_lines: list[str] = []
+    if src.get("fulltext_sha256"):
+        fmt = f" ({src['source_format']})" if src.get("source_format") else ""
+        buf_lines.append(
+            f"- **Full text:** `{ref_fulltext_buffer_id(sid)}`{fmt} — "
+            f"{int(src.get('fulltext_chars') or 0):,} chars, {int(src.get('fulltext_lines') or 0):,} lines"
+        )
+    if src.get("abstract_sha256") or src.get("abstract"):
+        buf_lines.append(
+            f"- **Abstract:** `{ref_abstract_buffer_id(sid)}` — "
+            f"{int(src.get('abstract_chars') or len(str(src.get('abstract') or ''))):,} chars"
+        )
+    if buf_lines:
+        if lines:
+            lines.append("")
+        lines.append("### Tracked Text Buffers")
+        lines.extend(buf_lines)
+
+    if src.get("verification_summary") or src.get("verification_sources") or src.get("verification_log"):
+        if lines:
+            lines.append("")
+        lines.append("### Verification Provenance")
+        if src.get("verification_summary"):
+            lines.append(str(src["verification_summary"]))
+        vsources = src.get("verification_sources") or []
+        if vsources:
+            lines.append("**Independent sources checked:** " + ", ".join(f"[{u}]({u})" if u.startswith("http") else f"`{u}`" for u in vsources[:6]))
+        vlog = src.get("verification_log") or []
+        if vlog:
+            recent = vlog[-4:] if detailed else vlog[-2:]
+            for entry in reversed(recent):
+                ts = str(entry.get("timestamp") or "")
+                actor = str(entry.get("actor") or "")
+                st = str(entry.get("status") or "")
+                reason = str(entry.get("reason") or "")
+                lines.append(f"- `{ts}` · `{st}` ({actor})" + (f": {reason}" if reason else ""))
+
     if src.get("abstract"):
         if lines:
             lines.append("")
-        lines.extend(["### Abstract", src["abstract"]])
+        lines.extend(["### Abstract", str(src["abstract"])])
     if src.get("findings"):
         if lines:
             lines.append("")
-        lines.extend(["### Key Findings", src["findings"]])
+        lines.extend(["### Key Findings", _link_citations(durable, str(src["findings"]))])
     if src.get("notes"):
         if lines:
             lines.append("")
-        lines.extend(["### Notes", src["notes"]])
+        lines.extend(["### Notes", _link_citations(durable, str(src["notes"]))])
 
     if lines:
         lines.append("")
@@ -176,18 +243,12 @@ def _source_detail_node(
             sp_status = str(sp.get("verification_status") or "unverified")
             loc = f" · _{sp['location']}_" if sp.get("location") else ""
             lines.append(f"- {span_link(sp_id)} (`{sp_status}`){loc}: {sp.get('claim', '')}")
-            if detailed:
-                quote_lines = "\n".join(f"  > {ln}" for ln in str(sp.get("quote") or "").splitlines())
+            if sp_status == "stale" and sp.get("stale_reason"):
+                lines.append(f"  - *Stale:* {sp['stale_reason']}")
+            elif detailed and sp.get("quote"):
+                quote_lines = "\n".join(f"  > {ln}" for ln in str(sp.get("quote") or "").splitlines()[:8])
                 if quote_lines:
                     lines.append(quote_lines)
-                if sp.get("mode") == "exact_file":
-                    sha = str(sp.get("file_sha256") or "")[:16]
-                    lines.append(
-                        f"  - Exact file: `{sp.get('file_path')}` "
-                        f"L{sp.get('line_start')}-L{sp.get('line_end')} "
-                        f"(bytes `{sp.get('byte_start')}..{sp.get('byte_end')}`, sha256 `{sha}…`, "
-                        f"buffer `{span_buffer_id(sp_id)}`)"
-                    )
 
     if notes:
         lines.extend(["", f"### Linked Notes ({len(notes)})"])
@@ -200,9 +261,19 @@ def _source_detail_node(
 
     row_actions: tuple[ActionBarItem, ...] = (
         ActionBarItem(
+            id=f"ask_{sid}",
+            label="ask paper",
+            action=Action.emit_event("ask_interactive", payload={"item_id": sid}),
+        ),
+        ActionBarItem(
+            id=f"verify_{sid}",
+            label="verify",
+            action=Action.emit_event("verify_source", payload={"item_id": sid}),
+        ),
+        ActionBarItem(
             id=f"insert_{sid}",
-            label="insert link",
-            action=Action.insert_text(source_link(sid)),
+            label="insert cite",
+            action=Action.insert_text(f"[{sid}]"),
         ),
         ActionBarItem(
             id=f"copy_bib_{sid}",
@@ -213,11 +284,6 @@ def _source_detail_node(
             id=f"pin_{sid}",
             label="unpin" if src.get("pinned") else "pin",
             action=Action.emit_event("toggle_pin", payload={"item_id": sid}),
-        ),
-        ActionBarItem(
-            id=f"verify_{sid}",
-            label="verify",
-            action=Action.emit_event("cycle_verify", payload={"item_id": sid}),
         ),
     )
 
@@ -243,7 +309,7 @@ def _claim_detail_node(
     src_title = str(src.get("title") or "") if src else ""
     status = str(sp.get("verification_status") or "unverified")
     status_tone = _claim_status_tone(status)
-    mode = str(sp.get("mode") or "passage")
+    mode = str(sp.get("mode") or "regex_buffer")
     loc = str(sp.get("location") or "").strip()
 
     meta = f"{status.upper()} · {loc}" if loc else status.upper()
@@ -262,33 +328,55 @@ def _claim_detail_node(
     lines: list[str] = [
         f"**Source:** {source_link(sid)}" + (f" — {src_title}" if src_title else ""),
         f"**Mode:** `{mode}`" + (f" · **Location:** {loc}" if loc else ""),
-        "",
-        "### Verbatim Span",
     ]
-    quote_block = "\n".join(f"> {ln}" for ln in str(sp.get("quote") or "").splitlines())
-    lines.append(quote_block or "> *(empty)*")
 
-    if mode == "exact_file":
+    if status == "stale":
+        lines.extend(
+            [
+                "",
+                "### Stale Span (Out-of-Date Quote Cleared)",
+                str(sp.get("stale_reason") or "Regex anchor no longer matches updated tracked buffer."),
+            ]
+        )
+    else:
+        lines.extend(["", "### Verbatim Span"])
+        quote_block = "\n".join(f"> {ln}" for ln in str(sp.get("quote") or "").splitlines())
+        lines.append(quote_block or "> *(empty)*")
+
+    if mode == "regex_buffer":
+        tbuf = str(sp.get("target_buffer") or "fulltext")
+        lines.extend(
+            [
+                "",
+                "### Regex Anchor Provenance",
+                f"- **Buffer:** `{ref_fulltext_buffer_id(sid) if tbuf == 'fulltext' else ref_abstract_buffer_id(sid)}`",
+                f"- **Start regex:** `{sp.get('start_regex', '')}`",
+                f"- **End regex:** `{sp.get('end_regex', '')}`",
+            ]
+        )
+        if sp.get("line_start") is not None:
+            lines.append(f"- **Lines:** `L{sp.get('line_start')}-L{sp.get('line_end')}`")
+        if status != "stale":
+            lines.append(f"- **Span buffer:** `{span_buffer_id(sp_id)}`")
+    elif mode == "exact_file":
         lines.extend(
             [
                 "",
                 "### File Provenance",
                 f"- **Path:** `{sp.get('file_path')}`",
                 f"- **Lines:** `L{sp.get('line_start')}-L{sp.get('line_end')}`",
-                f"- **Bytes:** `{sp.get('byte_start')}..{sp.get('byte_end')}`",
-                f"- **SHA-256:** `{sp.get('file_sha256')}`",
                 f"- **Readonly Buffer:** `{span_buffer_id(sp_id)}`",
             ]
         )
 
     if sp.get("verifier_notes"):
-        lines.extend(["", "### Verifier Notes", str(sp["verifier_notes"])])
+        lines.extend(["", "### Verifier Notes", _link_citations(durable, str(sp["verifier_notes"]))])
 
     action_items: list[ActionBarItem] = [
         ActionBarItem(
             id=f"insert_{sp_id}",
-            label="insert link",
-            action=Action.insert_text(span_link(sp_id)),
+            label="insert cite",
+            action=Action.insert_text(f"[{sp_id}]"),
         ),
     ]
     if src is not None:
@@ -313,14 +401,6 @@ def _claim_detail_node(
             ),
         ]
     )
-    if detailed:
-        action_items.append(
-            ActionBarItem(
-                id=f"queue_verify_{sp_id}",
-                label="queue verification",
-                action=Action.emit_event("queue_verify", payload={"item_id": sp_id, "span_id": sp_id}),
-            )
-        )
 
     return VStackNode(
         scroll=True,
@@ -350,7 +430,7 @@ def _note_detail_node(durable: ScienceWorkbenchState, nt: dict[str, Any]) -> VSt
         f"**Linked Sources:** {links}",
         f"**Created:** `{nt.get('created_at', '')}`",
         "",
-        str(nt.get("body") or ""),
+        _link_citations(durable, str(nt.get("body") or "")),
     ]
     return VStackNode(
         scroll=True,
@@ -361,8 +441,8 @@ def _note_detail_node(durable: ScienceWorkbenchState, nt: dict[str, Any]) -> VSt
                 items=(
                     ActionBarItem(
                         id=f"insert_{nid}",
-                        label="insert link",
-                        action=Action.insert_text(note_link(nid)),
+                        label="insert cite",
+                        action=Action.insert_text(f"[{nid}]"),
                     ),
                 )
             ),
@@ -379,7 +459,9 @@ def _build_sources_rows(
     rows: list[TableRow] = []
     for src in sources:
         sid = str(src["id"])
-        status = str(src.get("status") or "unverified")
+        vstatus = str(src.get("verification_status") or "unverified")
+        access = str(src.get("access_tier") or "none")
+        access_label, access_tone = _access_tier_label(access)
         span_count = len(spans_for_source(durable, sid))
         cells: dict[str, Any] = {
             "id": sid,
@@ -388,7 +470,8 @@ def _build_sources_rows(
             "title": str(src.get("title") or ""),
             "venue": str(src.get("venue") or "—"),
             "spans": str(span_count),
-            "status": status,
+            "access": access_label,
+            "verify": vstatus,
         }
         if detailed:
             cells["cites"] = "—" if src.get("citations") is None else str(src["citations"])
@@ -399,14 +482,18 @@ def _build_sources_rows(
                 cells=cells,
                 marker="★" if src.get("pinned") else None,
                 marker_tone="warn" if src.get("pinned") else None,
-                cell_tones={"status": _source_status_tone(status)},
+                cell_tones={
+                    "verify": _verify_status_tone(vstatus),
+                    "access": access_tone,
+                },
                 meta={
                     "bibtex": format_bibtex_entry(src),
+                    "cite": f"[{sid}]",
                     "link": source_link(sid),
                     "full_uri": internal_panel_uri(PANEL_CATALOG_ID, tab_id="all", item_id=sid),
                 },
                 detail=_source_detail_node(durable, src, detailed=detailed),
-                on_activate=Action.insert_text(source_link(sid)),
+                on_activate=Action.insert_text(f"[{sid}]"),
             )
         )
     return tuple(rows)
@@ -435,7 +522,7 @@ def _build_claims_rows(
             "location": loc or "—",
         }
         if detailed:
-            cells["mode"] = str(sp.get("mode") or "passage")
+            cells["mode"] = str(sp.get("target_buffer") or sp.get("mode") or "regex")
         rows.append(
             TableRow(
                 id=sp_id,
@@ -444,12 +531,13 @@ def _build_claims_rows(
                 marker_tone=marker_tone,
                 cell_tones={"status": _claim_status_tone(status)},
                 meta={
+                    "cite": f"[{sp_id}]",
                     "link": span_link(sp_id),
                     "bibtex": format_bibtex_entry(linked_src) if linked_src is not None else "",
                     "full_uri": internal_panel_uri(PANEL_CATALOG_ID, tab_id="claims", item_id=sp_id),
                 },
                 detail=_claim_detail_node(durable, sp, detailed=detailed),
-                on_activate=Action.insert_text(span_link(sp_id)),
+                on_activate=Action.insert_text(f"[{sp_id}]"),
             )
         )
     return tuple(rows)
@@ -474,9 +562,9 @@ def _build_notes_rows(durable: ScienceWorkbenchState) -> tuple[TableRow, ...]:
                     "title": str(nt.get("title") or ""),
                     "sources": sids,
                 },
-                meta={"link": note_link(nid), "full_uri": full_uri},
+                meta={"cite": f"[{nid}]", "link": note_link(nid), "full_uri": full_uri},
                 detail=_note_detail_node(durable, nt),
-                on_activate=Action.insert_text(note_link(nid)),
+                on_activate=Action.insert_text(f"[{nid}]"),
             )
         )
     return tuple(rows)
@@ -499,11 +587,12 @@ def build_sources_panel(
         columns=(
             TableColumn(id="id", label="ID", width=8, sortable=True, sort_type="text", tone="tool", bold=True),
             TableColumn(id="year", label="Year", width=6, align="right", sortable=True, sort_type="number", tone="muted"),
-            TableColumn(id="author", label="Author", width=16, sortable=True, sort_type="text", tone="title"),
+            TableColumn(id="author", label="Author", width=15, sortable=True, sort_type="text", tone="title"),
             TableColumn(id="title", label="Title", flex=1, sortable=True, sort_type="text", tone="text"),
-            TableColumn(id="venue", label="Venue", width=14, sortable=True, sort_type="text", tone="muted"),
-            TableColumn(id="spans", label="Spans", width=6, align="right", sortable=True, sort_type="number", tone="info"),
-            TableColumn(id="status", label="Status", width=10, sortable=True, sort_type="text"),
+            TableColumn(id="venue", label="Venue", width=13, sortable=True, sort_type="text", tone="muted"),
+            TableColumn(id="spans", label="Spans", width=5, align="right", sortable=True, sort_type="number", tone="info"),
+            TableColumn(id="access", label="Text", width=6, sortable=True, sort_type="text"),
+            TableColumn(id="verify", label="Verify", width=12, sortable=True, sort_type="text"),
         ),
         rows=_build_sources_rows(durable, all_sources, detailed=False),
         searchable=True,
@@ -512,7 +601,7 @@ def build_sources_panel(
         sort_mode="local",
         default_sort=TableSort(column="year", direction="desc"),
         selectable="single",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     claims_table = TableNode(
@@ -530,7 +619,7 @@ def build_sources_panel(
         filter_placeholder="filter claims & spans...",
         sort_mode="local",
         selectable="single",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     notes_table = TableNode(
@@ -546,7 +635,7 @@ def build_sources_panel(
         filter_placeholder="filter notes...",
         sort_mode="local",
         selectable="single",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     root = TabsNode(
@@ -562,7 +651,7 @@ def build_sources_panel(
                     first=sources_table,
                     second=SelectedDetailNode(
                         source_id="sources_table",
-                        empty_markdown="*No sources yet. Register papers with `register_source` or run `/sources demo`.*",
+                        empty_markdown="*No sources yet. Register papers with `register_source`, import a corpus, or run `/sources demo`.*",
                     ),
                 ),
             ),
@@ -608,10 +697,28 @@ def build_sources_panel(
         accent_tone="accent",
         actions=(
             ActionBarItem(
-                id="insert_link",
-                label="insert link",
+                id="ask",
+                label="ask paper",
                 key="a",
-                action=Action.insert_text("{{meta.link}}"),
+                action=Action.emit_event("ask_interactive"),
+            ),
+            ActionBarItem(
+                id="verify",
+                label="verify",
+                key="v",
+                action=Action.emit_event("verify_source"),
+            ),
+            ActionBarItem(
+                id="mark_status",
+                label="mark",
+                key="V",
+                action=Action.emit_event("manual_verify"),
+            ),
+            ActionBarItem(
+                id="insert_cite",
+                label="insert cite",
+                key="i",
+                action=Action.insert_text("{{meta.cite}}"),
             ),
             ActionBarItem(
                 id="copy_bibtex",
@@ -624,12 +731,6 @@ def build_sources_panel(
                 label="full view",
                 key="f",
                 action=Action.open_url("{{meta.full_uri|azo://panel/science.catalog}}"),
-            ),
-            ActionBarItem(
-                id="verify",
-                label="verify",
-                key="v",
-                action=Action.emit_event("cycle_verify"),
             ),
             ActionBarItem(
                 id="pin",
@@ -651,13 +752,14 @@ def _catalog_columns() -> tuple[TableColumn, ...]:
     return (
         TableColumn(id="id", label="ID", width=8, sortable=True, sort_type="text", tone="tool", bold=True),
         TableColumn(id="year", label="Year", width=6, align="right", sortable=True, sort_type="number", tone="muted"),
-        TableColumn(id="author", label="Author", width=16, sortable=True, sort_type="text", tone="title"),
+        TableColumn(id="author", label="Author", width=15, sortable=True, sort_type="text", tone="title"),
         TableColumn(id="title", label="Title", flex=1, sortable=True, sort_type="text", tone="text"),
-        TableColumn(id="venue", label="Venue", width=14, sortable=True, sort_type="text", tone="muted"),
+        TableColumn(id="venue", label="Venue", width=13, sortable=True, sort_type="text", tone="muted"),
         TableColumn(id="cites", label="Cites", width=6, align="right", sortable=True, sort_type="number", tone="info"),
-        TableColumn(id="spans", label="Spans", width=6, align="right", sortable=True, sort_type="number", tone="info"),
-        TableColumn(id="status", label="Status", width=10, sortable=True, sort_type="text"),
-        TableColumn(id="tags", label="Tags", width=20, sortable=True, sort_type="text", tone="muted"),
+        TableColumn(id="spans", label="Spans", width=5, align="right", sortable=True, sort_type="number", tone="info"),
+        TableColumn(id="access", label="Text", width=6, sortable=True, sort_type="text"),
+        TableColumn(id="verify", label="Verify", width=12, sortable=True, sort_type="text"),
+        TableColumn(id="tags", label="Tags", width=18, sortable=True, sort_type="text", tone="muted"),
     )
 
 
@@ -680,7 +782,7 @@ def build_catalog_panel(
         sort_mode="local",
         default_sort=TableSort(column="year", direction="desc"),
         selectable="multi",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     pinned_table = TableNode(
@@ -693,7 +795,7 @@ def build_catalog_panel(
         sort_mode="local",
         default_sort=TableSort(column="year", direction="desc"),
         selectable="multi",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     catalog_claims_table = TableNode(
@@ -701,7 +803,7 @@ def build_catalog_panel(
         columns=(
             TableColumn(id="id", label="ID", width=8, sortable=True, sort_type="text", tone="tool", bold=True),
             TableColumn(id="source", label="Source", width=8, sortable=True, sort_type="text", tone="title"),
-            TableColumn(id="mode", label="Mode", width=10, sortable=True, sort_type="text", tone="muted"),
+            TableColumn(id="mode", label="Buffer", width=10, sortable=True, sort_type="text", tone="muted"),
             TableColumn(id="status", label="Status", width=10, sortable=True, sort_type="text"),
             TableColumn(id="claim", label="Claim", flex=1, sortable=True, sort_type="text", tone="text"),
             TableColumn(id="location", label="Location", width=18, sortable=True, sort_type="text", tone="muted"),
@@ -712,7 +814,7 @@ def build_catalog_panel(
         filter_placeholder="filter claims & provenance...",
         sort_mode="local",
         selectable="multi",
-        on_activate=Action.insert_text("{{meta.link}}"),
+        on_activate=Action.insert_text("{{meta.cite}}"),
     )
 
     bib_doc = format_bibtex_document(all_sources)
@@ -737,7 +839,7 @@ def build_catalog_panel(
                     first=catalog_table,
                     second=SelectedDetailNode(
                         source_id="catalog_table",
-                        empty_markdown="*Select one or more sources (Space to multi-select) to inspect details & BibTeX.*",
+                        empty_markdown="*Select a source to inspect provenance, buffers, and BibTeX.*",
                     ),
                 ),
             ),
@@ -763,7 +865,7 @@ def build_catalog_panel(
                     first=catalog_claims_table,
                     second=SelectedDetailNode(
                         source_id="catalog_claims_table",
-                        empty_markdown="*No attributed claims yet. Use `attribute_span` to link verbatim spans.*",
+                        empty_markdown="*No attributed claims yet. Use `attribute_span` to anchor regex spans.*",
                     ),
                 ),
             ),
@@ -775,11 +877,12 @@ def build_catalog_panel(
         ),
     )
 
+    ckey_suffix = f" ({durable.corpus_key})" if durable.corpus_key else ""
     return PanelSpec(
         panel_id=PANEL_CATALOG_ID,
         plugin_id=PLUGIN_ID,
         surface="fullscreen",
-        title="Science Catalog",
+        title=f"Science Catalog{ckey_suffix}",
         root=root,
         badge=str(len(all_sources)),
         collapsed_summary=_collapsed_summary(durable),
@@ -787,22 +890,34 @@ def build_catalog_panel(
         accent_tone="accent",
         actions=(
             ActionBarItem(
-                id="insert_link",
-                label="insert link",
+                id="ask",
+                label="ask paper",
                 key="a",
-                action=Action.insert_text("{{meta.link}}"),
+                action=Action.emit_event("ask_interactive"),
+            ),
+            ActionBarItem(
+                id="verify",
+                label="verify",
+                key="v",
+                action=Action.emit_event("verify_source"),
+            ),
+            ActionBarItem(
+                id="mark_status",
+                label="mark",
+                key="V",
+                action=Action.emit_event("manual_verify"),
+            ),
+            ActionBarItem(
+                id="insert_cite",
+                label="insert cite",
+                key="i",
+                action=Action.insert_text("{{meta.cite}}"),
             ),
             ActionBarItem(
                 id="copy_bib",
                 label="copy bibtex",
                 key="y",
                 action=Action.emit_event("copy_bib"),
-            ),
-            ActionBarItem(
-                id="verify",
-                label="verify",
-                key="v",
-                action=Action.emit_event("mark_supported"),
             ),
             ActionBarItem(
                 id="dispute",
@@ -835,6 +950,7 @@ def publish_active_panels(
 ) -> None:
     """Publish whichever science panel(s) match ``durable.active_view``."""
     durable = workbench_state(state)
+    effective_corpus_key(state, durable)
     if bump_seq:
         next_opened_seq(durable)
 

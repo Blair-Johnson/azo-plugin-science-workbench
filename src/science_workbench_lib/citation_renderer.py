@@ -1,0 +1,284 @@
+"""Automatic ``USER_RENDER_CHANNEL`` citation hyperlink rendering & dynamic prompt context.
+
+- ``ScienceCitationRenderer`` expands registered ``[src_XX]``, ``[span_XX]``, ``[note_XX]``
+  (including comma-separated lists like ``[src_01, src_04]`` and ``@src_XX`` handles) into
+  clickable ``azo://panel/science.sources/...`` Markdown links on ``USER_RENDER_CHANNEL`` only,
+  without ever mutating ``MODEL_RENDER_CHANNEL`` or stored ``state.entries``.
+- Fenced code blocks, inline code spans, and existing Markdown links are strictly preserved.
+- Unregistered IDs are left untouched as plain text so fabricated IDs never become fake links.
+- ``SciencePromptAddendum`` injects user-configured ``local_tools`` extraction guidance and
+  current corpus context into ``MODEL_RENDER_CHANNEL`` system prompt rendering.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Set
+import re
+from typing import Any
+
+from agent_utils.core.events import Event, RenderRequested
+from agent_utils.core.pipeline import EmitFn
+from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
+from agent_utils.features.core import RenderTransformRegistrar
+from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+
+from science_workbench_lib.config import format_local_tools_guidance
+from science_workbench_lib.state import (
+    effective_corpus_key,
+    note_uri,
+    source_uri,
+    span_uri,
+    workbench_config,
+    workbench_runtime,
+    workbench_state,
+    workbench_stats,
+)
+
+# Match protected regions that must NEVER be rewritten:
+# 1. Fenced code blocks (``` or ~~~)
+# 2. Inline code spans (matching runs of backticks)
+# 3. Existing Markdown links [text](url) or reference links [text][ref]
+# 4. Raw URLs (http://, https://, azo://) so @src_01 inside a URL is never touched
+_PROTECTED_RE = re.compile(
+    r"(?P<fenced>^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*(?P=fence)[ \t]*$)"
+    r"|(?P<inline>(?P<ticks>`+)(?!`)(?:(?!(?P=ticks)).)+?(?P=ticks))"
+    r"|(?P<mdrefdef>^[ \t]{0,3}\[[^\]\n]+\]:[ \t]+\S+[^\n]*)"
+    r"|(?P<mdlink>\[[^\]\n]+\]\([^\)\n]+\))"
+    r"|(?P<mdref>\[[^\]\n]+\]\[[^\]\n]*\])"
+    r"|(?P<url>(?:https?|azo)://\S+)",
+    re.MULTILINE,
+)
+
+# Match bracketed single or list citations: [src_01] or [src_01, src_04; span_02]
+# Avoid matching Markdown link syntax `[src_01](...)` or `[src_01][...]`, while matching
+# normal prose punctuation like `[src_01]: ...` and `[src_01] (2020)`.
+_BRACKET_LIST_RE = re.compile(
+    r"\[((?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*)\](?!\(|\[)"
+)
+
+# Match standalone @src_01 / @span_01 / @note_01 not preceded by word chars
+_AT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_@])@((?:src|span|note)_\d+)\b")
+
+_SINGLE_ID_RE = re.compile(r"^(src|span|note)_\d+$")
+
+
+def _uri_for_id(
+    token_id: str,
+    *,
+    source_ids: Set[str],
+    span_ids: Set[str],
+    note_ids: Set[str],
+) -> str | None:
+    if token_id.startswith("src_") and token_id in source_ids:
+        return source_uri(token_id)
+    if token_id.startswith("span_") and token_id in span_ids:
+        return span_uri(token_id)
+    if token_id.startswith("note_") and token_id in note_ids:
+        return note_uri(token_id)
+    return None
+
+
+def _rewrite_prose_segment(
+    segment: str,
+    *,
+    source_ids: Set[str],
+    span_ids: Set[str],
+    note_ids: Set[str],
+) -> str:
+    if not segment or ("src_" not in segment and "span_" not in segment and "note_" not in segment):
+        return segment
+
+    def _replace_bracket(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        parts = re.split(r"(\s*[,;]\s*)", inner)
+        any_expanded = False
+        rebuilt: list[str] = []
+        for part in parts:
+            stripped = part.strip()
+            if _SINGLE_ID_RE.match(stripped):
+                uri = _uri_for_id(
+                    stripped,
+                    source_ids=source_ids,
+                    span_ids=span_ids,
+                    note_ids=note_ids,
+                )
+                if uri is not None:
+                    rebuilt.append(f"[{stripped}]({uri})")
+                    any_expanded = True
+                else:
+                    rebuilt.append(f"[{stripped}]")
+            else:
+                rebuilt.append(part)
+        if not any_expanded:
+            return match.group(0)
+        return "".join(rebuilt)
+
+    def _replace_at(match: re.Match[str]) -> str:
+        token_id = match.group(1)
+        uri = _uri_for_id(
+            token_id,
+            source_ids=source_ids,
+            span_ids=span_ids,
+            note_ids=note_ids,
+        )
+        if uri is None:
+            return match.group(0)
+        return f"[@{token_id}]({uri})"
+
+    step1 = _BRACKET_LIST_RE.sub(_replace_bracket, segment)
+    return _AT_TOKEN_RE.sub(_replace_at, step1)
+
+
+def expand_science_citations(
+    text: str,
+    *,
+    source_ids: Iterable[str],
+    span_ids: Iterable[str],
+    note_ids: Iterable[str],
+) -> str:
+    """Expand registered ``[src_XX]``, ``[span_XX]``, ``[note_XX]``, and ``@id`` into clickable links.
+
+    Preserves fenced code blocks, inline code, existing Markdown links, and raw URLs.
+    """
+    if not text or not isinstance(text, str):
+        return text
+    src_set = set(source_ids)
+    span_set = set(span_ids)
+    note_set = set(note_ids)
+    if not (src_set or span_set or note_set):
+        return text
+    if "src_" not in text and "span_" not in text and "note_" not in text:
+        return text
+
+    out: list[str] = []
+    cursor = 0
+    for match in _PROTECTED_RE.finditer(text):
+        start, end = match.span()
+        if start > cursor:
+            out.append(
+                _rewrite_prose_segment(
+                    text[cursor:start],
+                    source_ids=src_set,
+                    span_ids=span_set,
+                    note_ids=note_set,
+                )
+            )
+        out.append(match.group(0))
+        cursor = end
+    if cursor < len(text):
+        out.append(
+            _rewrite_prose_segment(
+                text[cursor:],
+                source_ids=src_set,
+                span_ids=span_set,
+                note_ids=note_set,
+            )
+        )
+    return "".join(out)
+
+
+class ScienceCitationRenderer(RenderTransformRegistrar):
+    """Automatically link registered science citations on ``USER_RENDER_CHANNEL``."""
+
+    handles = (RenderRequested,)
+    reads = {"entries"}
+    writes: set[str] = set()
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        del emit
+        assert isinstance(event, RenderRequested)
+        if event.channels is not None and USER_RENDER_CHANNEL not in event.channels:
+            return
+        if not state.entries:
+            return
+        durable = workbench_state(state)
+        if not (durable.sources or durable.spans or durable.notes):
+            return
+        for entry in state.entries:
+            if getattr(entry, "forgotten", False):
+                continue
+            role = str(getattr(entry, "role", "") or "")
+            if role not in {"assistant", "user"}:
+                continue
+            entry.append_render_transform(
+                USER_RENDER_CHANNEL,
+                self._transform,
+                name="science citation links",
+            )
+
+    @staticmethod
+    def _transform(messages: list[dict[str, Any]], state: State) -> list[dict[str, Any]]:
+        if not messages:
+            return messages
+        durable = workbench_state(state)
+        src_ids = set(durable.sources.keys())
+        span_ids = set(durable.spans.keys())
+        note_ids = set(durable.notes.keys())
+        if not (src_ids or span_ids or note_ids):
+            return messages
+
+        updated: list[dict[str, Any]] = []
+        changed = False
+        for msg in messages:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str) and content:
+                expanded = expand_science_citations(
+                    content,
+                    source_ids=src_ids,
+                    span_ids=span_ids,
+                    note_ids=note_ids,
+                )
+                if expanded != content:
+                    new_msg = dict(msg)
+                    new_msg["content"] = expanded
+                    updated.append(new_msg)
+                    changed = True
+                    continue
+            updated.append(msg)
+        return updated if changed else messages
+
+
+class SciencePromptAddendum(RenderTransformRegistrar):
+    """Inject user-configured local PDF/OCR tools and active corpus key into ``MODEL_RENDER_CHANNEL``."""
+
+    handles = (RenderRequested,)
+    reads = {"entries"}
+    writes: set[str] = set()
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        del emit
+        assert isinstance(event, RenderRequested)
+        if event.channels is not None and MODEL_RENDER_CHANNEL not in event.channels:
+            return
+        if not state.entries:
+            return
+        state.entries[0].append_render_transform(
+            MODEL_RENDER_CHANNEL,
+            self._transform,
+            name="science workbench runtime config",
+        )
+
+    @staticmethod
+    def _transform(messages: list[dict[str, Any]], state: State) -> list[dict[str, Any]]:
+        if not messages:
+            return messages
+        cfg = workbench_config(state)
+        rt = workbench_runtime(state)
+        durable = workbench_state(state)
+        ckey = effective_corpus_key(state, durable)
+        st = workbench_stats(durable)
+
+        sections: list[str] = [
+            "## Science Workbench Environment",
+            format_local_tools_guidance(cfg, config_path=rt.config_path),
+            (
+                f"### Active Corpus\n"
+                f"- **Corpus key:** `{ckey}` "
+                f"({st['sources']} sources, {st['verified_sources']} verified, "
+                f"{st['fulltext_sources']} full-text, {st['spans']} spans, {st['notes']} notes)"
+            ),
+        ]
+        addendum = "\n\n".join(sections)
+        first = dict(messages[0])
+        first["content"] = f"{first.get('content', '')}\n\n{addendum}"
+        return [first, *messages[1:]]

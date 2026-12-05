@@ -1,4 +1,4 @@
-"""Science Workbench plugin entrypoint for Agent Zoo (pure Python stdlib, strict Sans-I/O)."""
+"""Science Workbench plugin entrypoint for Agent Zoo (strict Sans-I/O)."""
 
 from __future__ import annotations
 
@@ -16,12 +16,19 @@ from agent_utils.core.pipeline import Feature
 from agent_utils.features.buffers import BufferManagerProvider, CloseBuffer
 from agent_utils.features.core import IoFence, ToolRunner
 
+from science_workbench_lib.citation_renderer import (
+    ScienceCitationRenderer,
+    SciencePromptAddendum,
+)
 from science_workbench_lib.components import (
     ScienceIoObserver,
     SciencePanelHandler,
     ScienceSetup,
     ScienceStartup,
     science_commands,
+)
+from science_workbench_lib.corpus_driver import (
+    ScienceCorpusDriver,
 )
 from science_workbench_lib.span_driver import (
     ClipScienceSpanRequest,
@@ -35,11 +42,20 @@ from science_workbench_lib.tools import (
     AttributeSpan,
     CloseScienceSpan,
     GetSource,
+    ImportCorpus,
+    ListCorpora,
     ListSources,
     RegisterSource,
     RemoveSource,
+    SaveCorpus,
+    SetSourceText,
     UpdateClaimStatus,
     UpdateSource,
+)
+from science_workbench_lib.workers import (
+    AskSource,
+    ScienceJobHandler,
+    VerifySource,
 )
 
 
@@ -52,27 +68,36 @@ def science_workbench_feature() -> Feature:
             ScienceSetup(),
             ScienceStartup(),
             ScienceIoObserver(),
+            ScienceJobHandler(),
             SciencePanelHandler(),
+            ScienceCitationRenderer(),
+            SciencePromptAddendum(),
             RegisterSource(),
             UpdateSource(),
+            SetSourceText(),
+            VerifySource(),
+            AskSource(),
             ListSources(),
             GetSource(),
             RemoveSource(),
             AttributeSpan(),
             UpdateClaimStatus(),
             AddResearchNote(),
+            SaveCorpus(),
+            ListCorpora(),
+            ImportCorpus(),
             CloseScienceSpan(),
             *science_commands(),
         ],
         order=[
             IoFence,
             BufferManagerProvider,
-            {ScienceSetup, ScienceStartup, ScienceIoObserver},
+            {ScienceSetup, ScienceStartup, ScienceIoObserver, ScienceJobHandler},
             ToolRunner,
             CloseScienceSpan,
             CloseBuffer,
         ],
-        drivers=[ScienceSpanDriver],
+        drivers=[ScienceCorpusDriver],
         durable_state=SCIENCE_WORKBENCH_DURABLE_SPEC,
     )
 
@@ -85,6 +110,7 @@ def register_features(builder: Any, *, config: Any) -> None:
 
 __all__ = [
     "ClipScienceSpanRequest",
+    "ScienceCorpusDriver",
     "ScienceSpanDriver",
     "register_features",
     "science_workbench_feature",

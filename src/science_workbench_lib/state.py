@@ -1,10 +1,11 @@
-"""Durable and ephemeral state models, BibTeX export, and demo fixtures for Science Workbench."""
+"""Durable & ephemeral state models, downgrade policy, regex spans, and BibTeX export."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import json
 import re
 from typing import Any
@@ -13,18 +14,50 @@ from agent_utils.core.io import OpId
 from agent_utils.core.state import DurableSpec, State
 from agent_zoo.features.ui_panels import internal_panel_uri
 
+from science_workbench_lib.config import (
+    DEFAULT_MAX_SPAN_CHARS,
+    ScienceWorkbenchConfig,
+)
+
 PLUGIN_ID = "science_workbench"
 DURABLE_KEY = "science_workbench"
 RUNTIME_KEY = "science_workbench"
 SPAN_BUFFER_PREFIX = "scispan_"
+REF_BUFFER_PREFIX = "ref_"
 PANEL_SOURCES_ID = "science.sources"
 PANEL_CATALOG_ID = "science.catalog"
 
-VALID_SOURCE_STATUSES: tuple[str, ...] = ("unverified", "reading", "verified", "conflict")
-VALID_CLAIM_STATUSES: tuple[str, ...] = ("unverified", "supported", "disputed")
+VALID_VERIFICATION_STATUSES: tuple[str, ...] = (
+    "unverified",
+    "verifying",
+    "verified",
+    "partial",
+    "unverifiable",
+    "conflict",
+    "failed",
+)
+# Backward-compatible alias for manual/UI lookups.
+VALID_SOURCE_STATUSES: tuple[str, ...] = VALID_VERIFICATION_STATUSES
+
+VALID_ACCESS_TIERS: tuple[str, ...] = ("none", "abstract_only", "full_text")
+VALID_CLAIM_STATUSES: tuple[str, ...] = ("unverified", "supported", "disputed", "stale")
+VALID_TARGET_BUFFERS: tuple[str, ...] = ("fulltext", "abstract")
 VALID_ACTIVE_VIEWS: tuple[str, ...] = ("split", "full", "none")
 VALID_SOURCES_TABS: tuple[str, ...] = ("sources", "claims", "notes")
 VALID_CATALOG_TABS: tuple[str, ...] = ("all", "pinned", "claims", "bibtex")
+
+SUBSTANTIVE_METADATA_FIELDS: frozenset[str] = frozenset(
+    {"title", "authors", "year", "venue", "doi", "url", "local_path"}
+)
+SUBSTANTIVE_TEXT_FIELDS: frozenset[str] = frozenset({"abstract", "fulltext"})
+DOWNGRADE_ELIGIBLE_STATUSES: frozenset[str] = frozenset(
+    {"verified", "partial", "conflict", "unverifiable", "failed"}
+)
+
+MAX_REGEX_PATTERN_LEN = 2000
+MAX_VERIFICATION_LOG_ENTRIES = 20
+
+_REF_BUFFER_RE = re.compile(r"^ref_(src_\d+)_(abstract|fulltext)$")
 
 
 def encode_json(value: Any) -> str:
@@ -35,6 +68,17 @@ def encode_json(value: Any) -> str:
 def utc_now_iso() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_text(text: str) -> str:
+    """Compute hex SHA-256 of a UTF-8 string."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def count_lines(text: str) -> int:
+    if not text:
+        return 0
+    return text.count("\n") + (0 if text.endswith("\n") else 1)
 
 
 def source_uri(source_id: str) -> str:
@@ -53,23 +97,39 @@ def note_uri(note_id: str) -> str:
 
 
 def source_link(source_id: str) -> str:
-    """Return clickable Markdown link for a registered source."""
+    """Return clickable Markdown link for a registered source (for UI rendering)."""
     return f"[{source_id}]({source_uri(source_id)})"
 
 
 def span_link(span_id: str) -> str:
-    """Return clickable Markdown link for an attributed claim/span."""
+    """Return clickable Markdown link for an attributed claim/span (for UI rendering)."""
     return f"[{span_id}]({span_uri(span_id)})"
 
 
 def note_link(note_id: str) -> str:
-    """Return clickable Markdown link for a synthesis note."""
+    """Return clickable Markdown link for a synthesis note (for UI rendering)."""
     return f"[{note_id}]({note_uri(note_id)})"
 
 
 def span_buffer_id(span_id: str) -> str:
-    """Return the readonly special buffer ID for an exact file-clipped span."""
+    """Return the readonly special buffer ID for an attributed span."""
     return f"{SPAN_BUFFER_PREFIX}{span_id}"
+
+
+def ref_abstract_buffer_id(source_id: str) -> str:
+    """Return the readonly special buffer ID for a source's tracked abstract."""
+    return f"{REF_BUFFER_PREFIX}{source_id}_abstract"
+
+
+def ref_fulltext_buffer_id(source_id: str) -> str:
+    """Return the readonly special buffer ID for a source's tracked full text."""
+    return f"{REF_BUFFER_PREFIX}{source_id}_fulltext"
+
+
+def ref_buffer_id(source_id: str, kind: str) -> str:
+    """Return the readonly special buffer ID for ``kind`` (``'fulltext'`` or ``'abstract'``)."""
+    clean = validate_target_buffer(kind)
+    return ref_fulltext_buffer_id(source_id) if clean == "fulltext" else ref_abstract_buffer_id(source_id)
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +145,8 @@ class ScienceWorkbenchState:
     spans: dict[str, dict[str, Any]] = field(default_factory=dict)
     notes: dict[str, dict[str, Any]] = field(default_factory=dict)
     span_buffers: dict[str, str] = field(default_factory=dict)
+    corpus_key: str = ""
+    active_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_view: str = "split"
     last_docked_view: str = "split"
     active_sources_tab: str = "sources"
@@ -92,6 +154,7 @@ class ScienceWorkbenchState:
     next_source_num: int = 1
     next_span_num: int = 1
     next_note_num: int = 1
+    next_job_num: int = 1
     opened_seq: int = 0
 
 
@@ -109,13 +172,29 @@ class ScienceWorkbenchRuntime:
 
     clip_ops: dict[OpId, dict[str, Any]] = field(default_factory=dict)
     export_ops: dict[OpId, str] = field(default_factory=dict)
+    corpus_ops: dict[OpId, dict[str, Any]] = field(default_factory=dict)
+    job_ops: dict[OpId, str] = field(default_factory=dict)
+    observe_ops: dict[OpId, str] = field(default_factory=dict)
+    reobserve_timers: dict[OpId, tuple[str, int]] = field(default_factory=dict)
+    reobserve_attempts: dict[str, int] = field(default_factory=dict)
+    reconciled_key: tuple[str, int] | None = None
+    ref_texts: dict[str, str] = field(default_factory=dict)
+    config: ScienceWorkbenchConfig = field(default_factory=ScienceWorkbenchConfig)
+    config_path: str = ""
+    config_warning: str = ""
+    config_loaded: bool = False
+    hydrated_key: tuple[str, int] | None = None
 
 
 def workbench_state(state: State) -> ScienceWorkbenchState:
     """Return the durable ``ScienceWorkbenchState`` registered under ``science_workbench``."""
     if hasattr(state, "register_durable_spec") and DURABLE_KEY not in getattr(state, "_durable_specs", {}):
         state.register_durable_spec(SCIENCE_WORKBENCH_DURABLE_SPEC)
-    return state.durable(DURABLE_KEY, ScienceWorkbenchState)
+    durable = state.durable(DURABLE_KEY, ScienceWorkbenchState)
+    # Normalize any legacy records loaded from older checkpoints.
+    for src in durable.sources.values():
+        normalize_source_record_inplace(src)
+    return durable
 
 
 def workbench_runtime(state: State) -> ScienceWorkbenchRuntime:
@@ -123,16 +202,44 @@ def workbench_runtime(state: State) -> ScienceWorkbenchRuntime:
     return state.runtime(RUNTIME_KEY, ScienceWorkbenchRuntime)
 
 
+def workbench_config(state: State) -> ScienceWorkbenchConfig:
+    """Return the currently loaded ``ScienceWorkbenchConfig`` (or defaults before IO finishes)."""
+    return workbench_runtime(state).config
+
+
 def span_buffer_provider(state: State, buffer_id: str) -> str | None:
-    """Readonly special-buffer provider for ``scispan_*`` file-clipped spans."""
+    """Readonly special-buffer provider for ``scispan_*`` attributed spans."""
     return workbench_state(state).span_buffers.get(buffer_id)
 
 
+def ref_buffer_provider(state: State, buffer_id: str) -> str | None:
+    """Readonly special-buffer provider for ``ref_src_XX_{abstract,fulltext}``."""
+    rt = workbench_runtime(state)
+    text = rt.ref_texts.get(buffer_id)
+    if text is not None:
+        return text
+    match = _REF_BUFFER_RE.match(str(buffer_id or "").strip())
+    if not match:
+        return None
+    source_id, kind = match.group(1), match.group(2)
+    src = workbench_state(state).sources.get(source_id)
+    if src is None:
+        return None
+    if kind == "abstract":
+        abstract = str(src.get("abstract") or "")
+        return abstract if abstract.strip() else None
+    return None
+
+
 def bind_span_namespace(state: State) -> None:
-    """Register the readonly ``scispan_`` namespace on ``state.buffer_manager`` if present."""
+    """Register readonly ``scispan_`` and ``ref_`` special buffer namespaces on ``state.buffer_manager``."""
     bm = getattr(state, "buffer_manager", None)
     if bm is not None:
         bm.register_special_buffer_namespace(SPAN_BUFFER_PREFIX, span_buffer_provider, replace=True)
+        bm.register_special_buffer_namespace(REF_BUFFER_PREFIX, ref_buffer_provider, replace=True)
+
+
+bind_science_namespaces = bind_span_namespace
 
 
 def next_opened_seq(durable: ScienceWorkbenchState) -> int:
@@ -141,8 +248,26 @@ def next_opened_seq(durable: ScienceWorkbenchState) -> int:
     return durable.opened_seq
 
 
+def effective_corpus_key(state: State, durable: ScienceWorkbenchState | None = None) -> str:
+    """Return the active corpus key, defaulting lazily to the current session ID."""
+    dur = durable if durable is not None else workbench_state(state)
+    if dur.corpus_key and str(dur.corpus_key).strip():
+        return str(dur.corpus_key).strip()
+    try:
+        from agent_zoo.core.feature_state import session_state
+
+        sid = str(session_state(state).session_id or "").strip()
+    except Exception:
+        sid = ""
+    if sid:
+        dur.corpus_key = sid
+        return sid
+    dur.corpus_key = "default"
+    return "default"
+
+
 # ---------------------------------------------------------------------------
-# Normalization & CRUD Helpers (Pure Sans-I/O)
+# Normalization, Validation & Downgrade Policy (Pure Sans-I/O)
 # ---------------------------------------------------------------------------
 
 
@@ -164,11 +289,26 @@ def normalize_tags(tags: Any) -> list[str]:
     return cleaned
 
 
-def validate_source_status(status: str) -> str:
+def validate_verification_status(status: str) -> str:
     norm = str(status or "unverified").strip().lower()
-    if norm not in VALID_SOURCE_STATUSES:
+    # Map legacy "reading" status cleanly to "unverified" when migrating old checkpoints.
+    if norm == "reading":
+        return "unverified"
+    if norm not in VALID_VERIFICATION_STATUSES:
         raise ValueError(
-            f"Invalid source status {status!r}; expected one of {', '.join(VALID_SOURCE_STATUSES)}."
+            f"Invalid verification_status {status!r}; expected one of {', '.join(VALID_VERIFICATION_STATUSES)}."
+        )
+    return norm
+
+
+validate_source_status = validate_verification_status
+
+
+def validate_access_tier(tier: str) -> str:
+    norm = str(tier or "none").strip().lower()
+    if norm not in VALID_ACCESS_TIERS:
+        raise ValueError(
+            f"Invalid access_tier {tier!r}; expected one of {', '.join(VALID_ACCESS_TIERS)}."
         )
     return norm
 
@@ -180,6 +320,131 @@ def validate_claim_status(status: str) -> str:
             f"Invalid verification_status {status!r}; expected one of {', '.join(VALID_CLAIM_STATUSES)}."
         )
     return norm
+
+
+def validate_target_buffer(target_buffer: str) -> str:
+    norm = str(target_buffer or "fulltext").strip().lower()
+    if norm in ("full_text", "fulltext", "full"):
+        return "fulltext"
+    if norm in ("abstract", "abs"):
+        return "abstract"
+    raise ValueError(
+        f"Invalid target_buffer {target_buffer!r}; expected 'fulltext' or 'abstract'."
+    )
+
+
+def compute_access_tier(src: Mapping[str, Any]) -> str:
+    """Compute orthogonal ``access_tier`` from tracked full-text and abstract buffers."""
+    if str(src.get("fulltext_sha256") or "").strip():
+        return "full_text"
+    if str(src.get("abstract_sha256") or "").strip() or str(src.get("abstract") or "").strip():
+        return "abstract_only"
+    return "none"
+
+
+def append_verification_log(
+    src: dict[str, Any],
+    *,
+    status: str,
+    actor: str,
+    reason: str = "",
+    access_tier: str | None = None,
+    changed_fields: Iterable[str] | None = None,
+    sources_consulted: Iterable[str] | None = None,
+) -> None:
+    """Append a bounded provenance audit entry to ``src['verification_log']``."""
+    log = src.get("verification_log")
+    if not isinstance(log, list):
+        log = []
+        src["verification_log"] = log
+    entry: dict[str, Any] = {
+        "timestamp": utc_now_iso(),
+        "status": status,
+        "access_tier": access_tier or compute_access_tier(src),
+        "actor": str(actor or "system").strip(),
+    }
+    if reason:
+        entry["reason"] = str(reason).strip()
+    if changed_fields:
+        entry["changed_fields"] = [str(f) for f in changed_fields]
+    if sources_consulted:
+        entry["sources_consulted"] = [str(u) for u in sources_consulted if str(u).strip()]
+    log.append(entry)
+    if len(log) > MAX_VERIFICATION_LOG_ENTRIES:
+        del log[:-MAX_VERIFICATION_LOG_ENTRIES]
+
+
+def normalize_source_record_inplace(src: dict[str, Any]) -> dict[str, Any]:
+    """Ensure a source record (including legacy checkpoints) has all v2 orthogonal fields."""
+    raw_vstatus = src.get("verification_status") or src.get("status") or "unverified"
+    try:
+        vstatus = validate_verification_status(str(raw_vstatus))
+    except ValueError:
+        vstatus = "unverified"
+    src["verification_status"] = vstatus
+    src["status"] = vstatus
+
+    src.setdefault("source_format", "")
+    src.setdefault("abstract_sha256", "")
+    src.setdefault("abstract_chars", len(str(src.get("abstract") or "")))
+    src.setdefault("abstract_lines", count_lines(str(src.get("abstract") or "")))
+    src.setdefault("abstract_blob_rel", "")
+    src.setdefault("fulltext_sha256", "")
+    src.setdefault("fulltext_chars", 0)
+    src.setdefault("fulltext_lines", 0)
+    src.setdefault("fulltext_blob_rel", "")
+    src.setdefault("verification_sources", [])
+    src.setdefault("verification_summary", "")
+    src.setdefault("verification_log", [])
+    src.setdefault("last_reader_session_id", "")
+    src.setdefault("last_reader_text_sha256", "")
+    src.setdefault("last_reader_buffer", "")
+
+    if str(src.get("abstract") or "").strip() and not src.get("abstract_sha256"):
+        abs_text = str(src["abstract"])
+        src["abstract_sha256"] = sha256_text(abs_text)
+        src["abstract_chars"] = len(abs_text)
+        src["abstract_lines"] = count_lines(abs_text)
+
+    src["access_tier"] = compute_access_tier(src)
+    return src
+
+
+def downgrade_source_if_needed(
+    src: dict[str, Any],
+    changed_fields: Iterable[str],
+    *,
+    reason: str = "",
+    actor: str = "agent",
+) -> tuple[bool, str]:
+    """Downgrade ``verification_status`` to ``unverified`` if substantive metadata/text changed.
+
+    Non-substantive annotations (``tags``, ``findings``, ``notes``, ``pinned``, ``citations``)
+    never trigger a downgrade.
+
+    Returns ``(downgraded, previous_status)``.
+    """
+    normalize_source_record_inplace(src)
+    substantive = sorted(
+        f for f in {str(k).strip() for k in changed_fields}
+        if f in SUBSTANTIVE_METADATA_FIELDS or f in SUBSTANTIVE_TEXT_FIELDS
+    )
+    prior = str(src.get("verification_status") or "unverified")
+    if not substantive or prior not in DOWNGRADE_ELIGIBLE_STATUSES:
+        return False, prior
+
+    src["verification_status"] = "unverified"
+    src["status"] = "unverified"
+    detail = reason or f"Substantive field(s) modified: {', '.join(substantive)}"
+    src["verification_summary"] = f"Downgraded from {prior} to unverified ({detail})."
+    append_verification_log(
+        src,
+        status="unverified",
+        actor=actor,
+        reason=f"Downgraded from {prior}: {detail}",
+        changed_fields=substantive,
+    )
+    return True, prior
 
 
 def allocate_source_id(durable: ScienceWorkbenchState) -> str:
@@ -206,6 +471,14 @@ def allocate_note_id(durable: ScienceWorkbenchState) -> str:
             return candidate
 
 
+def allocate_job_id(durable: ScienceWorkbenchState, prefix: str = "scijob") -> str:
+    while True:
+        candidate = f"{prefix}_{durable.next_job_num:03d}"
+        durable.next_job_num += 1
+        if candidate not in durable.active_jobs:
+            return candidate
+
+
 def create_source_record(
     durable: ScienceWorkbenchState,
     *,
@@ -219,18 +492,22 @@ def create_source_record(
     abstract: str = "",
     findings: str = "",
     tags: Iterable[str] | str | None = None,
-    status: str = "unverified",
+    verification_status: str = "unverified",
+    status: str | None = None,
     pinned: bool = False,
     citations: int | None = None,
     notes: str = "",
+    source_format: str = "",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     clean_title = str(title or "").strip()
     if not clean_title:
         raise ValueError("title must be a non-empty string.")
-    clean_status = validate_source_status(status)
+    raw_status = status if status is not None else verification_status
+    clean_status = validate_verification_status(raw_status)
     clean_year = int(year) if year is not None and str(year).strip() != "" else None
     clean_citations = int(citations) if citations is not None and str(citations).strip() != "" else None
+    clean_abstract = str(abstract or "").strip()
     source_id = allocate_source_id(durable)
     record: dict[str, Any] = {
         "id": source_id,
@@ -241,10 +518,27 @@ def create_source_record(
         "url": str(url or "").strip(),
         "doi": str(doi or "").strip(),
         "local_path": str(local_path or "").strip(),
-        "abstract": str(abstract or "").strip(),
+        "abstract": clean_abstract,
         "findings": str(findings or "").strip(),
         "tags": normalize_tags(tags),
+        "verification_status": clean_status,
         "status": clean_status,
+        "access_tier": "abstract_only" if clean_abstract else "none",
+        "source_format": str(source_format or "").strip(),
+        "abstract_sha256": sha256_text(clean_abstract) if clean_abstract else "",
+        "abstract_chars": len(clean_abstract),
+        "abstract_lines": count_lines(clean_abstract),
+        "abstract_blob_rel": "",
+        "fulltext_sha256": "",
+        "fulltext_chars": 0,
+        "fulltext_lines": 0,
+        "fulltext_blob_rel": "",
+        "verification_sources": [],
+        "verification_summary": "",
+        "verification_log": [],
+        "last_reader_session_id": "",
+        "last_reader_text_sha256": "",
+        "last_reader_buffer": "",
         "pinned": bool(pinned),
         "citations": clean_citations,
         "notes": str(notes or "").strip(),
@@ -254,6 +548,315 @@ def create_source_record(
     return record
 
 
+def set_source_buffer_metadata(
+    src: dict[str, Any],
+    rt: ScienceWorkbenchRuntime,
+    *,
+    kind: str,
+    text: str,
+    sha256_hex: str | None = None,
+    blob_rel: str = "",
+    source_format: str = "",
+) -> tuple[str, bool]:
+    """Attach tracked ``abstract`` or ``fulltext`` content to ``src`` and runtime cache.
+
+    Returns ``(buffer_id, content_changed)``.
+    """
+    normalize_source_record_inplace(src)
+    clean_kind = validate_target_buffer(kind)
+    sid = str(src["id"])
+    digest = sha256_hex or (sha256_text(text) if text else "")
+    buf_id = ref_buffer_id(sid, clean_kind)
+
+    if clean_kind == "fulltext":
+        prior_sha = str(src.get("fulltext_sha256") or "")
+        changed = digest != prior_sha
+        src["fulltext_sha256"] = digest
+        src["fulltext_chars"] = len(text)
+        src["fulltext_lines"] = count_lines(text)
+        if blob_rel:
+            src["fulltext_blob_rel"] = blob_rel
+        elif text and digest:
+            src["fulltext_blob_rel"] = f"blobs/{digest}.txt"
+        elif not text:
+            src["fulltext_blob_rel"] = ""
+        if source_format:
+            src["source_format"] = str(source_format).strip()
+        if text:
+            rt.ref_texts[buf_id] = text
+        else:
+            rt.ref_texts.pop(buf_id, None)
+        if changed and src.get("last_reader_buffer") == "fulltext":
+            src["last_reader_session_id"] = ""
+            src["last_reader_text_sha256"] = ""
+    else:
+        prior_sha = str(src.get("abstract_sha256") or "")
+        changed = digest != prior_sha
+        src["abstract"] = text.strip()
+        src["abstract_sha256"] = digest
+        src["abstract_chars"] = len(text)
+        src["abstract_lines"] = count_lines(text)
+        if blob_rel:
+            src["abstract_blob_rel"] = blob_rel
+        elif text and digest:
+            src["abstract_blob_rel"] = f"blobs/{digest}.txt"
+        elif not text:
+            src["abstract_blob_rel"] = ""
+        if text:
+            rt.ref_texts[buf_id] = text
+        else:
+            rt.ref_texts.pop(buf_id, None)
+        if changed and src.get("last_reader_buffer") == "abstract":
+            src["last_reader_session_id"] = ""
+            src["last_reader_text_sha256"] = ""
+
+    src["access_tier"] = compute_access_tier(src)
+    return buf_id, changed
+
+
+def get_source_tracked_text(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime,
+    source_id: str,
+    kind: str,
+) -> str | None:
+    """Return tracked text for ``(source_id, kind)`` from runtime cache or durable abstract."""
+    clean_kind = validate_target_buffer(kind)
+    buf_id = ref_buffer_id(source_id, clean_kind)
+    cached = rt.ref_texts.get(buf_id)
+    if cached is not None:
+        return cached
+    if clean_kind == "abstract":
+        src = durable.sources.get(source_id)
+        if src is not None:
+            abstract = str(src.get("abstract") or "")
+            if abstract.strip():
+                return abstract
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Regex-Anchored Span Engine (Pure Sans-I/O)
+# ---------------------------------------------------------------------------
+
+
+class SpanMatchError(ValueError):
+    """Structured error raised when a regex span cannot be resolved on a tracked buffer."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def match_regex_span(
+    text: str,
+    start_regex: str,
+    end_regex: str,
+    *,
+    occurrence: int | None = None,
+    max_span_chars: int = DEFAULT_MAX_SPAN_CHARS,
+) -> dict[str, Any]:
+    """Match a ``start_regex`` .. ``end_regex`` span on ``text``.
+
+    - If ``occurrence`` is ``None`` (default), the match must be unique; ambiguity
+      returns a clear error with the count of start matches.
+    - If ``occurrence`` is a positive 1-indexed integer, selects that match of ``start_regex``
+      and pairs it with the earliest ``end_regex`` match ending at or after ``start_match.end()``.
+    """
+    if not isinstance(text, str) or not text:
+        raise SpanMatchError("empty_buffer", "Tracked buffer is empty.")
+    if not isinstance(start_regex, str) or not start_regex:
+        raise SpanMatchError("invalid_regex", "start_regex must be a non-empty regular expression.")
+    if not isinstance(end_regex, str) or not end_regex:
+        raise SpanMatchError("invalid_regex", "end_regex must be a non-empty regular expression.")
+    if len(start_regex) > MAX_REGEX_PATTERN_LEN or len(end_regex) > MAX_REGEX_PATTERN_LEN:
+        raise SpanMatchError(
+            "regex_too_long",
+            f"Regex anchor exceeds {MAX_REGEX_PATTERN_LEN} characters.",
+        )
+    if occurrence is not None and (isinstance(occurrence, bool) or int(occurrence) < 1):
+        raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+
+    try:
+        start_pat = re.compile(start_regex, re.MULTILINE)
+    except re.error as exc:
+        raise SpanMatchError("invalid_regex", f"Invalid start_regex: {exc}") from exc
+    try:
+        end_pat = re.compile(end_regex, re.MULTILINE)
+    except re.error as exc:
+        raise SpanMatchError("invalid_regex", f"Invalid end_regex: {exc}") from exc
+
+    start_matches = list(start_pat.finditer(text))
+    if not start_matches:
+        raise SpanMatchError("start_no_match", "start_regex did not match anywhere in the tracked buffer.")
+
+    def _pair_for_start(sm: re.Match[str]) -> tuple[int, int] | None:
+        for em in end_pat.finditer(text, sm.start()):
+            if em.end() >= sm.end():
+                return sm.start(), em.end()
+        return None
+
+    if occurrence is not None:
+        idx = int(occurrence) - 1
+        if idx >= len(start_matches):
+            raise SpanMatchError(
+                "occurrence_out_of_range",
+                f"start_regex matched {len(start_matches)} time(s), but occurrence={occurrence} was requested.",
+            )
+        chosen = _pair_for_start(start_matches[idx])
+        if chosen is None:
+            raise SpanMatchError(
+                "end_no_match",
+                f"end_regex did not match at or after occurrence {occurrence} of start_regex.",
+            )
+    else:
+        candidates: list[tuple[int, int]] = []
+        for sm in start_matches:
+            pair = _pair_for_start(sm)
+            if pair is not None:
+                candidates.append(pair)
+        if not candidates:
+            raise SpanMatchError(
+                "end_no_match",
+                "end_regex did not match at or after any start_regex match.",
+            )
+        if len(candidates) > 1:
+            raise SpanMatchError(
+                "ambiguous",
+                f"start_regex..end_regex matched {len(candidates)} spans in the buffer; "
+                "use a more specific start_regex/end_regex or pass occurrence=1..N.",
+            )
+        chosen = candidates[0]
+
+    char_start, char_end = chosen
+    quote = text[char_start:char_end]
+    if not quote.strip():
+        raise SpanMatchError("empty_match", "Matched span contains only whitespace.")
+    if len(quote) > max_span_chars:
+        raise SpanMatchError(
+            "span_too_large",
+            f"Matched span is {len(quote):,} chars (limit: {max_span_chars:,}); narrow start_regex/end_regex.",
+        )
+
+    line_start = text.count("\n", 0, char_start) + 1
+    line_end = line_start + quote[:-1].count("\n")
+    return {
+        "quote": quote,
+        "char_start": char_start,
+        "char_end": char_end,
+        "line_start": line_start,
+        "line_end": line_end,
+        "buffer_sha256": sha256_text(text),
+    }
+
+
+def _build_regex_span_buffer_json(record: Mapping[str, Any]) -> str:
+    payload = {
+        "schema": "azo.science-span",
+        "version": 2,
+        "span_id": record.get("id"),
+        "source_id": record.get("source_id"),
+        "target_buffer": record.get("target_buffer"),
+        "buffer_id": ref_buffer_id(str(record["source_id"]), str(record.get("target_buffer") or "fulltext")),
+        "buffer_sha256": record.get("buffer_sha256"),
+        "match": {
+            "mode": "regex_buffer",
+            "start_regex": record.get("start_regex"),
+            "end_regex": record.get("end_regex"),
+            "occurrence": record.get("occurrence"),
+            "status": record.get("match_status", "matched"),
+        },
+        "span": {
+            "text": record.get("quote", ""),
+            "char_start": record.get("char_start"),
+            "char_end": record.get("char_end"),
+            "line_start": record.get("line_start"),
+            "line_end": record.get("line_end"),
+        },
+    }
+    return encode_json(payload)
+
+
+def revalidate_source_spans(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime,
+    source_id: str,
+    target_buffer: str,
+    *,
+    max_span_chars: int = DEFAULT_MAX_SPAN_CHARS,
+) -> dict[str, list[str]]:
+    """Re-evaluate all regex-anchored spans targeting ``(source_id, target_buffer)``.
+
+    - Spans that still match refresh their ``quote``, coordinates, SHA-256, and ``scispan_*`` buffer.
+    - Spans that no longer match are marked ``stale``, their stale quote is cleared (never retained!),
+      and their ``scispan_*`` buffer is removed.
+    """
+    clean_target = validate_target_buffer(target_buffer)
+    text = get_source_tracked_text(durable, rt, source_id, clean_target)
+    refreshed: list[str] = []
+    stale: list[str] = []
+
+    for sp_id, sp in durable.spans.items():
+        if sp.get("source_id") != source_id:
+            continue
+        if sp.get("mode") != "regex_buffer":
+            continue
+        if sp.get("target_buffer") != clean_target:
+            continue
+
+        start_rx = str(sp.get("start_regex") or "")
+        end_rx = str(sp.get("end_regex") or "")
+        occ = sp.get("occurrence")
+
+        if not text:
+            _mark_span_stale(durable, sp, f"Tracked {clean_target} buffer is empty or unavailable.")
+            stale.append(sp_id)
+            continue
+
+        try:
+            matched = match_regex_span(
+                text,
+                start_rx,
+                end_rx,
+                occurrence=int(occ) if occ is not None else None,
+                max_span_chars=max_span_chars,
+            )
+        except SpanMatchError as exc:
+            _mark_span_stale(durable, sp, f"Regex no longer matches updated {clean_target} buffer: {exc}")
+            stale.append(sp_id)
+            continue
+
+        sp["quote"] = matched["quote"]
+        sp["char_start"] = matched["char_start"]
+        sp["char_end"] = matched["char_end"]
+        sp["line_start"] = matched["line_start"]
+        sp["line_end"] = matched["line_end"]
+        sp["buffer_sha256"] = matched["buffer_sha256"]
+        sp["match_status"] = "matched"
+        sp["stale_reason"] = ""
+        if sp.get("verification_status") == "stale":
+            sp["verification_status"] = "unverified"
+        if not sp.get("location") or str(sp.get("location", "")).startswith(("fulltext:L", "abstract:L")):
+            sp["location"] = f"{clean_target}:L{matched['line_start']}-L{matched['line_end']}"
+        durable.span_buffers[span_buffer_id(sp_id)] = _build_regex_span_buffer_json(sp)
+        refreshed.append(sp_id)
+
+    return {"refreshed": refreshed, "stale": stale}
+
+
+def _mark_span_stale(durable: ScienceWorkbenchState, sp: dict[str, Any], reason: str) -> None:
+    sp_id = str(sp["id"])
+    sp["quote"] = ""
+    sp["char_start"] = None
+    sp["char_end"] = None
+    sp["line_start"] = None
+    sp["line_end"] = None
+    sp["match_status"] = "stale"
+    sp["verification_status"] = "stale"
+    sp["stale_reason"] = reason
+    durable.span_buffers.pop(span_buffer_id(sp_id), None)
+
+
 def create_span_record(
     durable: ScienceWorkbenchState,
     *,
@@ -261,7 +864,14 @@ def create_span_record(
     claim: str,
     quote: str,
     location: str = "",
-    mode: str = "passage",
+    mode: str = "regex_buffer",
+    target_buffer: str = "",
+    start_regex: str = "",
+    end_regex: str = "",
+    occurrence: int | None = None,
+    buffer_sha256: str = "",
+    char_start: int | None = None,
+    char_end: int | None = None,
     file_path: str | None = None,
     file_sha256: str | None = None,
     byte_start: int | None = None,
@@ -289,6 +899,15 @@ def create_span_record(
         "quote": quote,
         "location": str(location or "").strip(),
         "mode": mode,
+        "target_buffer": str(target_buffer or "").strip(),
+        "start_regex": str(start_regex or ""),
+        "end_regex": str(end_regex or ""),
+        "occurrence": int(occurrence) if occurrence is not None else None,
+        "buffer_sha256": str(buffer_sha256 or ""),
+        "match_status": "matched",
+        "stale_reason": "",
+        "char_start": char_start,
+        "char_end": char_end,
         "file_path": file_path,
         "file_sha256": file_sha256,
         "byte_start": byte_start,
@@ -302,6 +921,8 @@ def create_span_record(
     durable.spans[span_id] = record
     if citation_json is not None:
         durable.span_buffers[span_buffer_id(span_id)] = citation_json
+    elif mode == "regex_buffer":
+        durable.span_buffers[span_buffer_id(span_id)] = _build_regex_span_buffer_json(record)
     return record
 
 
@@ -354,11 +975,14 @@ def workbench_stats(durable: ScienceWorkbenchState) -> dict[str, int]:
     spans = list(durable.spans.values())
     return {
         "sources": len(sources),
-        "verified_sources": sum(1 for s in sources if s.get("status") == "verified"),
+        "verified_sources": sum(1 for s in sources if s.get("verification_status") == "verified"),
+        "verifying_sources": sum(1 for s in sources if s.get("verification_status") == "verifying"),
+        "fulltext_sources": sum(1 for s in sources if s.get("access_tier") == "full_text"),
         "pinned_sources": sum(1 for s in sources if s.get("pinned")),
         "spans": len(spans),
         "supported_spans": sum(1 for sp in spans if sp.get("verification_status") == "supported"),
         "disputed_spans": sum(1 for sp in spans if sp.get("verification_status") == "disputed"),
+        "stale_spans": sum(1 for sp in spans if sp.get("verification_status") == "stale"),
         "notes": len(durable.notes),
     }
 
@@ -438,10 +1062,10 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "venue": "arXiv",
         "url": "https://arxiv.org/abs/2001.08361",
         "doi": "10.48550/arXiv.2001.08361",
-        "abstract": "Empirical study demonstrating smooth power-law scaling of cross-entropy loss with model size N, dataset size D, and compute C across more than seven orders of magnitude.",
+        "abstract": "Empirical study demonstrating smooth power-law scaling of cross-entropy loss with model size N, dataset size D, and compute C across more than seven orders of magnitude. Optimal performance depends most strongly on scale, weakly on model shape; as compute increases, model size should increase much faster than dataset size (N ~ C^0.73, D ~ C^0.27).",
         "findings": "Proposed allocating ~73% of compute growth to parameter count (N ~ C^0.73, D ~ C^0.27) when fixing learning-rate schedules.",
         "tags": ["scaling-laws", "pretraining", "compute-allocation"],
-        "status": "verified",
+        "verification_status": "verified",
         "pinned": True,
         "citations": 6420,
         "notes": "Foundational baseline; superseded on token-to-parameter ratio by Hoffmann et al. (2022) due to learning-rate schedule horizon.",
@@ -453,10 +1077,10 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "venue": "NeurIPS 2022",
         "url": "https://arxiv.org/abs/2203.15556",
         "doi": "10.48550/arXiv.2203.15556",
-        "abstract": "Re-evaluates compute-optimal frontier across >400 language models (70M to 16B parameters) with matched cosine learning-rate schedules, introducing the 70B Chinchilla model trained on 1.4T tokens.",
+        "abstract": "Re-evaluates compute-optimal frontier across >400 language models (70M to 16B parameters) with matched cosine learning-rate schedules. For every doubling of model size the number of training tokens should also be doubled; Chinchilla uses the same compute budget as Gopher but with 70B parameters and 4x more data (1.4T tokens).",
         "findings": "Parameters and training tokens should scale roughly equally with compute (N ~ C^0.5, D ~ C^0.5, ~20 tokens/parameter).",
         "tags": ["scaling-laws", "chinchilla", "compute-optimal"],
-        "status": "verified",
+        "verification_status": "verified",
         "pinned": True,
         "citations": 5180,
         "notes": "Directly challenges Kaplan's 0.73/0.27 split by matching cosine decay length to training horizon.",
@@ -468,10 +1092,10 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "venue": "NeurIPS 2023",
         "url": "https://arxiv.org/abs/2305.16264",
         "doi": "10.48550/arXiv.2305.16264",
-        "abstract": "Investigates scaling behavior when unique high-quality text tokens are exhausted and epochs must be repeated under fixed compute budgets.",
+        "abstract": "Investigates scaling behavior when unique high-quality text tokens are exhausted and epochs must be repeated under fixed compute budgets. Training for up to 4 epochs of repeated data yields negligible changes to loss compared to having unique data; however, with further repetition, the value of additional epochs decays.",
         "findings": "Up to ~4 epochs of repeated data yield nearly identical loss gains to fresh tokens; beyond 4 epochs diminishing returns follow an exponential decay in effective data.",
         "tags": ["scaling-laws", "data-constrained", "epochs"],
-        "status": "verified",
+        "verification_status": "verified",
         "pinned": False,
         "citations": 690,
         "notes": "Critical extension of Chinchilla when unique token supply is bounded.",
@@ -483,10 +1107,10 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "venue": "ICML 2024",
         "url": "https://arxiv.org/abs/2401.00448",
         "doi": "10.48550/arXiv.2401.00448",
-        "abstract": "Modifies compute-optimal scaling formulations to include expected lifetime inference FLOPs alongside training FLOPs.",
+        "abstract": "Modifies compute-optimal scaling formulations to include expected lifetime inference FLOPs alongside training FLOPs. When inference demand is substantial, it is compute-optimal to train smaller models on significantly more tokens than the Chinchilla ratio prescribes.",
         "findings": "When inference demand exceeds training cost, overtraining smaller models far past 20 tokens/parameter minimizes total lifecycle compute.",
         "tags": ["scaling-laws", "inference-optimal", "overtraining"],
-        "status": "reading",
+        "verification_status": "partial",
         "pinned": True,
         "citations": 310,
         "notes": "Explains industry shift toward heavily overtrained 7B-8B models (e.g., Llama 3 8B on 15T tokens).",
@@ -501,7 +1125,7 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "abstract": "Proposes smoothly broken power-law functional forms to model inflection points, double descent, and phase transitions in downstream task scaling.",
         "findings": "Single power-law extrapolations fail across capability inflection boundaries; broken power laws capture multi-regime slopes accurately.",
         "tags": ["scaling-laws", "extrapolation", "phase-transitions"],
-        "status": "conflict",
+        "verification_status": "conflict",
         "pinned": False,
         "citations": 245,
         "notes": "Downstream metric discontinuity claims remain actively debated relative to metric smoothness artifacts.",
@@ -516,7 +1140,7 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
         "abstract": "Extends empirical scaling law analysis beyond text to images, video, multimodal image-text, and mathematical problem solving.",
         "findings": "Irreducible entropy plus power-law reducible loss holds across modalities, with optimal model size scaling smoothly across domains.",
         "tags": ["scaling-laws", "multimodal", "cross-domain"],
-        "status": "unverified",
+        "verification_status": "unverified",
         "pinned": False,
         "citations": 1290,
         "notes": "Check whether cosine-schedule revision alters cross-modal compute exponents.",
@@ -524,8 +1148,11 @@ _DEMO_SOURCES: tuple[dict[str, Any], ...] = (
 )
 
 
-def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
-    """Populate realistic scaling-law sources, claims/spans, and synthesis notes.
+def populate_demo_dataset(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime | None = None,
+) -> dict[str, int]:
+    """Populate realistic scaling-law sources, regex-anchored spans, and synthesis notes.
 
     Idempotent on titles: if the demo records are already present, avoids duplicating them.
     """
@@ -539,6 +1166,8 @@ def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
             demo_ids.append(existing_by_title[title])
             continue
         rec = create_source_record(durable, **spec)
+        if rt is not None and rec.get("abstract"):
+            rt.ref_texts[ref_abstract_buffer_id(rec["id"])] = rec["abstract"]
         demo_ids.append(rec["id"])
         added_sources += 1
 
@@ -547,45 +1176,68 @@ def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
         {
             "source_id": demo_ids[1],
             "claim": "Compute-optimal training scales model parameters and training tokens equally (~20 tokens per parameter).",
-            "quote": "For every doubling of model size the number of training tokens should also be doubled... Chinchilla uses the same compute budget as Gopher but with 70B parameters and 4x more data.",
-            "location": "Abstract & Section 3.3, Table 3",
-            "mode": "passage",
+            "target_buffer": "abstract",
+            "start_regex": r"For every doubling of model size",
+            "end_regex": r"\(1\.4T tokens\)\.",
+            "location": "Abstract",
             "verification_status": "supported",
-            "verifier_notes": "Confirmed across all three estimation approaches in Hoffmann et al. (2022); Chinchilla 70B @ 1.4T tokens outperforms Gopher 280B @ 300B tokens.",
+            "verifier_notes": "Confirmed across all three estimation approaches in Hoffmann et al. (2022).",
         },
         {
             "source_id": demo_ids[0],
             "claim": "Compute-optimal scaling allocates parameters as N ~ C^0.73 and tokens as D ~ C^0.27.",
-            "quote": "Optimal performance depends most strongly on scale, weakly on model shape... As compute increases, model size should increase much faster than dataset size (N ~ C^0.73, D ~ C^0.27).",
-            "location": "Section 1 & Section 5, Figure 1",
-            "mode": "passage",
+            "target_buffer": "abstract",
+            "start_regex": r"Optimal performance depends most strongly",
+            "end_regex": r"D ~ C\^0\.27\)\.",
+            "location": "Abstract",
             "verification_status": "disputed",
-            "verifier_notes": "Disputed by Hoffmann et al. (2022) [src_02]: fixed learning-rate decay schedule and embedding parameter counting biased Kaplan's exponent toward larger models.",
+            "verifier_notes": f"Disputed by Hoffmann et al. (2022) [{demo_ids[1]}]: fixed learning-rate decay schedule biased Kaplan's exponent.",
         },
         {
             "source_id": demo_ids[2],
             "claim": "Repeating unique pretraining tokens up to 4 epochs causes negligible loss degradation compared to fresh tokens.",
-            "quote": "Training for up to 4 epochs of repeated data yields negligible changes to loss compared to having unique data; however, with further repetition, the value of additional epochs decays.",
-            "location": "Section 1 & Section 4.1",
-            "mode": "passage",
+            "target_buffer": "abstract",
+            "start_regex": r"Training for up to 4 epochs",
+            "end_regex": r"additional epochs decays\.",
+            "location": "Abstract",
             "verification_status": "supported",
             "verifier_notes": "Empirically validated across 400M to 9B parameter runs in Muennighoff et al. (2023).",
         },
         {
             "source_id": demo_ids[3],
             "claim": "Lifetime inference compute shifts optimal training away from Chinchilla toward heavily overtrained smaller models.",
-            "quote": "When inference demand is substantial, it is compute-optimal to train smaller models on significantly more tokens than the Chinchilla ratio prescribes.",
-            "location": "Section 2 & Section 4, Figure 2",
-            "mode": "passage",
+            "target_buffer": "abstract",
+            "start_regex": r"When inference demand is substantial",
+            "end_regex": r"Chinchilla ratio prescribes\.",
+            "location": "Abstract",
             "verification_status": "unverified",
-            "verifier_notes": "Pending full parameter-sensitivity check on serving batch sizes and KV-cache memory bounds.",
+            "verifier_notes": "Pending full-text verification and parameter-sensitivity check.",
         },
     )
     added_spans = 0
     for sp in demo_spans:
         if sp["claim"] in existing_claims:
             continue
-        create_span_record(durable, **sp)
+        src_text = str(durable.sources[sp["source_id"]].get("abstract") or "")
+        matched = match_regex_span(src_text, sp["start_regex"], sp["end_regex"])
+        create_span_record(
+            durable,
+            source_id=sp["source_id"],
+            claim=sp["claim"],
+            quote=matched["quote"],
+            location=sp["location"],
+            mode="regex_buffer",
+            target_buffer=sp["target_buffer"],
+            start_regex=sp["start_regex"],
+            end_regex=sp["end_regex"],
+            buffer_sha256=matched["buffer_sha256"],
+            char_start=matched["char_start"],
+            char_end=matched["char_end"],
+            line_start=matched["line_start"],
+            line_end=matched["line_end"],
+            verification_status=sp["verification_status"],
+            verifier_notes=sp["verifier_notes"],
+        )
         added_spans += 1
 
     existing_note_titles = {nt.get("title") for nt in durable.notes.values()}
@@ -593,8 +1245,7 @@ def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
         {
             "title": "Kaplan vs. Chinchilla Exponent Reconciliation",
             "body": (
-                "The primary divergence between "
-                f"{source_link(demo_ids[0])} (N ~ C^0.73) and {source_link(demo_ids[1])} (N ~ C^0.50) "
+                f"The primary divergence between [{demo_ids[0]}] (N ~ C^0.73) and [{demo_ids[1]}] (N ~ C^0.50) "
                 "stems from two experimental choices:\n\n"
                 "1. **Cosine learning-rate schedule horizon**: Hoffmann et al. tuned the cosine cycle length to each run's exact token budget.\n"
                 "2. **Non-embedding vs. total parameter accounting**: Including embedding parameters shifts small-model slopes."
@@ -604,7 +1255,7 @@ def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
         {
             "title": "Practical Pretraining Frontier (Data + Inference Constraints)",
             "body": (
-                f"Combining {source_link(demo_ids[1])}, {source_link(demo_ids[2])}, and {source_link(demo_ids[3])} "
+                f"Combining [{demo_ids[1]}], [{demo_ids[2]}], and [{demo_ids[3]}] "
                 "suggests a two-axis operating regime:\n\n"
                 "- **Training-FLOP-limited**: Target ~20 tokens/param.\n"
                 "- **Inference-heavy deployment**: Overtrain 5x-100x past Chinchilla using up to 4 epochs of high-quality unique data."
@@ -614,9 +1265,9 @@ def populate_demo_dataset(durable: ScienceWorkbenchState) -> dict[str, int]:
         {
             "title": "Open Question: Extrapolating Downstream Capability Inflections",
             "body": (
-                f"{source_link(demo_ids[4])} models multi-regime slopes via broken power laws, whereas "
-                f"{source_link(demo_ids[5])} emphasizes smooth cross-entropy power laws across modalities. "
-                "Need exact local benchmark evaluations clipped via `attribute_span` to test sharp vs. smooth transitions."
+                f"[{demo_ids[4]}] models multi-regime slopes via broken power laws, whereas "
+                f"[{demo_ids[5]}] emphasizes smooth cross-entropy power laws across modalities. "
+                "Acquire full texts via `verify_source` and anchor exact passages with `attribute_span`."
             ),
             "source_ids": [demo_ids[4], demo_ids[5]],
         },
