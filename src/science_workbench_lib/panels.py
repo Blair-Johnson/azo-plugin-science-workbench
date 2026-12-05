@@ -120,6 +120,14 @@ def _collapsed_summary(durable: ScienceWorkbenchState) -> str:
         bits.append(f"{st['stale_spans']} stale")
     if st["notes"]:
         bits.append(f"{st['notes']} note{'s' if st['notes'] != 1 else ''}")
+    active_workers = sum(
+        1
+        for j in durable.active_jobs.values()
+        if j.get("job_type") != "interactive_reader"
+        and j.get("status") in {"spawning", "running", "cancelling"}
+    )
+    if active_workers:
+        bits.append(f"{active_workers} worker{'s' if active_workers != 1 else ''} active")
     return " · ".join(bits)
 
 
@@ -255,9 +263,8 @@ def _source_detail_node(
         for nt in notes:
             lines.append(f"- {note_link(str(nt['id']))} — {nt.get('title', '')}")
 
-    bib_entry = format_bibtex_entry(src)
     if detailed:
-        lines.extend(["", "### BibTeX", "```bibtex", bib_entry, "```"])
+        lines.extend(["", "### BibTeX", "```bibtex", format_bibtex_entry(src), "```"])
 
     row_actions: tuple[ActionBarItem, ...] = (
         ActionBarItem(
@@ -278,7 +285,7 @@ def _source_detail_node(
         ActionBarItem(
             id=f"copy_bib_{sid}",
             label="copy BibTeX",
-            action=Action.copy_text(bib_entry, label=f"BibTeX ({sid})"),
+            action=Action.emit_event("copy_bib", payload={"item_id": sid}),
         ),
         ActionBarItem(
             id=f"pin_{sid}",
@@ -384,7 +391,7 @@ def _claim_detail_node(
             ActionBarItem(
                 id=f"copy_bib_{sp_id}",
                 label="copy BibTeX",
-                action=Action.copy_text(format_bibtex_entry(src), label=f"BibTeX ({sid})"),
+                action=Action.emit_event("copy_bib", payload={"item_id": sp_id}),
             )
         )
     action_items.extend(
@@ -487,7 +494,6 @@ def _build_sources_rows(
                     "access": access_tone,
                 },
                 meta={
-                    "bibtex": format_bibtex_entry(src),
                     "cite": f"[{sid}]",
                     "link": source_link(sid),
                     "full_uri": internal_panel_uri(PANEL_CATALOG_ID, tab_id="all", item_id=sid),
@@ -508,7 +514,6 @@ def _build_claims_rows(
     for sp in durable.spans.values():
         sp_id = str(sp["id"])
         sid = str(sp.get("source_id") or "")
-        linked_src = durable.sources.get(sid)
         status = str(sp.get("verification_status") or "unverified")
         marker, marker_tone = _claim_marker(status)
         loc = str(sp.get("location") or "")
@@ -533,7 +538,6 @@ def _build_claims_rows(
                 meta={
                     "cite": f"[{sp_id}]",
                     "link": span_link(sp_id),
-                    "bibtex": format_bibtex_entry(linked_src) if linked_src is not None else "",
                     "full_uri": internal_panel_uri(PANEL_CATALOG_ID, tab_id="claims", item_id=sp_id),
                 },
                 detail=_claim_detail_node(durable, sp, detailed=detailed),
@@ -724,7 +728,7 @@ def build_sources_panel(
                 id="copy_bibtex",
                 label="copy bibtex",
                 key="y",
-                action=Action.copy_text("{{meta.bibtex}}", label="BibTeX"),
+                action=Action.emit_event("copy_bib"),
             ),
             ActionBarItem(
                 id="full_view",

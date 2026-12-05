@@ -174,6 +174,7 @@ class ScienceWorkbenchRuntime:
     export_ops: dict[OpId, str] = field(default_factory=dict)
     corpus_ops: dict[OpId, dict[str, Any]] = field(default_factory=dict)
     job_ops: dict[OpId, str] = field(default_factory=dict)
+    cancel_ops: dict[OpId, str] = field(default_factory=dict)
     observe_ops: dict[OpId, str] = field(default_factory=dict)
     reobserve_timers: dict[OpId, tuple[str, int]] = field(default_factory=dict)
     reobserve_attempts: dict[str, int] = field(default_factory=dict)
@@ -374,6 +375,43 @@ def append_verification_log(
         del log[:-MAX_VERIFICATION_LOG_ENTRIES]
 
 
+MAX_READER_LOG_ENTRIES = 20
+
+
+def append_reader_log(
+    src: dict[str, Any],
+    *,
+    job_id: str,
+    status: str,
+    buffer_kind: str = "fulltext",
+    question_count: int = 0,
+    buffer_id: str = "",
+    summary: str = "",
+    error: str = "",
+) -> None:
+    """Append a bounded reader-run record to ``src['reader_log']``."""
+    log = src.get("reader_log")
+    if not isinstance(log, list):
+        log = []
+        src["reader_log"] = log
+    entry: dict[str, Any] = {
+        "timestamp": utc_now_iso(),
+        "job_id": str(job_id or "").strip(),
+        "status": str(status or "completed").strip(),
+        "buffer_kind": str(buffer_kind or "fulltext").strip(),
+        "question_count": int(question_count or 0),
+    }
+    if buffer_id:
+        entry["buffer_id"] = str(buffer_id).strip()
+    if summary:
+        entry["summary"] = str(summary).strip()[:240]
+    if error:
+        entry["error"] = str(error).strip()[:240]
+    log.append(entry)
+    if len(log) > MAX_READER_LOG_ENTRIES:
+        del log[:-MAX_READER_LOG_ENTRIES]
+
+
 def normalize_source_record_inplace(src: dict[str, Any]) -> dict[str, Any]:
     """Ensure a source record (including legacy checkpoints) has all v2 orthogonal fields."""
     raw_vstatus = src.get("verification_status") or src.get("status") or "unverified"
@@ -396,6 +434,7 @@ def normalize_source_record_inplace(src: dict[str, Any]) -> dict[str, Any]:
     src.setdefault("verification_sources", [])
     src.setdefault("verification_summary", "")
     src.setdefault("verification_log", [])
+    src.setdefault("reader_log", [])
     src.setdefault("last_reader_session_id", "")
     src.setdefault("last_reader_text_sha256", "")
     src.setdefault("last_reader_buffer", "")
@@ -536,6 +575,7 @@ def create_source_record(
         "verification_sources": [],
         "verification_summary": "",
         "verification_log": [],
+        "reader_log": [],
         "last_reader_session_id": "",
         "last_reader_text_sha256": "",
         "last_reader_buffer": "",

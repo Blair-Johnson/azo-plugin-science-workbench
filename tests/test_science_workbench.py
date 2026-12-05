@@ -1181,3 +1181,318 @@ def test_short_source_label_handles_anonymous_parenthetical_and_distinct_worker_
     id2 = _worker_session_id("rlm", parent_sid="sess1", job_id="sciver_002", source_id="src_02")
     assert id1.startswith("rlm_") and len(id1) == 12
     assert id1[:8] != id2[:8]
+
+
+# ---------------------------------------------------------------------------
+# 11. Job IDs, Buffer-Backed Reader Delivery, reader_log, rlm_status/cancel_rlm, & Batch Bursts
+# ---------------------------------------------------------------------------
+
+
+def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp_path: Path) -> None:
+    from agent_utils.core.events import TurnSettled
+    from agent_zoo.events import SessionStopResult, StopSession
+    from agent_zoo.features.turn.idle_policy import has_active_child_jobs
+
+    sess, sim, frontend, drv, fs_drv, captured = _build_session(tmp_path)
+    stop_ops: list[tuple[Any, Any]] = []
+    sim.register_handler(StopSession, lambda op_id, req, _sim: (stop_ops.append((op_id, req)), SimPending)[1])
+    try:
+        sim.inject(SessionReady(session_id="sess-obs"))
+        sim.run_until_idle()
+
+        # Register 4 sources with full text so we can test verify + ask + batching + cancel.
+        for i in range(1, 5):
+            _run_tool(sim, "register_source", {"title": f"Paper {i}", "authors": f"Author{i}", "year": 2026}, f"reg_{i}")
+            _run_tool(
+                sim,
+                "set_source_text",
+                {"source_id": f"src_{i:02d}", "kind": "fulltext", "text": f"# Paper {i}\nFull text body {i}.\n"},
+                f"ft_{i}",
+            )
+
+        # Even if user's config.yaml had a legacy high max_inline_answer_chars=24000,
+        # reader delivery MUST still clamp inline answers safely and ALWAYS create a scratch buffer.
+        workbench_runtime(sess.state).config = ScienceWorkbenchConfig.from_dict(
+            {"limits": {"max_inline_answer_chars": 24_000}}
+        )
+
+        # 1. verify_source and ask_source both return job_id and register in rlm_status + idle_policy.
+        tc_v = _run_tool(sim, "verify_source", {"source_id": "src_01"}, "v1")
+        assert not tc_v.error
+        assert "Dispatched verifier for [src_01]" in tc_v.result
+        assert "job_id=sciver_001" in tc_v.result
+        v_op, v_req = _captured_of(captured, SpawnSession)[-1]
+
+        tc_a = _run_tool(sim, "ask_source", {"source_id": "src_02", "questions": ["Q1?", "Q2?"]}, "a1")
+        assert not tc_a.error
+        assert "Dispatched reader for [src_02]" in tc_a.result
+        assert "job_id=sciask_002" in tc_a.result
+        a_op, a_req = _captured_of(captured, SpawnSession)[-1]
+
+        assert has_active_child_jobs(sess.state) is True
+
+        # rlm_status sees both science workers (by listing AND by job_id OR child_session_id!).
+        tc_st = _run_tool(sim, "rlm_status", {"include_completed": False, "refresh": False}, "st1")
+        assert not tc_st.error
+        assert "sciver_001" in tc_st.result
+        assert "sciask_002" in tc_st.result
+        assert "source=science-workbench" in tc_st.result
+
+        tc_st_child = _run_tool(sim, "rlm_status", {"job_id": v_req.session_id, "refresh": False}, "st2")
+        assert not tc_st_child.error
+        assert "sciver_001" in tc_st_child.result
+
+        # 2. cancel_rlm cancels an active science worker cleanly.
+        tc_v3 = _run_tool(sim, "verify_source", {"source_id": "src_03"}, "v3")
+        assert "job_id=sciver_003" in tc_v3.result
+        tc_cancel = _run_tool(sim, "cancel_rlm", {"job_id": "sciver_003", "reason": "no longer needed"}, "c3")
+        assert not tc_cancel.error
+        assert "sciver_003" in tc_cancel.result
+        assert len(stop_ops) == 1
+        stop_op_id, stop_req = stop_ops[-1]
+        assert stop_req.result_key == "sciver_003"
+        sim.inject(IoCompleted(op_id=stop_op_id, value=SessionStopResult(status="stopped")))
+        sim.run_until_idle()
+        assert workbench_state(sess.state).active_jobs["sciver_003"]["status"] == "cancelled"
+        assert workbench_state(sess.state).sources["src_03"]["verification_status"] == "unverified"
+
+        # 3. Complete verifier (with 1,200-char single-line Evidence) + large reader (12,000 chars)
+        #    + short reader (120 chars) ALL in a single batch while active_llm is busy!
+        tc_a4 = _run_tool(sim, "ask_source", {"source_id": "src_04", "questions": ["Short Q?"]}, "a4")
+        assert "job_id=sciask_004" in tc_a4.result
+        a4_op, _ = _captured_of(captured, SpawnSession)[-1]
+
+        # Seed an assistant entry and hold delivery with active_llm so all 3 batch together.
+        sess.state.entries.append(
+            Entry(messages=[{"role": "assistant", "content": "working"}], index=len(sess.state.entries), step=1)
+        )
+        sess.state.active_llm = "op_llm_busy"
+
+        long_evidence = (
+            "Verified across arXiv API, OpenAlex, and Crossref with full author alignment. " * 15
+        ).strip()
+        assert 1000 < len(long_evidence) < 2000
+        sim.inject(
+            IoCompleted(
+                op_id=v_op,
+                value={
+                    "summary": "Verified src_01",
+                    "outputs": {
+                        "verification_report": json.dumps(
+                            {
+                                "verification_status": "verified",
+                                "reason": long_evidence,
+                                "sources_consulted": ["https://arxiv.org/abs/2601.00001", "https://openalex.org/W1"],
+                            }
+                        )
+                    },
+                },
+            )
+        )
+        # 12,000-char reader answer (previously pasted inline without a buffer and mangled!)
+        medium_huge_answers = "\n".join(
+            f"Q1 detail line {i}: " + ("evidence " * 12).strip() for i in range(100)
+        )
+        assert 10_000 < len(medium_huge_answers) < 20_000
+        sim.inject(
+            IoCompleted(
+                op_id=a_op,
+                value={
+                    "summary": "Answered Q1 and Q2 thoroughly from Section 3.",
+                    "outputs": {"answers": medium_huge_answers},
+                },
+            )
+        )
+        # Short reader answer (always gets a scratch buffer AND shows inline!)
+        sim.inject(
+            IoCompleted(
+                op_id=a4_op,
+                value={
+                    "summary": "Short concise answer.",
+                    "outputs": {"answers": "Short Q answer: 42 Hz (Section 2)."},
+                },
+            )
+        )
+        sim.run_until_idle()
+
+        # Release active_llm -> TurnSettled delivers all 3 in one merged batch!
+        sess.state.active_llm = None
+        sim.inject(TurnSettled())
+        sim.run_until_idle()
+
+        delivered = sess.state.entries[-1].messages[0]["content"]
+        # All 3 completion headers + job IDs survived intact!
+        assert "job=sciver_001" in delivered
+        assert "job=sciask_002" in delivered
+        assert "job=sciask_004" in delivered
+        # 1,200-char single-line Evidence was NOT cut in the middle!
+        assert long_evidence in delivered
+        # Medium-large reader spilled cleanly to a buffer with NO redundant Preview and NO truncation!
+        assert "Preview:" not in delivered
+        assert "[Interrupt truncated by safety cap before delivery.]" not in delivered
+        # Short reader BOTH stored in a buffer AND shown inline!
+        assert "42 Hz (Section 2)" in delivered
+
+        buf2 = workbench_state(sess.state).active_jobs["sciask_002"].get("answer_buffer_id", "")
+        buf4 = workbench_state(sess.state).active_jobs["sciask_004"].get("answer_buffer_id", "")
+        assert buf2 and buf2 in delivered
+        assert buf4 and buf4 in delivered
+        assert _read_buf(sess, buf2) == medium_huge_answers
+        assert _read_buf(sess, buf4) == "Short Q answer: 42 Hz (Section 2)."
+
+        # 4. get_source surfaces reader_log with job_id and buffer_id!
+        tc_gs = _run_tool(sim, "get_source", {"source_id": "src_02"}, "gs2")
+        assert not tc_gs.error
+        assert "recent_reader_log:" in tc_gs.result
+        assert "sciask_002" in tc_gs.result
+        assert f"buffer={buf2}" in tc_gs.result
+
+        # 5. All science workers terminal -> idle_policy reports False.
+        assert has_active_child_jobs(sess.state) is False
+        frontend.raise_if_failed()
+    finally:
+        drv.close()
+        fs_drv.close()
+
+
+def test_science_cancel_edge_cases_and_large_corpus_chunked_ws_delivery(tmp_path: Path) -> None:
+    import asyncio
+    import aiohttp
+    from agent_zoo.events import SessionStopResult, StopSession
+    from agent_zoo.transport.session_io import SessionIO
+    from agent_zoo.transport.websocket import SessionWebSocketServer
+    from agent_zoo.transport.ws_client_state import ModernWsClientState
+    from science_workbench_lib.panels import build_catalog_panel, build_sources_panel
+
+    sess, sim, frontend, drv, fs_drv, captured = _build_session(tmp_path)
+    stop_ops: list[tuple[Any, Any]] = []
+    sim.register_handler(StopSession, lambda op_id, req, _sim: (stop_ops.append((op_id, req)), SimPending)[1])
+    try:
+        sim.inject(SessionReady(session_id="sess-cancel-edge"))
+        sim.run_until_idle()
+
+        for i in range(1, 4):
+            _run_tool(sim, "register_source", {"title": f"Edge Paper {i}", "year": 2026}, f"er_{i}")
+            _run_tool(
+                sim,
+                "set_source_text",
+                {"source_id": f"src_{i:02d}", "kind": "fulltext", "text": f"Full text {i}\n"},
+                f"eft_{i}",
+            )
+
+        # Case A (Finding #1): StopSession returns status="result_ready" with completed result -> MUST complete!
+        _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q?"]}, "ea1")
+        _run_tool(sim, "cancel_rlm", {"job_id": "sciask_001", "reason": "stop"}, "ec1")
+        stop_op1, _ = stop_ops[-1]
+        sim.inject(
+            IoCompleted(
+                op_id=stop_op1,
+                value=SessionStopResult(
+                    status="result_ready",
+                    result={"summary": "Finished just in time.", "outputs": {"answers": "Final answer."}},
+                ),
+            )
+        )
+        sim.run_until_idle()
+        assert workbench_state(sess.state).active_jobs["sciask_001"]["status"] == "completed"
+        assert any("Finished just in time." in m for m in _all_interrupt_texts(sess))
+
+        # Case B (Finding #1 + #5): StopSession returns not_cancelled / IoFailed -> reverts to running!
+        _run_tool(sim, "verify_source", {"source_id": "src_02"}, "ev2")
+        _run_tool(sim, "cancel_rlm", {"job_id": "sciver_002", "reason": "try stop"}, "ec2")
+        # While cancelling, duplicate verify_source MUST be rejected (Finding #5).
+        tc_dup = _run_tool(sim, "verify_source", {"source_id": "src_02"}, "ev2_dup")
+        assert "ERROR:" in tc_dup.result
+        stop_op2, _ = stop_ops[-1]
+        sim.inject(IoCompleted(op_id=stop_op2, value=SessionStopResult(status="not_cancelled", note="busy")))
+        sim.run_until_idle()
+        assert workbench_state(sess.state).active_jobs["sciver_002"]["status"] == "running"
+
+        # Case C (Finding #3): Watched spawn op fails while status=="cancelling" -> cancels cleanly (restores prior_status)!
+        _run_tool(sim, "verify_source", {"source_id": "src_03"}, "ev3")
+        v3_op, _ = _captured_of(captured, SpawnSession)[-1]
+        _run_tool(sim, "cancel_rlm", {"job_id": "sciver_003", "reason": "user abort"}, "ec3")
+        sim.inject(IoFailed(op_id=v3_op, error="terminated by signal"))
+        sim.run_until_idle()
+        assert workbench_state(sess.state).active_jobs["sciver_003"]["status"] == "cancelled"
+        assert workbench_state(sess.state).sources["src_03"]["verification_status"] == "unverified"
+
+        # Case D (Structural state-chunking-v1): Even a >1.5 MiB untruncated panel (120 verbose
+        # sources + 240 verbose spans) transfers intact over WebSocket with zero clipping!
+        dur = workbench_state(sess.state)
+        for idx in range(4, 121):
+            sid = f"src_{idx:03d}"
+            dur.sources[sid] = {
+                "id": sid,
+                "title": f"Large Corpus Paper {idx} on State Space Models",
+                "authors": "Alice Smith, Bob Jones, Carol Lee",
+                "year": 2026,
+                "venue": "IEEE Transactions on Signal Processing",
+                "doi": f"10.1109/TSP.2026.{idx:05d}",
+                "url": f"https://arxiv.org/abs/2601.{idx:05d}",
+                "abstract": ("Detailed scientific abstract describing selective state spaces. " * 30).strip(),
+                "findings": ("Key empirical finding with quantitative ablation results. " * 25).strip(),
+                "verification_status": "verified",
+                "status": "verified",
+                "access_tier": "full_text",
+                "verification_summary": ("Confirmed across arXiv, OpenAlex, and Crossref. " * 20).strip(),
+                "verification_log": [
+                    {"timestamp": "2026-12-05T03:47:00Z", "status": "verified", "actor": "science-verifier", "reason": "x" * 1000}
+                ],
+                "tags": ["ssm", "rf"],
+                "pinned": idx % 10 == 0,
+            }
+            for j in range(2):
+                sp_id = f"span_{idx:03d}_{j}"
+                dur.spans[sp_id] = {
+                    "id": sp_id,
+                    "source_id": sid,
+                    "claim": f"Paper {idx} achieves state-of-the-art accuracy on benchmark {j}.",
+                    "quote": ("Verbatim excerpt from Table II showing strong gains across SNR regimes. " * 20).strip(),
+                    "verification_status": "supported",
+                    "mode": "regex_buffer",
+                    "target_buffer": "fulltext",
+                    "location": "Table II",
+                }
+        panel_dict = build_sources_panel(dur).to_dict()
+        raw_bytes = len(json.dumps(panel_dict, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        assert raw_bytes > 1_048_576, f"Expected >1 MiB untruncated panel, got {raw_bytes}"
+
+        async def _verify_chunked_ws_transfer() -> None:
+            io = SessionIO(session_id="sess-big-science")
+            io.set("ui.panel.science.sources", panel_dict)
+            srv = SessionWebSocketServer(io, host="127.0.0.1", port=0)
+            await srv.start()
+            try:
+                proto = ModernWsClientState(max_frame_bytes=1_048_576)
+                async with aiohttp.ClientSession() as http:
+                    async with http.ws_connect(srv.websocket_url) as ws:
+                        proto.feed_text(await ws.receive_str())
+                        sub = proto.build_subscribe_modern_frame(
+                            state_keys=(),
+                            state_prefixes=("ui.",),
+                            max_frame_bytes=1_048_576,
+                            state_chunking=True,
+                        )
+                        proto.mark_modern_subscribed()
+                        await ws.send_json(sub)
+                        seen: list[str] = []
+                        while "ui.panel.science.sources" not in proto.state:
+                            raw = await asyncio.wait_for(ws.receive_str(), timeout=5.0)
+                            assert len(raw.encode("utf-8")) <= 1_048_576
+                            r = proto.feed_text(raw)
+                            assert r.protocol_error is None
+                            seen.append(r.frame["type"])
+                        assert "state_chunk_start" in seen
+                        assert "state_chunk_end" in seen
+                        assert proto.state["ui.panel.science.sources"] == panel_dict
+            finally:
+                await srv.stop()
+
+        asyncio.run(_verify_chunked_ws_transfer())
+        # Catalog panel also builds full untruncated payload cleanly.
+        assert build_catalog_panel(dur).panel_id == PANEL_CATALOG_ID
+        frontend.raise_if_failed()
+    finally:
+        drv.close()
+        fs_drv.close()

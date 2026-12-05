@@ -29,7 +29,8 @@ DEFAULT_LOCAL_TOOLS_GUIDANCE = (
 )
 
 DEFAULT_MAX_READER_INLINE_CHARS = 280_000
-DEFAULT_MAX_INLINE_ANSWER_CHARS = 24_000
+DEFAULT_MAX_INLINE_ANSWER_CHARS = 1_500
+MAX_SAFE_INLINE_ANSWER_CHARS = 3_000
 DEFAULT_MAX_BATCH_QUESTIONS = 12
 DEFAULT_MAX_SPAN_CHARS = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 1500
@@ -68,8 +69,10 @@ limits:
   # Full texts up to this size are injected directly in context for science-reader sessions.
   # Larger texts are attached as input://source_text with mandatory full-coverage reading.
   max_reader_inline_chars: 280000
-  # Reader answers up to this size are delivered inline; larger answers spill cleanly to a buffer.
-  max_inline_answer_chars: 24000
+  # Full reader answers are always persisted to a scratch buffer; answers up to this
+  # size are also shown inline in the completion notice (0 = summary + buffer ID only,
+  # hard-capped at 3000 chars to prevent interrupt truncation).
+  max_inline_answer_chars: 1500
   # Maximum questions allowed in a single ask_source batch call.
   max_batch_questions: 12
   # Maximum characters captured by a single regex-anchored span citation.
@@ -184,10 +187,13 @@ class ScienceWorkbenchConfig:
                     DEFAULT_MAX_READER_INLINE_CHARS,
                     minimum=16_000,
                 ),
-                max_inline_answer_chars=_positive_int(
-                    limits.get("max_inline_answer_chars"),
-                    DEFAULT_MAX_INLINE_ANSWER_CHARS,
-                    minimum=2_000,
+                max_inline_answer_chars=min(
+                    _positive_int(
+                        limits.get("max_inline_answer_chars"),
+                        DEFAULT_MAX_INLINE_ANSWER_CHARS,
+                        minimum=0,
+                    ),
+                    MAX_SAFE_INLINE_ANSWER_CHARS,
                 ),
                 max_batch_questions=_positive_int(
                     limits.get("max_batch_questions"),

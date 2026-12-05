@@ -57,13 +57,24 @@ from agent_zoo.events import (
     SessionSource,
     SessionSpawnResult,
     SessionSpec,
+    SessionStopResult,
     ShutdownRequested,
     SpawnSession,
+    StopSession,
 )
-from agent_zoo.features.rlm.models import extract_result_doc
+from agent_zoo.features.rlm.models import (
+    RLM_TERMINAL_STATUSES,
+    ExternalRLMJobProvider,
+    ExternalRLMJobView,
+    extract_result_doc,
+    register_external_rlm_job_provider,
+)
 from agent_zoo.features.ui_panels import notify_panel
 
-from science_workbench_lib.config import format_local_tools_guidance
+from science_workbench_lib.config import (
+    MAX_SAFE_INLINE_ANSWER_CHARS,
+    format_local_tools_guidance,
+)
 from science_workbench_lib.corpus_driver import (
     IngestFileToCorpusRequest,
     SaveCorpusBlobRequest,
@@ -72,6 +83,7 @@ from science_workbench_lib.panels import publish_active_panels
 from science_workbench_lib.state import (
     PANEL_SOURCES_ID,
     allocate_job_id,
+    append_reader_log,
     append_verification_log,
     compute_access_tier,
     count_lines,
@@ -98,6 +110,7 @@ TAG_VERIFY_SPAWN = "science_verify_spawn"
 TAG_ASK_SPAWN = "science_ask_spawn"
 TAG_INTERACTIVE_SPAWN = "science_interactive_spawn"
 TAG_JOB_ADOPT = "science_job_adopt"
+TAG_JOB_CANCEL = "science_job_cancel"
 TAG_JOB_OBSERVE = "science_job_observe"
 TAG_JOB_REOBSERVE_TIMER = "science_job_reobserve_timer"
 TAG_JOB_LIFECYCLE = "science_job_lifecycle"
@@ -110,6 +123,7 @@ _SCIENCE_JOB_TAGS = frozenset(
         TAG_ASK_SPAWN,
         TAG_INTERACTIVE_SPAWN,
         TAG_JOB_ADOPT,
+        TAG_JOB_CANCEL,
         TAG_JOB_OBSERVE,
         TAG_JOB_REOBSERVE_TIMER,
         TAG_JOB_LIFECYCLE,
@@ -119,7 +133,6 @@ _RECONCILE_HOLD = "science_worker_reconcile"
 MAX_REOBSERVE_RETRIES = 6
 REOBSERVE_DELAY_S = 0.5
 MAX_TERMINAL_JOBS = 25
-MAX_INLINE_ANSWER_CHARS = 6000
 
 
 def _clean_inline(text: str) -> str:
@@ -515,7 +528,7 @@ def launch_verify_source(
         if (
             existing.get("job_type") == "verify"
             and existing.get("source_id") == sid
-            and existing.get("status") in {"spawning", "running"}
+            and existing.get("status") in {"spawning", "running", "cancelling"}
         ):
             csid = existing.get("child_session_id") or existing.get("job_id")
             return False, f"Verification is already running for {sid} (session {csid})."
@@ -591,10 +604,12 @@ def launch_verify_source(
     }
     rt.job_ops[op_id] = job_id
     state.dirty = True
+    ensure_science_job_provider(state)
     publish_active_panels(state)
     return (
         True,
-        f"Dispatched verifier for [{sid}] ({short_label}) — verification results will arrive on completion.",
+        f"Dispatched verifier for [{sid}] ({short_label}, job_id={job_id}) — "
+        "verification results will arrive on completion.",
     )
 
 
@@ -756,12 +771,14 @@ def launch_ask_source(
     }
     rt.job_ops[op_id] = job_id
     state.dirty = True
+    ensure_science_job_provider(state)
+    publish_active_panels(state)
     q_noun = "question" if len(q_list) == 1 else "questions"
     mode_tag = "resumed" if is_resume else "fresh"
     return (
         True,
-        f"Dispatched reader for [{sid}] ({len(q_list)} {q_noun}, {buffer_kind}, {mode_tag}){resumed_note} — "
-        "answers will arrive on completion.",
+        f"Dispatched reader for [{sid}] ({len(q_list)} {q_noun}, {buffer_kind}, {mode_tag}, job_id={job_id})"
+        f"{resumed_note} — answers will arrive on completion.",
     )
 
 
@@ -907,9 +924,16 @@ def _apply_verifier_report(
     rt = workbench_runtime(state)
     cfg = workbench_config(state)
     sid = str(job.get("source_id") or "")
+    job_id = str(job.get("job_id") or "")
+    job_part = f" | job={job_id}" if job_id else ""
     src = durable.sources.get(sid)
     if src is None:
-        _queue_interrupt(state, emit, f"[Science verification complete: {sid}] Source was removed before completion.")
+        publish_active_panels(state)
+        _queue_interrupt(
+            state,
+            emit,
+            f"[Science verification complete: {sid}{job_part}] Source was removed before completion.",
+        )
         return
 
     raw_report = str(outputs.get("verification_report") or "").strip()
@@ -934,7 +958,7 @@ def _apply_verifier_report(
         _queue_interrupt(
             state,
             emit,
-            f"[Science verification failed: {sid}] Worker did not return verification_report JSON. "
+            f"[Science verification failed: {sid}{job_part}] Worker did not return verification_report JSON. "
             f"Summary: {_clean_inline(summary) or '(none)'}",
         )
         return
@@ -955,7 +979,7 @@ def _apply_verifier_report(
         _queue_interrupt(
             state,
             emit,
-            f"[Science verification failed: {sid}] Malformed verification_report JSON ({exc}).",
+            f"[Science verification failed: {sid}{job_part}] Malformed verification_report JSON ({exc}).",
         )
         return
 
@@ -1095,6 +1119,7 @@ def _apply_verifier_report(
         )
         rt.corpus_ops[op] = {
             "op_type": "verifier_file_ingest",
+            "job_id": str(job.get("job_id") or ""),
             "source_id": sid,
             "kind": "fulltext",
             "source_format": source_format or "text",
@@ -1142,6 +1167,7 @@ def _apply_verifier_report(
             updated_meta=updated_meta,
             stale_spans=stale_all,
             reason=reason,
+            job_id=str(job.get("job_id") or ""),
         ),
     )
 
@@ -1153,12 +1179,14 @@ def _format_verification_interrupt(
     stale_spans: Sequence[str],
     reason: str,
     ingest_warning: str = "",
+    job_id: str = "",
 ) -> str:
     sid = str(src["id"])
     label = _short_source_label(src)
     vstatus = str(src.get("verification_status") or "unverified")
     tier = str(src.get("access_tier") or "none")
-    lines = [f"[Science verification: {label} -> {vstatus} | access={tier}]"]
+    job_part = f" | job={job_id}" if job_id else ""
+    lines = [f"[Science verification: {label} -> {vstatus} | access={tier}{job_part}]"]
     if tier == "full_text":
         lines.append(
             f"Full text ready: {ref_fulltext_buffer_id(sid)} "
@@ -1187,6 +1215,7 @@ def _apply_ask_result(
     durable = workbench_state(state)
     cfg = workbench_config(state)
     sid = str(job.get("source_id") or "")
+    job_id = str(job.get("job_id") or "")
     src = durable.sources.get(sid)
     if src is not None:
         src["last_reader_session_id"] = str(job.get("child_session_id") or "")
@@ -1202,31 +1231,59 @@ def _apply_ask_result(
     q_noun = "question" if q_count == 1 else "questions"
     buf_kind = str(job.get("buffer_kind") or "fulltext")
     label = _short_source_label(src) if src is not None else sid
-    header = f"[Science reader complete: {label} ({q_count} {q_noun}, {buf_kind})]"
+    job_part = f", job={job_id}" if job_id else ""
+    header = f"[Science reader complete: {label} ({q_count} {q_noun}, {buf_kind}{job_part})]"
     caution = (
         "\nNote: Answered from ABSTRACT ONLY (full text not yet acquired)."
         if buf_kind == "abstract"
         else ""
     )
-    inline_cap = cfg.limits.max_inline_answer_chars
 
-    if answers and len(answers) <= inline_cap:
-        body = f"{header}{caution}\n{answers}"
-    elif answers:
+    buf_id = ""
+    buf_note = ""
+    if answers:
         bm = getattr(state, "buffer_manager", None)
-        buf_note = ""
         if bm is not None:
             buf_id, _ = bm.create_scratch_buffer(
                 answers,
-                path=f"<ask_source:{sid}>",
+                path=f"<ask_source:{sid}:{job_id or 'reader'}>",
                 turn=int(getattr(state, "step", 0) or 0),
             )
-            buf_note = f"\nFull answers ({len(answers):,} chars) stored in buffer `{buf_id}` — inspect with `view(buffer={buf_id!r})`."
-        preview = answers[:1800].rstrip() + "…"
-        body = f"{header}{caution}\nSummary: {_clean_inline(summary) or '(see buffer)'}{buf_note}\n\nPreview:\n{preview}"
-    else:
-        body = f"{header}{caution}\nSummary: {_clean_inline(summary) or '(no answer text returned)'}"
+            job["answer_buffer_id"] = buf_id
+            buf_note = (
+                f"\nFull answers ({len(answers):,} chars) stored in buffer `{buf_id}` "
+                f"— inspect with `view(buffer={buf_id!r})`."
+            )
 
+    clean_summary = _clean_inline(summary)
+    if src is not None:
+        append_reader_log(
+            src,
+            job_id=job_id,
+            status="completed",
+            buffer_kind=buf_kind,
+            question_count=q_count,
+            buffer_id=buf_id,
+            summary=clean_summary,
+        )
+
+    inline_cap = min(max(0, int(cfg.limits.max_inline_answer_chars)), MAX_SAFE_INLINE_ANSWER_CHARS)
+    if answers and inline_cap > 0 and len(answers) <= inline_cap:
+        summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
+        body = f"{header}{caution}{summary_line}{buf_note}\n\n{answers}"
+    elif answers and buf_id:
+        body = f"{header}{caution}\nSummary: {clean_summary or '(see buffer)'}{buf_note}"
+    elif answers:
+        # Fallback when buffer_manager is unavailable: include a bounded excerpt.
+        excerpt = answers[: min(len(answers), MAX_SAFE_INLINE_ANSWER_CHARS)].rstrip()
+        if len(excerpt) < len(answers):
+            excerpt += "…"
+        summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
+        body = f"{header}{caution}{summary_line}\n\n{excerpt}"
+    else:
+        body = f"{header}{caution}\nSummary: {clean_summary or '(no answer text returned)'}"
+
+    publish_active_panels(state)
     _queue_interrupt(state, emit, body)
 
 
@@ -1309,6 +1366,92 @@ class AskSource(Tool):
 
 
 # ---------------------------------------------------------------------------
+# External RLM Job Provider Registration (for rlm_status / cancel_rlm / idle)
+# ---------------------------------------------------------------------------
+
+
+def list_science_external_jobs(state: State) -> list[ExternalRLMJobView]:
+    """Expose Science Workbench verifier & reader workers to core ``rlm_status``."""
+    durable = workbench_state(state)
+    views: list[ExternalRLMJobView] = []
+    for jid, job in sorted(durable.active_jobs.items()):
+        jtype = str(job.get("job_type") or "")
+        if jtype == "interactive_reader":
+            continue
+        raw_status = str(job.get("status") or "spawning")
+        norm_status = "launching" if raw_status == "spawning" else raw_status
+        sid = str(job.get("source_id") or "")
+        task_name = f"{jtype}:{sid}" if jtype and sid else str(job.get("title") or jid)
+        summary = str(job.get("summary") or "")
+        buf_id = str(job.get("answer_buffer_id") or "")
+        if buf_id and buf_id not in summary:
+            summary = f"{summary} (buffer={buf_id})" if summary else f"buffer={buf_id}"
+        views.append(
+            ExternalRLMJobView(
+                job_id=jid,
+                status=norm_status,
+                task_name=task_name,
+                profile=str(job.get("profile") or job.get("model_name") or ""),
+                child_session_id=str(job.get("child_session_id") or ""),
+                instance_id=str(job.get("instance_id") or ""),
+                summary=summary,
+                error=str(job.get("error") or ""),
+                source="science-workbench",
+                is_terminal=norm_status in RLM_TERMINAL_STATUSES,
+                can_cancel=True,
+            )
+        )
+    return views
+
+
+def cancel_science_job(state: State, job_id: str, reason: str = "") -> str:
+    """Cancel an active Science Workbench verifier or reader worker via ``StopSession``."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    job = durable.active_jobs.get(job_id)
+    if job is None:
+        raise ValueError(f"Unknown science worker job_id {job_id!r}")
+    status = str(job.get("status") or "")
+    if status in RLM_TERMINAL_STATUSES:
+        return f"Science worker job {job_id} is already {status}."
+    if status == "cancelling":
+        return f"Cancellation already in progress for science worker job {job_id}."
+
+    job["status"] = "cancelling"
+    job["error"] = _clean_inline(reason or "cancel_rlm")
+    op_id = state.io.submit(
+        StopSession(
+            session_id=str(job.get("child_session_id") or ""),
+            instance_id=str(job.get("instance_id") or ""),
+            result_key=job_id,
+            mode="terminate",
+            spawned_policy="terminate",
+            reason=str(reason or "cancel_rlm"),
+            save=True,
+            check_result_before_stop=True,
+        ),
+        tag=TAG_JOB_CANCEL,
+        meta={"job_id": job_id, "source_id": str(job.get("source_id") or "")},
+    )
+    rt.cancel_ops[op_id] = job_id
+    state.dirty = True
+    publish_active_panels(state)
+    return f"Cancellation requested for science worker job {job_id}."
+
+
+def ensure_science_job_provider(state: State) -> None:
+    """Register the Science Workbench job provider on ``state`` (idempotent)."""
+    register_external_rlm_job_provider(
+        state,
+        ExternalRLMJobProvider(
+            name="science-workbench",
+            list_jobs=list_science_external_jobs,
+            cancel_job=cancel_science_job,
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Lifecycle & Restart-Recovery Handler for Science Worker Sessions
 # ---------------------------------------------------------------------------
 
@@ -1348,11 +1491,13 @@ class ScienceJobHandler:
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, SessionReady):
+            ensure_science_job_provider(state)
             if event.restored:
                 self._reconcile_on_restore(state)
             return
 
         if isinstance(event, SessionRestored):
+            ensure_science_job_provider(state)
             self._reconcile_on_restore(state)
             return
 
@@ -1370,7 +1515,7 @@ class ScienceJobHandler:
                 job_id, attempt = rt.reobserve_timers.pop(event.op_id)
                 durable = workbench_state(state)
                 job = durable.active_jobs.get(job_id)
-                if job is not None and job.get("status") in {"spawning", "running"}:
+                if job is not None and job.get("status") in {"spawning", "running", "cancelling"}:
                     op_id = state.io.submit(
                         ObserveSession(
                             session_id=str(job.get("child_session_id") or ""),
@@ -1414,6 +1559,7 @@ class ScienceJobHandler:
             return
         rt.reconciled_key = key
         rt.observe_ops.clear()
+        rt.cancel_ops.clear()
         rt.reobserve_timers.clear()
         rt.reobserve_attempts.clear()
 
@@ -1421,7 +1567,7 @@ class ScienceJobHandler:
         for job_id, job in list(durable.active_jobs.items()):
             if job.get("job_type") == "interactive_reader":
                 continue
-            if job.get("status") not in {"spawning", "running"}:
+            if job.get("status") not in {"spawning", "running", "cancelling"}:
                 continue
             op_id = state.io.submit(
                 ObserveSession(
@@ -1452,7 +1598,7 @@ class ScienceJobHandler:
             return
         durable = workbench_state(state)
         job = durable.active_jobs.get(job_id)
-        if job is None:
+        if job is None or job.get("status") in RLM_TERMINAL_STATUSES:
             return
         payload = event.payload
         if isinstance(payload, SessionProgress):
@@ -1460,7 +1606,7 @@ class ScienceJobHandler:
                 job["instance_id"] = payload.instance_id
             if payload.session_id:
                 job["child_session_id"] = payload.session_id
-            if payload.status:
+            if payload.status and job.get("status") != "cancelling":
                 job["status"] = payload.status
             state.dirty = True
 
@@ -1476,10 +1622,13 @@ class ScienceJobHandler:
         job = durable.active_jobs.get(str(event.result_key or ""))
         if job is None and event.session_id:
             for cand in durable.active_jobs.values():
-                if cand.get("status") in {"spawning", "running"} and cand.get("child_session_id") == event.session_id:
+                if (
+                    cand.get("status") in {"spawning", "running", "cancelling"}
+                    and cand.get("child_session_id") == event.session_id
+                ):
                     job = cand
                     break
-        if job is not None and job.get("status") in {"spawning", "running"}:
+        if job is not None and job.get("status") in {"spawning", "running", "cancelling"}:
             raw = dict(event.result) if isinstance(event.result, Mapping) else {}
             if event.artifacts:
                 outputs = dict(raw.get("outputs") or {}) if isinstance(raw.get("outputs"), Mapping) else {}
@@ -1497,10 +1646,19 @@ class ScienceJobHandler:
         if event.op_id in rt.observe_ops:
             job_id = rt.observe_ops.pop(event.op_id)
             job = durable.active_jobs.get(job_id)
-            if job is not None and job.get("status") in {"spawning", "running"}:
+            if job is not None and job.get("status") in {"spawning", "running", "cancelling"}:
                 self._handle_restore_observation(job, event.value, state, emit)
             self._finish_reconcile_if_idle(state)
             event.stop()
+            return
+
+        # 1b. Cancellation completion
+        if event.op_id in rt.cancel_ops:
+            job_id = rt.cancel_ops.pop(event.op_id)
+            job = durable.active_jobs.get(job_id)
+            event.stop()
+            if job is not None and job.get("status") not in RLM_TERMINAL_STATUSES:
+                self._handle_cancel_result(job, event.value, state, emit)
             return
 
         # 2. Spawn / adopt completion
@@ -1520,6 +1678,14 @@ class ScienceJobHandler:
 
         doc = extract_result_doc(event.value)
         if not doc:
+            if job.get("status") == "cancelling":
+                self._cancel_worker_job(
+                    job,
+                    str(job.get("error") or "cancelled"),
+                    state,
+                    emit,
+                )
+                return
             self._fail_worker_job(job, "worker exited before calling finish_rlm", state, emit, orphaned=True)
             return
         self._complete_worker_job(job, doc, state, emit)
@@ -1531,10 +1697,30 @@ class ScienceJobHandler:
         if event.op_id in rt.observe_ops:
             job_id = rt.observe_ops.pop(event.op_id)
             job = durable.active_jobs.get(job_id)
-            if job is not None and job.get("status") in {"spawning", "running"}:
+            if job is not None and job.get("status") == "cancelling":
+                self._cancel_worker_job(
+                    job,
+                    str(job.get("error") or f"cancelled ({event.error})"),
+                    state,
+                    emit,
+                )
+            elif job is not None and job.get("status") in {"spawning", "running"}:
                 self._fail_worker_job(job, f"restore observation failed: {event.error}", state, emit, orphaned=True)
             self._finish_reconcile_if_idle(state)
             event.stop()
+            return
+
+        if event.op_id in rt.cancel_ops:
+            job_id = rt.cancel_ops.pop(event.op_id)
+            job = durable.active_jobs.get(job_id)
+            event.stop()
+            if job is not None and job.get("status") not in RLM_TERMINAL_STATUSES:
+                self._handle_cancel_not_confirmed(
+                    job,
+                    str(event.error or "cancel request failed"),
+                    state,
+                    emit,
+                )
             return
 
         job_id = rt.job_ops.pop(event.op_id, None)
@@ -1554,6 +1740,15 @@ class ScienceJobHandler:
             msg = f"Failed to launch interactive reader for {job.get('source_id')}: {job['error']}"
             notify_panel(state, PANEL_SOURCES_ID, msg)
             emit(EmitNotice(text=msg, level="error"))
+            return
+
+        if job.get("status") == "cancelling":
+            self._cancel_worker_job(
+                job,
+                str(job.get("error") or event.error or "cancelled"),
+                state,
+                emit,
+            )
             return
 
         self._fail_worker_job(job, str(event.error or "worker failed"), state, emit)
@@ -1582,6 +1777,34 @@ class ScienceJobHandler:
                     )
                     rt.reobserve_timers[timer_op] = (job_id, attempt + 1)
                     return
+            if job.get("status") == "cancelling":
+                if is_live_running:
+                    job["instance_id"] = value.instance_id or (
+                        live.instance_id if live else job.get("instance_id", "")
+                    )
+                    op_id = state.io.submit(
+                        StopSession(
+                            session_id=str(job.get("child_session_id") or ""),
+                            instance_id=str(job.get("instance_id") or ""),
+                            result_key=job_id,
+                            mode="terminate",
+                            spawned_policy="terminate",
+                            reason=str(job.get("error") or "science_cancel_restore"),
+                            save=True,
+                            check_result_before_stop=True,
+                        ),
+                        tag=TAG_JOB_CANCEL,
+                    )
+                    rt.cancel_ops[op_id] = job_id
+                    state.dirty = True
+                    return
+                self._cancel_worker_job(
+                    job,
+                    str(job.get("error") or "cancelled before reload/restart"),
+                    state,
+                    emit,
+                )
+                return
             if is_live_running:
                 job["instance_id"] = value.instance_id or (live.instance_id if live else job.get("instance_id", ""))
                 job["status"] = "running"
@@ -1644,8 +1867,18 @@ class ScienceJobHandler:
         state: State,
         emit: EmitFn,
     ) -> None:
-        if job.get("status") in {"completed", "failed", "orphaned", "cancelled"}:
+        if job.get("status") in RLM_TERMINAL_STATUSES:
             return
+        rt = workbench_runtime(state)
+        job_id = str(job.get("job_id") or "")
+        for op_id, jid in list(rt.job_ops.items()):
+            if jid == job_id:
+                rt.job_ops.pop(op_id, None)
+                state.io.cancel(op_id)
+        for op_id, jid in list(rt.cancel_ops.items()):
+            if jid == job_id:
+                rt.cancel_ops.pop(op_id, None)
+                state.io.cancel(op_id)
         doc = extract_result_doc(raw_doc)
         outputs: dict[str, str] = {}
         raw_outputs = doc.get("outputs")
@@ -1675,6 +1908,131 @@ class ScienceJobHandler:
         _prune_terminal_jobs(workbench_state(state).active_jobs)
         emit(CheckpointRequested(reason=f"science_job_completed:{job['job_id']}"))
 
+    def _handle_cancel_result(
+        self,
+        job: dict[str, Any],
+        value: Any,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if isinstance(value, SessionStopResult):
+            status = str(value.status or "").strip().lower()
+            if status == "result_ready" and value.result is not None:
+                self._complete_worker_job(job, value.result, state, emit)
+                return
+            if status == "stopped":
+                self._cancel_worker_job(
+                    job,
+                    str(value.note or job.get("error") or "cancelled"),
+                    state,
+                    emit,
+                )
+                return
+            if status == "stopping":
+                # Keep status="cancelling" until watched session exits or completes.
+                state.dirty = True
+                return
+            self._handle_cancel_not_confirmed(
+                job,
+                str(value.note or f"cancellation not confirmed ({status or 'unknown'})"),
+                state,
+                emit,
+            )
+            return
+        # Non-SessionStopResult fallback (e.g. legacy mock returning dict/None)
+        if isinstance(value, Mapping) and value.get("result") is not None:
+            self._complete_worker_job(job, value["result"], state, emit)
+            return
+        self._cancel_worker_job(job, str(job.get("error") or "cancelled"), state, emit)
+
+    def _handle_cancel_not_confirmed(
+        self,
+        job: dict[str, Any],
+        reason: str,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if job.get("status") in RLM_TERMINAL_STATUSES:
+            return
+        clean_reason = _clean_inline(reason) or "cancellation not confirmed"
+        job["status"] = "running"
+        job["error"] = ""
+        state.dirty = True
+        publish_active_panels(state)
+        sid = str(job.get("source_id") or "")
+        job_id = str(job.get("job_id") or "")
+        kind = "verification" if job.get("job_type") == "verify" else "reader"
+        _queue_interrupt(
+            state,
+            emit,
+            f"[Science {kind} not cancelled: {sid} | job={job_id}] {clean_reason}.",
+        )
+
+    def _cancel_worker_job(
+        self,
+        job: dict[str, Any],
+        reason: str,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if job.get("status") in RLM_TERMINAL_STATUSES:
+            return
+        rt = workbench_runtime(state)
+        job_id = str(job.get("job_id") or "")
+        for op_id, jid in list(rt.job_ops.items()):
+            if jid == job_id:
+                rt.job_ops.pop(op_id, None)
+                state.io.cancel(op_id)
+        for op_id, jid in list(rt.cancel_ops.items()):
+            if jid == job_id:
+                rt.cancel_ops.pop(op_id, None)
+                state.io.cancel(op_id)
+        clean_reason = _clean_inline(reason) or "cancelled"
+        job["status"] = "cancelled"
+        job["error"] = clean_reason
+        job["finished_at"] = utc_now_iso()
+        state.dirty = True
+
+        sid = str(job.get("source_id") or "")
+        durable = workbench_state(state)
+        src = durable.sources.get(sid)
+        if job.get("job_type") == "verify":
+            if src is not None:
+                prior = str(job.get("prior_status") or "unverified")
+                if src.get("verification_status") == "verifying":
+                    src["verification_status"] = prior
+                    src["status"] = prior
+                append_verification_log(
+                    src,
+                    status=str(src.get("verification_status") or prior),
+                    actor="science-verifier",
+                    reason=f"Verification worker {job_id} cancelled: {clean_reason}",
+                )
+            _queue_interrupt(
+                state,
+                emit,
+                f"[Science verification cancelled: {sid} | job={job_id}] {clean_reason}.",
+            )
+        elif job.get("job_type") == "ask":
+            if src is not None:
+                append_reader_log(
+                    src,
+                    job_id=job_id,
+                    status="cancelled",
+                    buffer_kind=str(job.get("buffer_kind") or "fulltext"),
+                    question_count=len(job.get("questions") or []),
+                    error=clean_reason,
+                )
+            _queue_interrupt(
+                state,
+                emit,
+                f"[Science reader cancelled: {sid} | job={job_id}] {clean_reason}.",
+            )
+
+        publish_active_panels(state)
+        _prune_terminal_jobs(durable.active_jobs)
+        emit(CheckpointRequested(reason=f"science_job_cancelled:{job_id}"))
+
     def _fail_worker_job(
         self,
         job: dict[str, Any],
@@ -1684,9 +2042,19 @@ class ScienceJobHandler:
         *,
         orphaned: bool = False,
     ) -> None:
-        if job.get("status") in {"completed", "failed", "orphaned", "cancelled"}:
+        if job.get("status") in RLM_TERMINAL_STATUSES:
             return
+        rt = workbench_runtime(state)
         clean_reason = _clean_inline(reason)
+        job_id = str(job.get("job_id") or "")
+        for op_id, jid in list(rt.job_ops.items()):
+            if jid == job_id:
+                rt.job_ops.pop(op_id, None)
+                state.io.cancel(op_id)
+        for op_id, jid in list(rt.cancel_ops.items()):
+            if jid == job_id:
+                rt.cancel_ops.pop(op_id, None)
+                state.io.cancel(op_id)
         job["status"] = "orphaned" if orphaned else "failed"
         job["error"] = clean_reason
         job["finished_at"] = utc_now_iso()
@@ -1706,18 +2074,29 @@ class ScienceJobHandler:
                     actor="science-verifier",
                     reason=clean_reason,
                 )
-                publish_active_panels(state)
+            publish_active_panels(state)
             _queue_interrupt(
                 state,
                 emit,
-                f"[Science verification failed: {sid}] {clean_reason}. "
+                f"[Science verification failed: {sid} | job={job_id}] {clean_reason}. "
                 f"Re-run verify_source({sid!r}) or update metadata manually.",
             )
         elif job.get("job_type") == "ask":
+            src = durable.sources.get(sid)
+            if src is not None:
+                append_reader_log(
+                    src,
+                    job_id=job_id,
+                    status=job["status"],
+                    buffer_kind=str(job.get("buffer_kind") or "fulltext"),
+                    question_count=len(job.get("questions") or []),
+                    error=clean_reason,
+                )
+            publish_active_panels(state)
             _queue_interrupt(
                 state,
                 emit,
-                f"[Science reader failed: {sid}] {clean_reason}. Re-run ask_source({sid!r}, ...) to retry.",
+                f"[Science reader failed: {sid} | job={job_id}] {clean_reason}. Re-run ask_source({sid!r}, ...) to retry.",
             )
 
         _prune_terminal_jobs(durable.active_jobs)

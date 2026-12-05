@@ -78,6 +78,7 @@ from science_workbench_lib.tools import (
 from science_workbench_lib.workers import (
     _format_verification_interrupt,
     _queue_interrupt,
+    ensure_science_job_provider,
     launch_interactive_source_reader,
     launch_verify_source,
 )
@@ -198,6 +199,7 @@ class ScienceSetup:
         del event, emit
         workbench_state(state)
         bind_science_namespaces(state)
+        ensure_science_job_provider(state)
 
 
 class ScienceStartup:
@@ -213,6 +215,7 @@ class ScienceStartup:
         durable = workbench_state(state)
         rt = workbench_runtime(state)
         bind_science_namespaces(state)
+        ensure_science_job_provider(state)
         effective_corpus_key(state, durable)
         if not rt.config_loaded:
             _submit_config_load(state, notify_user=False)
@@ -406,6 +409,7 @@ class ScienceIoObserver:
                 stale_spans=stale_spans,
                 reason=reason,
                 ingest_warning=ingest_warning,
+                job_id=str(pending.get("job_id") or ""),
             ),
         )
 

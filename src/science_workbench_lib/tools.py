@@ -1027,6 +1027,22 @@ class GetSource(Tool):
                     + (f": {entry['reason']}" if entry.get("reason") else "")
                 )
 
+        rlog = src.get("reader_log") or []
+        if rlog:
+            lines.append("recent_reader_log:")
+            for entry in rlog[-5:]:
+                jid = str(entry.get("job_id") or "")
+                qcnt = int(entry.get("question_count") or 0)
+                bkind = str(entry.get("buffer_kind") or "fulltext")
+                bid = str(entry.get("buffer_id") or "")
+                buf_part = f" buffer={bid}" if bid else ""
+                detail = str(entry.get("summary") or entry.get("error") or "").strip()
+                lines.append(
+                    f"  - {entry.get('timestamp', '')} [{entry.get('status', '')}] {jid} "
+                    f"({qcnt}q, {bkind}{buf_part})"
+                    + (f": {detail}" if detail else "")
+                )
+
         missing = _missing_core_fields(src)
         if missing:
             lines.append(f"missing: {', '.join(missing)}")
@@ -1874,9 +1890,10 @@ def apply_imported_corpus(
             new_sid = allocate_source_id(durable)
 
         src_copy["id"] = new_sid
-        # Reset ephemeral reader session linkage across corpus import.
+        # Reset ephemeral reader session linkage and session-scoped scratch buffer refs across corpus import.
         src_copy["last_reader_session_id"] = ""
         src_copy["last_reader_text_sha256"] = ""
+        src_copy["reader_log"] = []
         durable.sources[new_sid] = src_copy
         sid_map[str(old_sid)] = new_sid
         added_sources += 1
