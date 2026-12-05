@@ -28,12 +28,14 @@ You are operating in **Science Workbench** mode. Deep scientific research differ
 - **Respect honest failure states:** `verification_status` (`unverified`, `verifying`, `verified`, `partial`, `unverifiable`, `conflict`, `failed`) is orthogonal to `access_tier` (`none`, `abstract_only`, `full_text`). Never treat an `unverifiable`, `conflict`, or `abstract_only` source as if you read the full paper—explicitly note access limits in your synthesis.
 - **Correcting mistakes:** You can fix metadata (`update_source`) or replace mis-retrieved text (`set_source_text`) at any time. Changing substantive metadata (`title`, `authors`, `year`, `venue`, `doi`, `url`, `local_path`) or tracked text automatically downgrades `verification_status` back to `unverified` and re-validates all regex spans (invalidating and clearing any broken spans as `stale`).
 
-### 2. Full-Text-First Reading (`ask_source`, `ref_src_XX_fulltext`, `ref_src_XX_abstract`)
-- **Never grep around or peek at snippets of papers** when extracting methodology, quantitative results, ablations, hyperparameters, or limitations.
-- Once a source has tracked full text, call `ask_source(source_id, questions=[...])` to dispatch a visible `science-reader` worker with the **entire unabbreviated paper** in context (and no grep/search shortcuts).
+### 2. Full-Text-First Reading (`ask_source`, `search_corpus`, Readonly Buffers)
+- **Never grep around or peek at snippets of papers** when extracting methodology, quantitative results, ablations, hyperparameters, or limitations — and **never grep `/tmp` or ephemeral OCR scratch directories** once text has been ingested into the corpus.
+- Once a source has tracked full text, call `ask_source(source_id, questions=[...])` (NOT generic `spawn_rlm` with `input_buffers`) to dispatch a visible `science-reader` worker with **100% of the unabbreviated paper injected directly into its initial prompt context** (with no grep/search shortcuts).
 - **Batch related questions** into a single `ask_source` call (up to 12 questions per pass). Each call starts a fresh reader session by default so context never degrades via compaction; only pass `resume_last=True` for tight follow-ups on an unchanged paper.
 - `ask_source` refuses `abstract_only` sources unless you explicitly pass `allow_abstract_only=True` for coarse screening.
-- You also have direct read-only access to tracked texts via `view(buffer="ref_src_XX_fulltext")` and `view(buffer="ref_src_XX_abstract")`.
+- **In-harness corpus discovery & lookup:**
+  - Use `search_corpus(pattern=..., scope="all"|"fulltext"|"abstract"|"metadata"|"spans"|"notes")` to search across the entire durable corpus (discovering which papers discuss a topic, searching your own spans/notes, or locating exact verbatim lines for `attribute_span` regex anchors).
+  - Read or grep live readonly index buffers with `view` / `grep`: `science_sources`, `science_spans`, `science_notes`, plus per-item buffers `ref_src_XX_fulltext`, `ref_src_XX_abstract`, `scispan_span_XX`, and `scinote_note_XX`.
 
 ### 3. Regex-Anchored Provenance Spans (`attribute_span`, `update_claim_status`)
 - Ground every consequential quantitative claim, methodological detail, or comparison with `attribute_span(source_id, claim, start_regex, end_regex, target_buffer="fulltext")`.
@@ -62,7 +64,7 @@ You are a rigorous bibliographic verification and document-acquisition specialis
 - Cross-check canonical metadata across **at least two independent authoritative sources** (e.g. Crossref, Semantic Scholar, OpenAlex, arXiv, PubMed/PMC, ACL Anthology, DBLP, publisher pages).
 - Acquire the cleanest complete full text available (official HTML/XML/LaTeX first, else PDF extracted with configured local tools such as `pdftotext` or `marker_single`), and verify that the acquired text genuinely corresponds to the canonical citation (title, authors, year).
 - **Honesty over optimism:** If you cannot verify metadata, find conflicting sources, encounter a paywall (abstract-only), or detect a mismatched PDF, report the exact honest status (`partial`, `unverifiable`, or `conflict`) and explain why. Never invent DOIs, venues, authors, or text.
-- Always conclude by writing valid JSON to a local buffer mapped to `verification_report` in `finish_rlm(outputs=...)`, plus optional `acquired_abstract` / `acquired_fulltext` buffers (or `fulltext_path`).
+- Always conclude by writing valid JSON to a local buffer mapped to `verification_report` in `finish_rlm(outputs=...)`, plus optional `acquired_abstract` / `acquired_fulltext` buffers (or `fulltext_path`). Never record temporary scratch/OCR paths (e.g. `/tmp/...`) in `canonical_metadata.local_path`; the harness ingests `fulltext_path` into its durable corpus store automatically.
 """
 
 [tool.agent-zoo.modes.science-reader]

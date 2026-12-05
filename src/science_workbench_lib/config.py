@@ -66,9 +66,6 @@ corpus:
   default_scope: "session"
 
 limits:
-  # Full texts up to this size are injected directly in context for science-reader sessions.
-  # Larger texts are attached as input://source_text with mandatory full-coverage reading.
-  max_reader_inline_chars: 280000
   # Full reader answers are always persisted to a scratch buffer; answers up to this
   # size are also shown inline in the completion notice (0 = summary + buffer ID only,
   # hard-capped at 3000 chars to prevent interrupt truncation).

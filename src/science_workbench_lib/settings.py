@@ -169,23 +169,6 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
             ),
         ),
         Setting(
-            key="science_workbench.limits.max_reader_inline_chars",
-            label="Max inline paper text chars",
-            kind="int",
-            min=16_000,
-            max=2_000_000,
-            group=_GROUP,
-            help="Full texts up to this size are injected directly into science-reader context; larger texts use input://source_text.",
-            get=lambda c: workbench_config(c.state).limits.max_reader_inline_chars,
-            set=lambda c, v: _apply_config_update(
-                c,
-                lambda old: replace(
-                    old,
-                    limits=replace(old.limits, max_reader_inline_chars=max(16_000, int(v))),
-                ),
-            ),
-        ),
-        Setting(
             key="science_workbench.limits.max_span_chars",
             label="Max span citation chars",
             kind="int",

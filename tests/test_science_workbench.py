@@ -1557,3 +1557,349 @@ def test_science_cancel_edge_cases_and_large_corpus_chunked_ws_delivery(tmp_path
     finally:
         drv.close()
         fs_drv.close()
+
+
+def test_special_index_and_note_buffers_and_search_corpus(tmp_path: Path) -> None:
+    """Verify readonly science_sources/science_spans/science_notes/scinote_* buffers and search_corpus."""
+    from agent_utils.features.buffers import Grep, View
+    from science_workbench_lib.state import (
+        SCIENCE_NOTES_BUFFER_ID,
+        SCIENCE_SOURCES_BUFFER_ID,
+        SCIENCE_SPANS_BUFFER_ID,
+        bind_science_namespaces,
+        note_buffer_id,
+    )
+
+    sess, sim, _fe, drv, fs_drv, _captured = _build_session(tmp_path)
+    try:
+        bind_science_namespaces(sess.state)
+        r1 = _run_tool(
+            sim,
+            "register_source",
+            {
+                "title": "RadMamba: Selective State Spaces for Raw Radar IQ",
+                "authors": "Alice Smith, Bob Jones",
+                "year": 2026,
+                "venue": "IEEE TSP",
+                "abstract": "RadMamba processes streaming radar IQ chirps in linear time.",
+                "tags": ["radar", "ssm"],
+            },
+        ).result
+        assert "src_01" in r1
+        r2 = _run_tool(
+            sim,
+            "register_source",
+            {
+                "title": "ChirpFormer: Transformer Baselines for FMCW Radar",
+                "authors": "Carol Lee",
+                "year": 2025,
+                "abstract": "Evaluates attention baselines on range-Doppler cubes.",
+                "tags": ["radar", "transformer"],
+            },
+        ).result
+        assert "src_02" in r2
+
+        _run_tool(
+            sim,
+            "set_source_text",
+            {
+                "source_id": "src_01",
+                "kind": "fulltext",
+                "text": (
+                    "Section 1 Introduction\n"
+                    "We introduce RadMamba for streaming FMCW chirp processing.\n"
+                    "Section 4 Results\n"
+                    "At 16 chirps, RadMamba achieves 94.2% macro-F1 versus 87.5% for CNN.\n"
+                    "Checkpoint selection used the test split (caveat).\n"
+                ),
+            },
+        )
+        _run_tool(
+            sim,
+            "set_source_text",
+            {
+                "source_id": "src_02",
+                "kind": "fulltext",
+                "text": (
+                    "Section 1 Overview\n"
+                    "ChirpFormer requires quadratic memory over long chirp budgets.\n"
+                ),
+            },
+        )
+        _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "RadMamba beats CNN at 16 chirps (94.2% vs 87.5%)",
+                "start_regex": r"At 16 chirps",
+                "end_regex": r"for CNN\.",
+                "location": "Section 4",
+            },
+        )
+        note_res = _run_tool(
+            sim,
+            "add_research_note",
+            {
+                "title": "Streaming radar comparison",
+                "body": "Comparing [src_01] and [src_02]: RadMamba wins on chirp budget latency, but test-split checkpointing is a caveat.",
+                "source_ids": ["src_01", "src_02"],
+            },
+        ).result
+        assert "note_01" in note_res
+        assert "scinote_note_01" in note_res
+
+        src_idx = _read_buf(sess, SCIENCE_SOURCES_BUFFER_ID)
+        assert "src_01" in src_idx and "ref_src_01_fulltext" in src_idx and "RadMamba" in src_idx
+        assert "src_02" in src_idx and "ChirpFormer" in src_idx
+
+        sp_idx = _read_buf(sess, SCIENCE_SPANS_BUFFER_ID)
+        assert "span_01" in sp_idx and "94.2%" in sp_idx and "scispan_span_01" in sp_idx
+
+        nt_idx = _read_buf(sess, SCIENCE_NOTES_BUFFER_ID)
+        assert "note_01" in nt_idx and "Streaming radar comparison" in nt_idx and "test-split checkpointing" in nt_idx
+
+        single_note = _read_buf(sess, note_buffer_id("note_01"))
+        assert "Streaming radar comparison" in single_note
+        assert "linked_sources: src_01, src_02" in single_note
+
+        # Standard View and Grep tools work seamlessly on special index & note buffers.
+        view_out = _run_tool(sim, "view", {"buffer": SCIENCE_NOTES_BUFFER_ID}).result
+        assert "Streaming radar comparison" in view_out
+        grep_out = _run_tool(sim, "grep", {"pattern": r"94\.2%", "buffer": SCIENCE_SPANS_BUFFER_ID}).result
+        assert "94.2%" in grep_out
+
+        # close_buffer refuses to close readonly index and note buffers.
+        close_idx = _run_tool(sim, "close_buffer", {"buffer": SCIENCE_SOURCES_BUFFER_ID}).result
+        assert "ERROR" in close_idx and "read-only" in close_idx
+        close_nt = _run_tool(sim, "close_buffer", {"buffer": "scinote_note_01"}).result
+        assert "ERROR" in close_nt and "read-only" in close_nt
+
+        # search_corpus searches across all tracked full texts, abstracts, metadata, spans, and notes.
+        all_hits = _run_tool(sim, "search_corpus", {"pattern": "chirp"}).result
+        assert "ref_src_01_fulltext" in all_hits
+        assert "ref_src_02_fulltext" in all_hits
+        assert "span_01" in all_hits
+        assert "scinote_note_01" in all_hits
+
+        # Scope & source_ids filters work cleanly.
+        ft_only = _run_tool(
+            sim,
+            "search_corpus",
+            {"pattern": r"94\.2%", "scope": "fulltext", "source_ids": ["src_01"]},
+        ).result
+        assert "ref_src_01_fulltext" in ft_only
+        assert "L4>" in ft_only
+        assert "src_02" not in ft_only
+
+        notes_only = _run_tool(sim, "search_corpus", {"pattern": "checkpointing", "scope": "notes"}).result
+        assert "note_01" in notes_only and "scinote_note_01" in notes_only
+
+        bad_scope = _run_tool(sim, "search_corpus", {"pattern": "foo", "scope": "bogus"}).result
+        assert "ERROR" in bad_scope
+        bad_rx = _run_tool(sim, "search_corpus", {"pattern": "[unclosed"}).result
+        assert "ERROR" in bad_rx
+    finally:
+        drv.close()
+        fs_drv.close()
+
+
+def test_ephemeral_temp_paths_not_persisted_in_local_path(tmp_path: Path) -> None:
+    """Ingesting OCR output from /tmp or /var/folders must not leak temp paths into local_path."""
+    from science_workbench_lib.state import is_ephemeral_temp_path
+    from science_workbench_lib.workers import _apply_verifier_report
+
+    assert is_ephemeral_temp_path("/tmp/ocr_run/paper.md")
+    assert is_ephemeral_temp_path("/private/var/folders/xx/yy/T/marker/paper.md")
+    assert is_ephemeral_temp_path("/var/tmp/extract.txt")
+    assert not is_ephemeral_temp_path("/Users/alice/papers/radmamba.md")
+    assert not is_ephemeral_temp_path("papers/radmamba.md")
+
+    sess, sim, _fe, drv, fs_drv, _captured = _build_session(tmp_path)
+    try:
+        _run_tool(sim, "register_source", {"title": "Temp OCR Test Paper"})
+        # Simulate set_source_text(path=...) where tmp_path lives under /private/var/folders or /tmp.
+        ocr_file = tmp_path / "ocr_output.md"
+        ocr_file.write_text("# Temp OCR Paper\nFull extracted markdown content.\n", encoding="utf-8")
+        res = _run_tool(
+            sim,
+            "set_source_text",
+            {"source_id": "src_01", "kind": "fulltext", "path": str(ocr_file)},
+        ).result
+        assert "ref_src_01_fulltext" in res
+        dur = workbench_state(sess.state)
+        if is_ephemeral_temp_path(str(ocr_file.resolve())):
+            assert dur.sources["src_01"]["local_path"] == ""
+
+        # Verifier canonical_metadata.local_path pointing at /tmp is also ignored.
+        _apply_verifier_report(
+            sess.state,
+            {"job_id": "sciver_001", "source_id": "src_01"},
+            outputs={
+                "verification_report": json.dumps(
+                    {
+                        "verification_status": "verified",
+                        "access_tier": "full_text",
+                        "canonical_metadata": {
+                            "title": "Temp OCR Test Paper",
+                            "local_path": "/tmp/verifier_ocr_scratch/paper.md",
+                        },
+                        "sources_consulted": ["https://arxiv.org/abs/2601.00001", "https://doi.org/10.1000/test"],
+                        "content_matches_metadata": True,
+                        "reason": "Verified across 2 sources.",
+                    }
+                )
+            },
+            summary="Verified",
+            emit=lambda _ev: None,
+        )
+        assert dur.sources["src_01"]["local_path"] == ""
+
+        # Legacy ephemeral local_path values are hidden from get_source and UI detail panel.
+        dur.sources["src_01"]["local_path"] = "/tmp/old_session_ocr/paper.md"
+        got = _run_tool(sim, "get_source", {"source_id": "src_01"}).result
+        assert "/tmp/old_session_ocr/paper.md" not in got
+        panel_json = json.dumps(build_sources_panel(dur).to_dict())
+        assert "/tmp/old_session_ocr/paper.md" not in panel_json
+    finally:
+        drv.close()
+        fs_drv.close()
+
+
+def test_ask_source_and_interactive_reader_always_inject_full_text_in_context(tmp_path: Path) -> None:
+    """Readers ALWAYS receive 100% of source text directly in context — never input://source_text chunking."""
+    import science_reader_mode
+    from agent_utils.core.state import Entry, State
+    from agent_zoo.events import SessionDataReceived, UserEntriesAppended
+    from agent_zoo.features.ui_panels import UiActionEvent
+    from science_workbench_lib.config import ScienceLimitsConfig
+    from science_workbench_lib.workers import (
+        DIRECT_LAUNCH_INLINE_JSON_BYTES,
+        READER_SOURCE_ARTIFACT_PLACEHOLDER,
+    )
+
+    sess, sim, _fe, drv, fs_drv, captured = _build_session(tmp_path)
+    try:
+        # Even if an old config.yaml sets a low legacy max_reader_inline_chars (e.g. 50k or 280k),
+        # a 360,000-char paper (like a long arXiv paper) MUST still be inlined directly in first_user_message!
+        workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+            limits=ScienceLimitsConfig(max_reader_inline_chars=50_000)
+        )
+        _run_tool(sim, "register_source", {"title": "Long 360k-char Paper"})
+        medium_long_text = "Section: Experimental Details for RadMamba.\n" * 8_500  # ~365k chars
+        assert 350_000 < len(medium_long_text) < 400_000
+        _run_tool(
+            sim,
+            "set_source_text",
+            {"source_id": "src_01", "kind": "fulltext", "text": medium_long_text},
+        )
+
+        tc1 = _run_tool(
+            sim,
+            "ask_source",
+            {"source_id": "src_01", "questions": ["What are the exact experimental details?"]},
+            "tc_ask_1",
+        )
+        assert not tc1.error
+        spawns = _captured_of(captured, SpawnSession)
+        assert len(spawns) == 1
+        req = spawns[-1][1]
+        assert "input://source_text" not in req.spec.first_user_message
+        assert "list_buffers" not in req.spec.first_user_message
+        assert medium_long_text in req.spec.first_user_message
+        assert req.inputs == ()
+
+        # Now test a gigantic >700k-char document that would exceed DIRECT_LAUNCH_INLINE_JSON_BYTES:
+        # It must carry the full text via SessionArtifact(kind="text") + placeholder (staying well
+        # under Agent Zoo's 1 MiB launch JSON limit) AND ScienceReaderSourceInjector must expand
+        # 100% of the text directly into the reader's first entry before the LLM runs!
+        _run_tool(sim, "register_source", {"title": "Giant 750k-char Dissertation"})
+        giant_text = "Chapter 1: Deep Theoretical Analysis of State Spaces.\n" * 14_500  # ~754k chars
+        assert len(giant_text) > DIRECT_LAUNCH_INLINE_JSON_BYTES
+        _run_tool(
+            sim,
+            "set_source_text",
+            {"source_id": "src_02", "kind": "fulltext", "text": giant_text},
+        )
+
+        tc2 = _run_tool(
+            sim,
+            "ask_source",
+            {"source_id": "src_02", "questions": ["Summarize Chapter 1."]},
+            "tc_ask_2",
+        )
+        assert not tc2.error
+        req2 = _captured_of(captured, SpawnSession)[-1][1]
+        assert "input://source_text" not in req2.spec.first_user_message
+        assert READER_SOURCE_ARTIFACT_PLACEHOLDER in req2.spec.first_user_message
+        assert len(req2.inputs) == 1
+        assert req2.inputs[0].name == "source_text"
+        assert req2.inputs[0].kind == "text"
+        assert req2.inputs[0].data == giant_text
+
+        # Simulate child science-reader startup: SessionDataReceived arrives before UserEntriesAppended.
+        child_state = State()
+        injector = science_reader_mode.ScienceReaderSourceInjector()
+        injector.handle(
+            SessionDataReceived(
+                sender_session_id="parent",
+                sender_instance_id="",
+                channel="startup_inputs",
+                artifacts=req2.inputs,
+                message="",
+            ),
+            child_state,
+            lambda _ev: None,
+        )
+        child_state.entries.append(
+            Entry(
+                messages=[{"role": "user", "content": req2.spec.first_user_message}],
+                index=0,
+                step=0,
+            )
+        )
+        injector.handle(UserEntriesAppended(entries=({"entry_index": 0},)), child_state, lambda _ev: None)
+        expanded_user = child_state.entries[0].messages[0]["content"]
+        assert READER_SOURCE_ARTIFACT_PLACEHOLDER not in expanded_user
+        assert giant_text in expanded_user
+
+        # Same for interactive reader (startup_system_message expanded immediately on SessionDataReceived).
+        sim.inject(
+            UiActionEvent(
+                panel_id=PANEL_SOURCES_ID,
+                kind="action",
+                action_id="ask_interactive",
+                item_id="src_02",
+            )
+        )
+        sim.run_until_idle()
+        req3 = _captured_of(captured, SpawnSession)[-1][1]
+        assert "input://source_text" not in req3.spec.startup_system_message
+        assert READER_SOURCE_ARTIFACT_PLACEHOLDER in req3.spec.startup_system_message
+        assert len(req3.inputs) == 1 and req3.inputs[0].kind == "text"
+
+        int_state = State()
+        int_state.entries.append(
+            Entry(
+                messages=[{"role": "system", "content": req3.spec.startup_system_message}],
+                index=0,
+                step=0,
+            )
+        )
+        injector.handle(
+            SessionDataReceived(
+                sender_session_id="parent",
+                sender_instance_id="",
+                channel="startup_inputs",
+                artifacts=req3.inputs,
+                message="",
+            ),
+            int_state,
+            lambda _ev: None,
+        )
+        expanded_sys = int_state.entries[0].messages[0]["content"]
+        assert READER_SOURCE_ARTIFACT_PLACEHOLDER not in expanded_sys
+        assert giant_text in expanded_sys
+    finally:
+        drv.close()
+        fs_drv.close()

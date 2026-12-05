@@ -37,6 +37,7 @@ from science_workbench_lib.state import (
     effective_corpus_key,
     format_bibtex_document,
     format_bibtex_entry,
+    is_ephemeral_temp_path,
     next_opened_seq,
     note_link,
     notes_for_source,
@@ -192,7 +193,7 @@ def _source_detail_node(
     lines: list[str] = []
     if src.get("url"):
         lines.append(f"**URL:** [{src['url']}]({src['url']})")
-    if src.get("local_path"):
+    if src.get("local_path") and not is_ephemeral_temp_path(str(src["local_path"])):
         lines.append(f"**Local file:** `{src['local_path']}`")
 
     # Tracked readonly buffers summary

@@ -89,6 +89,7 @@ from science_workbench_lib.state import (
     count_lines,
     effective_corpus_key,
     get_source_tracked_text,
+    is_ephemeral_temp_path,
     normalize_source_record_inplace,
     ref_abstract_buffer_id,
     ref_buffer_id,
@@ -105,6 +106,15 @@ from science_workbench_lib.state import (
 
 MODE_VERIFIER = "science-verifier"
 MODE_READER = "science-reader"
+
+READER_SOURCE_ARTIFACT_NAME = "source_text"
+READER_SOURCE_ARTIFACT_PLACEHOLDER = "<<<SCIENCE_READER_SOURCE_ARTIFACT:source_text>>>"
+# Launch JSON envelopes in Agent Zoo are capped at 1 MiB (ensure_ascii=True).
+# Texts whose JSON-encoded prompt fits comfortably within this budget are embedded
+# directly in the launch message; even larger texts are carried via an externalized
+# SessionArtifact(kind="text") and expanded in-place into the first prompt on startup
+# by ScienceReaderSourceInjector — so 100% of the source is ALWAYS in context on turn 1.
+DIRECT_LAUNCH_INLINE_JSON_BYTES = 650_000
 
 TAG_VERIFY_SPAWN = "science_verify_spawn"
 TAG_ASK_SPAWN = "science_ask_spawn"
@@ -374,7 +384,7 @@ Create a local buffer containing ONLY valid JSON for `verification_report`:
   "abstract_text": ""
 }}
 ```
-- **Delivering full text**: Either place the full unabbreviated UTF-8 text/Markdown in a local buffer mapped to `"acquired_fulltext"` in `finish_rlm(outputs=...)`, OR write it to a local UTF-8 text/Markdown file and put its path in `"fulltext_path"` (prefer `"fulltext_path"` for very large papers, or `"acquired_fulltext"` buffer for moderate papers).
+- **Delivering full text**: Either place the full unabbreviated UTF-8 text/Markdown in a local buffer mapped to `"acquired_fulltext"` in `finish_rlm(outputs=...)`, OR write it to a local UTF-8 text/Markdown file and put its path in `"fulltext_path"` (prefer `"fulltext_path"` for very large papers, or `"acquired_fulltext"` buffer for moderate papers). Never put ephemeral scratch/temp directory paths (e.g. `/tmp/...`) into `"canonical_metadata.local_path"` — the harness ingests `"fulltext_path"` into its durable corpus store automatically.
 - **Delivering abstract**: Put the clean verbatim abstract in `"abstract_text"` inside `verification_report` (or map a local buffer to `"acquired_abstract"`).
 - Call `finish_rlm(outputs={{...}}, summary=...)` mapping your JSON report buffer to `"verification_report"` (plus optional `"acquired_abstract"` / `"acquired_fulltext"` buffers).
 """
@@ -406,19 +416,45 @@ def _build_reader_header(
     return "\n".join(parts)
 
 
+def _prepare_reader_source_payload(
+    prompt_with_placeholder: str,
+    text: str,
+    *,
+    source_id: str,
+    buffer_kind: str,
+    text_sha: str,
+) -> tuple[str, tuple[SessionArtifact, ...]]:
+    """Return ``(final_prompt, startup_artifacts)`` guaranteeing 100% inline full text in context."""
+    direct_prompt = prompt_with_placeholder.replace(READER_SOURCE_ARTIFACT_PLACEHOLDER, text)
+    if len(json.dumps(direct_prompt, ensure_ascii=True)) <= DIRECT_LAUNCH_INLINE_JSON_BYTES:
+        return direct_prompt, ()
+    artifact = SessionArtifact(
+        name=READER_SOURCE_ARTIFACT_NAME,
+        data=text,
+        kind="text",
+        metadata={
+            "source_id": source_id,
+            "buffer_kind": buffer_kind,
+            "sha256": text_sha,
+            "inline_placeholder": READER_SOURCE_ARTIFACT_PLACEHOLDER,
+        },
+    )
+    return prompt_with_placeholder, (artifact,)
+
+
 def _build_ask_prompt(
     src: Mapping[str, Any],
     questions: Sequence[str],
     *,
     buffer_kind: str,
     text: str,
-    inline_text: bool,
     is_resume: bool,
 ) -> str:
     q_lines = "\n".join(f"{idx}. {q}" for idx, q in enumerate(questions, start=1))
     sid = str(src["id"])
     instructions = (
         "### Answering Requirements\n"
+        "- The complete unabbreviated source text is provided directly below in your prompt context — read all of it carefully.\n"
         "- Answer EVERY numbered question thoroughly, precisely, and grounded strictly in the provided text.\n"
         "- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n"
         "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor regex spans via `attribute_span`.\n"
@@ -441,26 +477,14 @@ def _build_ask_prompt(
         text_lines=count_lines(text),
     )
 
-    if inline_text:
-        return (
-            f"{header}\n\n"
-            f"### Questions to Answer ({len(questions)})\n{q_lines}\n\n"
-            f"{instructions}\n\n"
-            f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
-            f"<<<BEGIN_SOURCE_TEXT>>>\n"
-            f"{text}\n"
-            f"<<<END_SOURCE_TEXT>>>"
-        )
-
     return (
         f"{header}\n\n"
-        f"The complete unabbreviated text ({len(text):,} chars, {count_lines(text):,} lines) is attached as "
-        f"a local input buffer with path `input://source_text`.\n"
-        f"**Mandatory full-coverage reading:** Call `list_buffers()` to get the buffer ID for `input://source_text`, "
-        f"then read the ENTIRE buffer sequentially from line 1 to the final line using `view(buffer=<id>, ...)` "
-        f"before finalizing your answers. Do NOT skip sections.\n\n"
         f"### Questions to Answer ({len(questions)})\n{q_lines}\n\n"
-        f"{instructions}"
+        f"{instructions}\n\n"
+        f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
+        f"<<<BEGIN_SOURCE_TEXT>>>\n"
+        f"{READER_SOURCE_ARTIFACT_PLACEHOLDER}\n"
+        f"<<<END_SOURCE_TEXT>>>"
     )
 
 
@@ -469,7 +493,6 @@ def _build_interactive_reader_system_message(
     *,
     buffer_kind: str,
     text: str,
-    inline_text: bool,
     extra_prompt: str = "",
 ) -> str:
     sid = str(src["id"])
@@ -488,17 +511,10 @@ def _build_interactive_reader_system_message(
     if extra_prompt.strip():
         parts.append(extra_prompt.strip())
     parts.append(header)
-    if inline_text:
-        parts.append(
-            f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
-            f"<<<BEGIN_SOURCE_TEXT>>>\n{text}\n<<<END_SOURCE_TEXT>>>"
-        )
-    else:
-        parts.append(
-            f"The complete unabbreviated text ({len(text):,} chars, {count_lines(text):,} lines) is attached as "
-            f"a local input buffer with path `input://source_text`. Call `list_buffers()` to find its buffer ID "
-            f"and read it thoroughly with `view(buffer=<id>, ...)` to answer the user's questions."
-        )
+    parts.append(
+        f"### Full Unabbreviated Source Text (`{ref_buffer_id(sid, buffer_kind)}`)\n"
+        f"<<<BEGIN_SOURCE_TEXT>>>\n{READER_SOURCE_ARTIFACT_PLACEHOLDER}\n<<<END_SOURCE_TEXT>>>"
+    )
     return "\n\n".join(parts)
 
 
@@ -698,24 +714,23 @@ def launch_ask_source(
     title = f"ask: {short_label}"
     inherited = inherited_session_spec_kwargs(state)
 
-    inline_text = len(text) <= cfg.limits.max_reader_inline_chars
-    prompt = _build_ask_prompt(
+    prompt_template = _build_ask_prompt(
         src,
         q_list,
         buffer_kind=buffer_kind,
         text=text,
-        inline_text=inline_text,
         is_resume=is_resume,
     )
-    inputs: tuple[SessionArtifact, ...] = ()
-    if not is_resume and not inline_text:
-        inputs = (
-            SessionArtifact(
-                name="source_text",
-                data=text,
-                kind="buffer",
-                metadata={"source_id": sid, "buffer_kind": buffer_kind, "sha256": text_sha},
-            ),
+    if is_resume:
+        prompt = prompt_template
+        inputs: tuple[SessionArtifact, ...] = ()
+    else:
+        prompt, inputs = _prepare_reader_source_payload(
+            prompt_template,
+            text,
+            source_id=sid,
+            buffer_kind=buffer_kind,
+            text_sha=text_sha,
         )
 
     spawn_req = SpawnSession(
@@ -791,7 +806,6 @@ def launch_interactive_source_reader(
     """Spawn a live interactive ``science-reader`` session for the user and attach once ready."""
     durable = workbench_state(state)
     rt = workbench_runtime(state)
-    cfg = workbench_config(state)
     sid = str(source_id or "").strip()
     src = durable.sources.get(sid)
     if src is None:
@@ -827,24 +841,19 @@ def launch_interactive_source_reader(
     title = f"ask: {short_label}"
     inherited = inherited_session_spec_kwargs(state)
 
-    inline_text = len(text) <= cfg.limits.max_reader_inline_chars
-    sys_msg = _build_interactive_reader_system_message(
+    sys_template = _build_interactive_reader_system_message(
         src,
         buffer_kind=buffer_kind,
         text=text,
-        inline_text=inline_text,
         extra_prompt=extra_prompt,
     )
-    inputs: tuple[SessionArtifact, ...] = ()
-    if not inline_text:
-        inputs = (
-            SessionArtifact(
-                name="source_text",
-                data=text,
-                kind="buffer",
-                metadata={"source_id": sid, "buffer_kind": buffer_kind, "sha256": sha256_text(text)},
-            ),
-        )
+    sys_msg, inputs = _prepare_reader_source_payload(
+        sys_template,
+        text,
+        source_id=sid,
+        buffer_kind=buffer_kind,
+        text_sha=sha256_text(text),
+    )
 
     spawn_req = SpawnSession(
         session_id=child_sid,
@@ -1015,6 +1024,8 @@ def _apply_verifier_report(
         for field_name in ("title", "authors", "venue", "doi", "url", "local_path"):
             val = meta.get(field_name)
             if isinstance(val, str) and val.strip():
+                if field_name == "local_path" and is_ephemeral_temp_path(val):
+                    continue
                 if str(src.get(field_name) or "").strip() != val.strip():
                     src[field_name] = val.strip()
                     updated_meta.append(field_name)

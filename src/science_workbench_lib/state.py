@@ -24,6 +24,17 @@ DURABLE_KEY = "science_workbench"
 RUNTIME_KEY = "science_workbench"
 SPAN_BUFFER_PREFIX = "scispan_"
 REF_BUFFER_PREFIX = "ref_"
+NOTE_BUFFER_PREFIX = "scinote_"
+SCIENCE_SOURCES_BUFFER_ID = "science_sources"
+SCIENCE_SPANS_BUFFER_ID = "science_spans"
+SCIENCE_NOTES_BUFFER_ID = "science_notes"
+SCIENCE_INDEX_BUFFER_IDS: frozenset[str] = frozenset(
+    {
+        SCIENCE_SOURCES_BUFFER_ID,
+        SCIENCE_SPANS_BUFFER_ID,
+        SCIENCE_NOTES_BUFFER_ID,
+    }
+)
 PANEL_SOURCES_ID = "science.sources"
 PANEL_CATALOG_ID = "science.catalog"
 
@@ -58,6 +69,31 @@ MAX_REGEX_PATTERN_LEN = 2000
 MAX_VERIFICATION_LOG_ENTRIES = 20
 
 _REF_BUFFER_RE = re.compile(r"^ref_(src_\d+)_(abstract|fulltext)$")
+_NOTE_BUFFER_RE = re.compile(r"^scinote_(note_\d+)$")
+_EPHEMERAL_TEMP_PREFIXES: tuple[str, ...] = (
+    "/tmp/",
+    "/private/tmp/",
+    "/var/tmp/",
+    "/private/var/tmp/",
+    "/var/folders/",
+    "/private/var/folders/",
+    "/dev/shm/",
+)
+
+
+def is_ephemeral_temp_path(path: str) -> bool:
+    """Return True if *path* points inside a standard OS scratch/temp directory (pure Sans-I/O)."""
+    raw = str(path or "").strip()
+    if not raw:
+        return False
+    norm = raw.replace("\\", "/")
+    lower = norm.lower()
+    for prefix in _EPHEMERAL_TEMP_PREFIXES:
+        if lower.startswith(prefix) or lower == prefix.rstrip("/"):
+            return True
+    if "/appdata/local/temp/" in lower or lower.endswith("/appdata/local/temp"):
+        return True
+    return False
 
 
 def encode_json(value: Any) -> str:
@@ -114,6 +150,11 @@ def note_link(note_id: str) -> str:
 def span_buffer_id(span_id: str) -> str:
     """Return the readonly special buffer ID for an attributed span."""
     return f"{SPAN_BUFFER_PREFIX}{span_id}"
+
+
+def note_buffer_id(note_id: str) -> str:
+    """Return the readonly special buffer ID for a research note."""
+    return f"{NOTE_BUFFER_PREFIX}{note_id}"
 
 
 def ref_abstract_buffer_id(source_id: str) -> str:
@@ -232,12 +273,186 @@ def ref_buffer_provider(state: State, buffer_id: str) -> str | None:
     return None
 
 
+def _format_note_buffer(note: Mapping[str, Any]) -> str:
+    nid = str(note.get("id") or "")
+    title = str(note.get("title") or "")
+    created = str(note.get("created_at") or "")
+    linked = [str(s) for s in (note.get("source_ids") or ()) if str(s).strip()]
+    lines = [f"# [{nid}] {title}"]
+    if created:
+        lines.append(f"created_at: {created}")
+    lines.append(f"linked_sources: {', '.join(linked) if linked else '(none)'}")
+    lines.append(f"buffer: {note_buffer_id(nid)}")
+    lines.append("")
+    lines.append(str(note.get("body") or ""))
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def note_buffer_provider(state: State, buffer_id: str) -> str | None:
+    """Readonly special-buffer provider for ``scinote_note_XX`` research notes."""
+    match = _NOTE_BUFFER_RE.match(str(buffer_id or "").strip())
+    if not match:
+        return None
+    note_id = match.group(1)
+    note = workbench_state(state).notes.get(note_id)
+    if note is None:
+        return None
+    return _format_note_buffer(note)
+
+
+def sources_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_sources`` corpus catalog."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    st = workbench_stats(durable)
+    lines = [
+        f"# Science Workbench Sources Index (corpus={ckey})",
+        (
+            f"Summary: {st['sources']} sources "
+            f"({st['verified_sources']} verified, {st['fulltext_sources']} full-text, "
+            f"{st['spans']} spans, {st['notes']} notes)"
+        ),
+        "",
+    ]
+    if not durable.sources:
+        lines.append("(No sources registered yet.)")
+        return "\n".join(lines) + "\n"
+
+    for sid, src in durable.sources.items():
+        vstatus = str(src.get("verification_status") or "unverified")
+        tier = str(src.get("access_tier") or "none")
+        pin = " [pinned]" if src.get("pinned") else ""
+        title = str(src.get("title") or "")
+        authors = str(src.get("authors") or "")
+        year = src.get("year")
+        venue = str(src.get("venue") or "")
+        doi = str(src.get("doi") or "")
+        url = str(src.get("url") or "")
+        local_path = str(src.get("local_path") or "")
+        tags = [str(t) for t in (src.get("tags") or ()) if str(t).strip()]
+        bufs: list[str] = []
+        if src.get("fulltext_sha256"):
+            bufs.append(
+                f"{ref_fulltext_buffer_id(sid)} ({int(src.get('fulltext_chars') or 0):,} chars, "
+                f"{int(src.get('fulltext_lines') or 0):,} lines)"
+            )
+        if src.get("abstract_sha256") or src.get("abstract"):
+            abs_chars = int(src.get("abstract_chars") or len(str(src.get("abstract") or "")))
+            bufs.append(f"{ref_abstract_buffer_id(sid)} ({abs_chars:,} chars)")
+        sp_count = len(spans_for_source(durable, sid))
+        nt_count = len(notes_for_source(durable, sid))
+
+        lines.append(f"## [{sid}]{pin} [{vstatus} | {tier}] {title}")
+        meta_parts: list[str] = []
+        if authors:
+            meta_parts.append(f"authors: {authors}")
+        if year is not None and str(year).strip():
+            meta_parts.append(f"year: {year}")
+        if venue:
+            meta_parts.append(f"venue: {venue}")
+        if meta_parts:
+            lines.append("  " + " | ".join(meta_parts))
+        id_parts: list[str] = []
+        if doi:
+            id_parts.append(f"doi: {doi}")
+        if url:
+            id_parts.append(f"url: {url}")
+        if local_path and not is_ephemeral_temp_path(local_path):
+            id_parts.append(f"local_path: {local_path}")
+        if id_parts:
+            lines.append("  " + " | ".join(id_parts))
+        if tags:
+            lines.append(f"  tags: {', '.join(tags)}")
+        lines.append(
+            f"  buffers: {'; '.join(bufs) if bufs else '(none)'} | spans: {sp_count} | notes: {nt_count}"
+        )
+        findings = str(src.get("findings") or "").strip()
+        if findings:
+            lines.append(f"  findings: {findings}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def spans_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_spans`` claims & spans index."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    st = workbench_stats(durable)
+    lines = [
+        f"# Science Workbench Claims & Spans Index (corpus={ckey})",
+        (
+            f"Summary: {st['spans']} spans "
+            f"({st['supported_spans']} supported, {st['disputed_spans']} disputed, "
+            f"{st['stale_spans']} stale)"
+        ),
+        "",
+    ]
+    if not durable.spans:
+        lines.append("(No spans attributed yet.)")
+        return "\n".join(lines) + "\n"
+
+    for sp_id, sp in durable.spans.items():
+        sid = str(sp.get("source_id") or "")
+        vstatus = str(sp.get("verification_status") or "unverified")
+        loc = str(sp.get("location") or "").strip()
+        target_buf = str(sp.get("target_buffer") or "fulltext")
+        buf_id = span_buffer_id(sp_id)
+        claim = str(sp.get("claim") or "").strip()
+        quote = str(sp.get("quote") or "").strip()
+        rationale = str(sp.get("verification_rationale") or "").strip()
+        stale_reason = str(sp.get("stale_reason") or "").strip()
+        loc_part = f" | location: {loc}" if loc else ""
+        lines.append(f"## [{sp_id}] [{vstatus}] source={sid} ({target_buf}) buffer={buf_id}{loc_part}")
+        lines.append(f"claim: {claim}")
+        if stale_reason:
+            lines.append(f"stale_reason: {stale_reason}")
+        if rationale:
+            lines.append(f"rationale: {rationale}")
+        if quote:
+            lines.append(f"quote:\n{quote}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def notes_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_notes`` research notes index."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    lines = [
+        f"# Science Workbench Research Notes Index (corpus={ckey})",
+        f"Summary: {len(durable.notes)} research note(s)",
+        "",
+    ]
+    if not durable.notes:
+        lines.append("(No research notes recorded yet.)")
+        return "\n".join(lines) + "\n"
+
+    for nid, note in durable.notes.items():
+        linked = [str(s) for s in (note.get("source_ids") or ()) if str(s).strip()]
+        created = str(note.get("created_at") or "")
+        lines.append(f"## [{nid}] {note.get('title', '')}")
+        lines.append(
+            f"buffer: {note_buffer_id(nid)} | linked_sources: {', '.join(linked) if linked else '(none)'}"
+            + (f" | created_at: {created}" if created else "")
+        )
+        lines.append("")
+        lines.append(str(note.get("body") or ""))
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def bind_span_namespace(state: State) -> None:
-    """Register readonly ``scispan_`` and ``ref_`` special buffer namespaces on ``state.buffer_manager``."""
+    """Register readonly science index buffers and ``scispan_``/``ref_``/``scinote_`` namespaces."""
     bm = getattr(state, "buffer_manager", None)
     if bm is not None:
+        bm.register_special_buffer(SCIENCE_SOURCES_BUFFER_ID, sources_index_buffer_provider, replace=True)
+        bm.register_special_buffer(SCIENCE_SPANS_BUFFER_ID, spans_index_buffer_provider, replace=True)
+        bm.register_special_buffer(SCIENCE_NOTES_BUFFER_ID, notes_index_buffer_provider, replace=True)
         bm.register_special_buffer_namespace(SPAN_BUFFER_PREFIX, span_buffer_provider, replace=True)
         bm.register_special_buffer_namespace(REF_BUFFER_PREFIX, ref_buffer_provider, replace=True)
+        bm.register_special_buffer_namespace(NOTE_BUFFER_PREFIX, note_buffer_provider, replace=True)
 
 
 bind_science_namespaces = bind_span_namespace

@@ -51,7 +51,10 @@ from science_workbench_lib.span_driver import (
     ScienceClipError,
 )
 from science_workbench_lib.state import (
+    MAX_REGEX_PATTERN_LEN,
+    NOTE_BUFFER_PREFIX,
     REF_BUFFER_PREFIX,
+    SCIENCE_INDEX_BUFFER_IDS,
     SPAN_BUFFER_PREFIX,
     SUBSTANTIVE_METADATA_FIELDS,
     ScienceWorkbenchState,
@@ -68,9 +71,11 @@ from science_workbench_lib.state import (
     effective_corpus_key,
     encode_json,
     get_source_tracked_text,
+    is_ephemeral_temp_path,
     match_regex_span,
     normalize_source_record_inplace,
     normalize_tags,
+    note_buffer_id,
     notes_for_source,
     ref_abstract_buffer_id,
     ref_buffer_id,
@@ -749,7 +754,7 @@ class SetSourceText(Tool):
             return
 
         resolved_path = str(payload.get("resolved_path") or "")
-        if resolved_path and not src.get("local_path"):
+        if resolved_path and not src.get("local_path") and not is_ephemeral_temp_path(resolved_path):
             src["local_path"] = resolved_path
 
         msg = self._apply_text(
@@ -993,6 +998,8 @@ class GetSource(Tool):
         ):
             val = src.get(key)
             if val is not None and str(val).strip():
+                if key == "local_path" and is_ephemeral_temp_path(str(val)):
+                    continue
                 lines.append(f"{label}: {val}")
         tags = src.get("tags") or []
         if tags:
@@ -1077,8 +1084,343 @@ class GetSource(Tool):
         if notes:
             lines.append(f"\nlinked notes ({len(notes)}):")
             for note in notes:
-                lines.append(f"- [{note['id']}]: {note['title']}")
+                lines.append(f"- [{note['id']}] ({note_buffer_id(note['id'])}): {note['title']}")
 
+        return "\n".join(lines)
+
+
+_VALID_SEARCH_SCOPES: frozenset[str] = frozenset(
+    {"all", "fulltext", "abstract", "metadata", "spans", "notes"}
+)
+_MAX_MATCH_LINE_DISPLAY = 600
+
+
+def _clip_very_long_match_line(line: str, regex: re.Pattern[str]) -> str:
+    """Keep single giant minified lines readable while preserving full normal lines."""
+    if len(line) <= _MAX_MATCH_LINE_DISPLAY:
+        return line
+    m = regex.search(line)
+    if m is None:
+        return line[:_MAX_MATCH_LINE_DISPLAY] + "…"
+    half = _MAX_MATCH_LINE_DISPLAY // 2
+    start = max(0, m.start() - half)
+    end = min(len(line), m.end() + half)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(line) else ""
+    return f"{prefix}{line[start:end]}{suffix}"
+
+
+def _search_lines_with_context(
+    text: str,
+    regex: re.Pattern[str],
+    *,
+    context_lines: int,
+    max_matches: int,
+) -> tuple[list[str], int]:
+    """Return ``(formatted_hunks, total_matching_lines)`` for *text*."""
+    raw_lines = text.splitlines()
+    match_indices: list[int] = [i for i, ln in enumerate(raw_lines) if regex.search(ln)]
+    total_hits = len(match_indices)
+    if not match_indices:
+        return [], 0
+
+    selected = match_indices[:max_matches]
+    selected_set = set(selected)
+    # Build merged inclusive [lo, hi] context ranges.
+    ranges: list[tuple[int, int]] = []
+    n = len(raw_lines)
+    for idx in selected:
+        lo = max(0, idx - context_lines)
+        hi = min(n - 1, idx + context_lines)
+        if ranges and lo <= ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], hi))
+        else:
+            ranges.append((lo, hi))
+
+    out: list[str] = []
+    for r_i, (lo, hi) in enumerate(ranges):
+        if r_i > 0:
+            out.append("  --")
+        for line_idx in range(lo, hi + 1):
+            marker = ">" if line_idx in selected_set else " "
+            rendered = _clip_very_long_match_line(raw_lines[line_idx], regex)
+            out.append(f"  L{line_idx + 1}{marker} {rendered}")
+    if total_hits > len(selected):
+        out.append(f"  ... (+{total_hits - len(selected)} more matching line(s))")
+    return out, total_hits
+
+
+class SearchCorpus(Tool):
+    """Regex or literal search across all in-harness tracked full texts, abstracts, metadata, spans, and notes."""
+
+    name = "search_corpus"
+    group = "Science Workbench"
+    reads: set[str] = set()
+    writes: set[str] = set()
+
+    def call(
+        self,
+        state: State,
+        pattern: str,
+        scope: str = "all",
+        source_ids: list[str] | None = None,
+        verification_status: str = "",
+        access_tier: str = "",
+        case_sensitive: bool = False,
+        literal: bool = False,
+        context_lines: int = 1,
+        max_matches_per_item: int = 5,
+        max_items: int = 40,
+    ) -> str:
+        """Search across the durable in-harness Science Workbench corpus (no disk/tempdir grep needed).
+
+        Searches tracked ``ref_*_fulltext`` and ``ref_*_abstract`` buffers, source metadata/findings,
+        attributed spans/quotes, and research notes. Returns exact buffer IDs and 1-based line numbers
+        so you can discover relevant papers or locate exact regex anchors for ``attribute_span``.
+
+        Args:
+            pattern: Regex pattern (or literal text if ``literal=True``).
+            scope: Comma-separated scopes from ``all``, ``fulltext``, ``abstract``, ``metadata``,
+                ``spans``, ``notes`` (default ``"all"``).
+            source_ids: Optional list of source IDs (e.g. ``["src_01", "src_04"]``) to restrict search.
+            verification_status: Optional source verification status filter (e.g. ``verified``).
+            access_tier: Optional source access tier filter (``full_text``, ``abstract_only``, ``none``).
+            case_sensitive: Match case-sensitively (default False).
+            literal: Treat ``pattern`` as literal substring instead of regex (default False).
+            context_lines: Surrounding context lines for text matches (0-5, default 1).
+            max_matches_per_item: Maximum matching lines shown per item (1-25, default 5).
+            max_items: Maximum matching items returned across scopes (1-200, default 40).
+        """
+        raw_pattern = str(pattern or "")
+        if not raw_pattern.strip():
+            return "ERROR: pattern must be a non-empty string."
+        if len(raw_pattern) > MAX_REGEX_PATTERN_LEN:
+            return f"ERROR: pattern exceeds maximum length ({MAX_REGEX_PATTERN_LEN} chars)."
+
+        raw_scopes = [tok.strip().lower() for tok in str(scope or "all").split(",") if tok.strip()]
+        if not raw_scopes:
+            raw_scopes = ["all"]
+        unknown_scopes = [s for s in raw_scopes if s not in _VALID_SEARCH_SCOPES]
+        if unknown_scopes:
+            return (
+                f"ERROR: Invalid scope(s) {', '.join(unknown_scopes)}; "
+                "expected any of all, fulltext, abstract, metadata, spans, notes."
+            )
+        active_scopes = (
+            {"fulltext", "abstract", "metadata", "spans", "notes"}
+            if "all" in raw_scopes
+            else set(raw_scopes)
+        )
+
+        vfilter = ""
+        if verification_status and str(verification_status).strip():
+            try:
+                vfilter = validate_verification_status(verification_status)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+        afilter = ""
+        if access_tier and str(access_tier).strip():
+            try:
+                afilter = validate_access_tier(access_tier)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        try:
+            compiled = re.compile(re.escape(raw_pattern) if literal else raw_pattern, flags)
+        except re.error as exc:
+            return f"ERROR: Invalid regex pattern: {exc}"
+
+        ctx = max(0, min(5, int(context_lines)))
+        per_item = max(1, min(25, int(max_matches_per_item)))
+        item_cap = max(1, min(200, int(max_items)))
+
+        durable = workbench_state(state)
+        rt = workbench_runtime(state)
+
+        explicit_sids: set[str] | None = None
+        if source_ids is not None:
+            explicit_sids = {str(s).strip() for s in source_ids if str(s).strip()}
+
+        filtered_sources: list[dict[str, Any]] = []
+        for sid, src in durable.sources.items():
+            if explicit_sids is not None and sid not in explicit_sids:
+                continue
+            if vfilter and str(src.get("verification_status") or "unverified") != vfilter:
+                continue
+            if afilter and str(src.get("access_tier") or "none") != afilter:
+                continue
+            filtered_sources.append(src)
+        allowed_sids = {str(s["id"]) for s in filtered_sources}
+        has_source_filter = bool(explicit_sids is not None or vfilter or afilter)
+
+        sections: list[str] = []
+        total_matching_items = 0
+        total_hits = 0
+        shown_items = 0
+        unhydrated_fulltext: list[str] = []
+
+        def _append_item(header: str, body_lines: list[str], hits: int) -> None:
+            nonlocal total_matching_items, total_hits, shown_items
+            total_matching_items += 1
+            total_hits += hits
+            if shown_items < item_cap:
+                shown_items += 1
+                sections.append(header)
+                sections.extend(body_lines)
+
+        # 1. Full texts
+        if "fulltext" in active_scopes:
+            for src in filtered_sources:
+                sid = str(src["id"])
+                text = get_source_tracked_text(durable, rt, sid, "fulltext")
+                if not text:
+                    if src.get("fulltext_sha256"):
+                        unhydrated_fulltext.append(sid)
+                    continue
+                hunks, hits = _search_lines_with_context(
+                    text, compiled, context_lines=ctx, max_matches=per_item
+                )
+                if hits:
+                    vstatus = str(src.get("verification_status") or "unverified")
+                    buf_id = ref_fulltext_buffer_id(sid)
+                    _append_item(
+                        f"\n[{sid}] [{vstatus}] {src.get('title', '')} — fulltext ({buf_id}, {hits} hit(s)):",
+                        hunks,
+                        hits,
+                    )
+
+        # 2. Abstracts
+        if "abstract" in active_scopes:
+            for src in filtered_sources:
+                sid = str(src["id"])
+                text = get_source_tracked_text(durable, rt, sid, "abstract")
+                if not text:
+                    continue
+                hunks, hits = _search_lines_with_context(
+                    text, compiled, context_lines=ctx, max_matches=per_item
+                )
+                if hits:
+                    vstatus = str(src.get("verification_status") or "unverified")
+                    buf_id = ref_abstract_buffer_id(sid)
+                    _append_item(
+                        f"\n[{sid}] [{vstatus}] {src.get('title', '')} — abstract ({buf_id}, {hits} hit(s)):",
+                        hunks,
+                        hits,
+                    )
+
+        # 3. Source metadata / findings / notes
+        if "metadata" in active_scopes:
+            meta_fields = (
+                "title",
+                "authors",
+                "venue",
+                "doi",
+                "tags",
+                "findings",
+                "notes",
+                "verification_summary",
+            )
+            for src in filtered_sources:
+                sid = str(src["id"])
+                matched_lines: list[str] = []
+                hits = 0
+                for fname in meta_fields:
+                    val = src.get(fname)
+                    text_val = ", ".join(str(t) for t in val) if isinstance(val, list) else str(val or "")
+                    if not text_val.strip():
+                        continue
+                    for ln in text_val.splitlines():
+                        if compiled.search(ln):
+                            hits += 1
+                            if len(matched_lines) < per_item:
+                                matched_lines.append(
+                                    f"  {fname}: {_clip_very_long_match_line(ln, compiled)}"
+                                )
+                if hits:
+                    if hits > len(matched_lines):
+                        matched_lines.append(f"  ... (+{hits - len(matched_lines)} more metadata hit(s))")
+                    vstatus = str(src.get("verification_status") or "unverified")
+                    _append_item(
+                        f"\n[{sid}] [{vstatus}] {src.get('title', '')} — metadata ({hits} hit(s)):",
+                        matched_lines,
+                        hits,
+                    )
+
+        # 4. Attributed spans / claims
+        if "spans" in active_scopes:
+            for sp_id, sp in durable.spans.items():
+                sid = str(sp.get("source_id") or "")
+                if has_source_filter and sid not in allowed_sids:
+                    continue
+                matched_lines = []
+                hits = 0
+                for fname in ("claim", "quote", "location", "verification_rationale"):
+                    text_val = str(sp.get(fname) or "")
+                    if not text_val.strip():
+                        continue
+                    for ln in text_val.splitlines():
+                        if compiled.search(ln):
+                            hits += 1
+                            if len(matched_lines) < per_item:
+                                matched_lines.append(
+                                    f"  {fname}: {_clip_very_long_match_line(ln, compiled)}"
+                                )
+                if hits:
+                    if hits > len(matched_lines):
+                        matched_lines.append(f"  ... (+{hits - len(matched_lines)} more span hit(s))")
+                    sp_status = str(sp.get("verification_status") or "unverified")
+                    loc = f" ({sp['location']})" if sp.get("location") else ""
+                    _append_item(
+                        f"\n[{sp_id}] [{sp_status}] source=[{sid}]{loc} ({span_buffer_id(sp_id)}, {hits} hit(s)):",
+                        matched_lines,
+                        hits,
+                    )
+
+        # 5. Research notes
+        if "notes" in active_scopes:
+            for nid, note in durable.notes.items():
+                linked = [str(s) for s in (note.get("source_ids") or ()) if str(s).strip()]
+                if has_source_filter and not (set(linked) & allowed_sids):
+                    continue
+                note_text = f"{note.get('title', '')}\n{note.get('body', '')}"
+                hunks, hits = _search_lines_with_context(
+                    note_text, compiled, context_lines=ctx, max_matches=per_item
+                )
+                if hits:
+                    linked_str = f" linked=[{', '.join(linked)}]" if linked else ""
+                    _append_item(
+                        f"\n[{nid}] {note.get('title', '')}{linked_str} ({note_buffer_id(nid)}, {hits} hit(s)):",
+                        hunks,
+                        hits,
+                    )
+
+        scope_label = ",".join(sorted(active_scopes))
+        if total_matching_items == 0:
+            msg = f"No corpus matches for {raw_pattern!r} (scope={scope_label})."
+            if unhydrated_fulltext:
+                msg += (
+                    f" Note: {len(unhydrated_fulltext)} full-text source(s) are not yet hydrated in memory "
+                    f"({', '.join(unhydrated_fulltext[:10])})."
+                )
+            return msg
+
+        header = (
+            f"Corpus search for {raw_pattern!r} (scope={scope_label}): "
+            f"{total_hits} hit(s) across {total_matching_items} item(s)"
+        )
+        if total_matching_items > shown_items:
+            header += f" (showing first {shown_items}; increase max_items or narrow scope/source_ids)"
+        lines = [header, *sections]
+        if unhydrated_fulltext:
+            lines.append(
+                f"\nNote: {len(unhydrated_fulltext)} full-text source(s) not yet hydrated: "
+                f"{', '.join(unhydrated_fulltext[:10])}"
+            )
+        lines.append(
+            "\nTip: Use ask_source(source_id, questions=[...]) for deep full-text reading, "
+            "view(buffer='ref_src_XX_fulltext', ...) to inspect lines, or view(buffer='science_sources'/'science_spans'/'science_notes')."
+        )
         return "\n".join(lines)
 
 
@@ -1531,7 +1873,7 @@ class AddResearchNote(Tool):
         publish_active_panels(state)
         nid = record["id"]
         linked = f" (linked: {', '.join(record['source_ids'])})" if record["source_ids"] else ""
-        return f"Added [{nid}]{linked}."
+        return f"Added [{nid}]{linked} (buffer: {note_buffer_id(nid)})."
 
 
 # ---------------------------------------------------------------------------
@@ -2022,6 +2364,18 @@ class CloseScienceSpan:
         if not isinstance(buffer_id, str):
             return
         clean_id = buffer_id.strip()
+        if clean_id in SCIENCE_INDEX_BUFFER_IDS or clean_id.startswith(NOTE_BUFFER_PREFIX):
+            event.stop()
+            if tc.started_at is None:
+                tc.started_at = event.ts
+            tc.result = (
+                f"ERROR: {clean_id} is a live read-only Science Workbench index/note buffer and cannot be closed."
+            )
+            tc.error = True
+            tc.finished_at = event.ts
+            tc._owner = None
+            emit(ToolCallFinished(tc))
+            return
         if clean_id.startswith(REF_BUFFER_PREFIX):
             event.stop()
             if tc.started_at is None:

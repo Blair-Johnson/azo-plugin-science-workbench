@@ -272,10 +272,16 @@ class SciencePromptAddendum(RenderTransformRegistrar):
             "## Science Workbench Environment",
             format_local_tools_guidance(cfg, config_path=rt.config_path),
             (
-                f"### Active Corpus\n"
+                f"### Active Corpus & Readonly Buffers\n"
                 f"- **Corpus key:** `{ckey}` "
                 f"({st['sources']} sources, {st['verified_sources']} verified, "
-                f"{st['fulltext_sources']} full-text, {st['spans']} spans, {st['notes']} notes)"
+                f"{st['fulltext_sources']} full-text, {st['spans']} spans, {st['notes']} notes)\n"
+                f"- **Corpus-wide search:** use `search_corpus(pattern=..., scope='all'|'fulltext'|'abstract'|'metadata'|'spans'|'notes')` "
+                f"to search across all tracked full texts, abstracts, spans, and notes in-harness — never grep `/tmp` or scratch OCR directories.\n"
+                f"- **Live readonly index buffers (`view` / `grep`):** "
+                f"`science_sources` (all sources + buffer IDs), `science_spans` (all claims & verbatim quotes), "
+                f"`science_notes` (all research notes); per-item buffers: `ref_<src_id>_fulltext`, `ref_<src_id>_abstract`, "
+                f"`scispan_<span_id>`, `scinote_<note_id>`."
             ),
         ]
         addendum = "\n\n".join(sections)

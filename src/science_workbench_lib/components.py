@@ -57,6 +57,7 @@ from science_workbench_lib.state import (
     compute_access_tier,
     effective_corpus_key,
     format_bibtex_document,
+    is_ephemeral_temp_path,
     ref_abstract_buffer_id,
     ref_fulltext_buffer_id,
     revalidate_source_spans,
@@ -372,7 +373,7 @@ class ScienceIoObserver:
                     )
                     stale_spans.extend(reval["stale"])
                 resolved = str(val.get("resolved_path") or "")
-                if resolved and not src.get("local_path"):
+                if resolved and not src.get("local_path") and not is_ephemeral_temp_path(resolved):
                     src["local_path"] = resolved
 
         if ingest_warning:
