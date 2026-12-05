@@ -38,8 +38,8 @@ DEFAULT_TOOL_PREVIEW_CHARS = 1500
 DEFAULT_CONFIG_YAML = """\
 # Science Workbench Configuration
 # -------------------------------
-# Edit this file to configure sub-agent profiles, local PDF/OCR tools, and limits.
-# Changes take effect on session startup, /reload, or /sources config reload.
+# Edit this file (or use /config in AZO) to configure sub-agent profiles, local PDF/OCR tools, and limits.
+# Changes take effect live via /config, or on session startup / /reload when edited on disk.
 
 profiles:
   # Named Agent Zoo profile (from your main config.yaml) OR model key for each worker role.
@@ -262,6 +262,46 @@ def materialize_and_load_config(
             cfg = ScienceWorkbenchConfig()
 
     return cfg, str(path), created, warning
+
+
+def save_config(
+    cfg: ScienceWorkbenchConfig,
+    state_root: str | Path | None = None,
+) -> str:
+    """Persist ``cfg`` atomically to ``config.yaml`` while preserving unrelated keys."""
+    import yaml
+
+    storage = PluginStorage(
+        CONFIG_PLUGIN_NAME,
+        state_root=state_root or None,
+        config_format="yaml",
+    )
+    cfg_store = storage.config
+    path = cfg_store.path
+
+    with file_lock(cfg_store.lock_path):
+        existing: dict[str, Any] = {}
+        if path.exists():
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+                parsed = yaml.safe_load(raw_text) if raw_text.strip() else {}
+                if isinstance(parsed, Mapping):
+                    existing = dict(parsed)
+            except Exception:
+                existing = {}
+        updated = cfg.to_dict()
+        for section, values in updated.items():
+            if isinstance(existing.get(section), Mapping) and isinstance(values, Mapping):
+                merged = dict(existing[section])
+                merged.update(values)
+                existing[section] = merged
+            else:
+                existing[section] = values
+        path.parent.mkdir(parents=True, exist_ok=True)
+        dumped = yaml.safe_dump(existing, sort_keys=False, allow_unicode=True)
+        atomic_write_text(path, dumped)
+
+    return str(path)
 
 
 def format_local_tools_guidance(

@@ -30,6 +30,9 @@ from science_workbench_lib.components import (
 from science_workbench_lib.corpus_driver import (
     ScienceCorpusDriver,
 )
+from science_workbench_lib.settings import (
+    science_settings,
+)
 from science_workbench_lib.span_driver import (
     ClipScienceSpanRequest,
     ScienceSpanDriver,
@@ -88,6 +91,7 @@ def science_workbench_feature() -> Feature:
             ImportCorpus(),
             CloseScienceSpan(),
             *science_commands(),
+            *science_settings(),
         ],
         order=[
             IoFence,

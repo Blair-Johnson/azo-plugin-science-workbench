@@ -26,7 +26,9 @@ from agent_zoo.durability import (
 
 from science_workbench_lib.config import (
     CONFIG_PLUGIN_NAME,
+    ScienceWorkbenchConfig,
     materialize_and_load_config,
+    save_config,
 )
 from science_workbench_lib.span_driver import (
     ClipScienceSpanRequest,
@@ -102,6 +104,14 @@ class LoadScienceConfigRequest(IoRequest):
     """Materialize default ``config.yaml`` if missing and load Science Workbench config."""
 
     state_root: str = ""
+
+
+@dataclass
+class SaveScienceConfigRequest(IoRequest):
+    """Atomically persist updated Science Workbench settings to ``config.yaml``."""
+
+    state_root: str = ""
+    config: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -184,6 +194,16 @@ def _run_load_config(req: LoadScienceConfigRequest) -> dict[str, Any]:
         "path": path,
         "created": created,
         "warning": warning,
+    }
+
+
+def _run_save_config(req: SaveScienceConfigRequest) -> dict[str, Any]:
+    cfg = ScienceWorkbenchConfig.from_dict(req.config)
+    path = save_config(cfg, req.state_root or None)
+    return {
+        "status": "complete",
+        "config": cfg.to_dict(),
+        "path": path,
     }
 
 
@@ -424,6 +444,7 @@ class ScienceCorpusDriver(ThreadPoolDriver):
     durability = "ephemeral"
     request_types = (
         LoadScienceConfigRequest,
+        SaveScienceConfigRequest,
         SaveCorpusBlobRequest,
         IngestFileToCorpusRequest,
         HydrateCorpusBuffersRequest,
@@ -441,6 +462,8 @@ class ScienceCorpusDriver(ThreadPoolDriver):
     def execute(self, req: IoRequest) -> dict[str, Any]:
         if isinstance(req, LoadScienceConfigRequest):
             return _run_load_config(req)
+        if isinstance(req, SaveScienceConfigRequest):
+            return _run_save_config(req)
         if isinstance(req, SaveCorpusBlobRequest):
             return _run_save_blob(req)
         if isinstance(req, IngestFileToCorpusRequest):

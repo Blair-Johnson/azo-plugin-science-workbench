@@ -219,7 +219,8 @@ def test_file_path_loading_and_strict_sans_io_audit(tmp_path: Path) -> None:
             session=sess,
             events=[
                 SessionReady(session_id="sess-audit"),
-                SlashCommand(raw="/sources demo"),
+                SlashCommand(raw="/sources"),
+                SlashCommand(raw="/sources corpus"),
                 UiActionEvent(panel_id=PANEL_SOURCES_ID, kind="action", action_id="toggle_pin", item_id="src_01"),
                 UiActionEvent(panel_id=PANEL_SOURCES_ID, kind="action", action_id="open_full"),
                 UiActionEvent(panel_id=PANEL_CATALOG_ID, kind="action", action_id="copy_bib", selected_ids=("src_01",)),
@@ -326,8 +327,15 @@ def test_source_lifecycle_downgrade_and_ref_buffers(tmp_path: Path) -> None:
         )
         assert "ERROR:" in tc_bad.result
 
-        # Simulate verified state via /sources mark (human override).
-        sim.inject(SlashCommand(raw="/sources mark src_01 verified Checked manually"))
+        # Simulate verified state via panel human override (`V` key: unverified -> verified).
+        sim.inject(
+            UiActionEvent(
+                panel_id=PANEL_SOURCES_ID,
+                kind="action",
+                action_id="manual_verify",
+                item_id="src_01",
+            )
+        )
         sim.run_until_idle()
         src = workbench_state(sess.state).sources["src_01"]
         assert src["verification_status"] == "verified"
@@ -978,9 +986,25 @@ def test_panels_keybindings_and_slash_commands(tmp_path: Path) -> None:
         sim.inject(SessionReady(session_id="sess-ui"))
         sim.run_until_idle()
 
-        sim.inject(SlashCommand(raw="/sources demo"))
-        sim.run_until_idle()
+        from science_workbench_lib.components import science_commands
+        from science_workbench_lib.state import populate_demo_dataset, workbench_config, workbench_runtime
+
+        # Verify trimmed slash command family (no demo/config/verify/mark/ask/corpus list).
+        cmd_paths = {c.path for c in science_commands()}
+        assert cmd_paths == {
+            "/sources",
+            "/sources full",
+            "/sources hide",
+            "/sources export",
+            "/sources corpus",
+            "/sources corpus save",
+            "/sources corpus import",
+        }
+
         dur = workbench_state(sess.state)
+        populate_demo_dataset(dur, workbench_runtime(sess.state))
+        sim.inject(SlashCommand(raw="/sources"))
+        sim.run_until_idle()
         assert len(dur.sources) == 6
         assert len(dur.spans) == 4
         assert len(dur.notes) == 3
@@ -1016,12 +1040,49 @@ def test_panels_keybindings_and_slash_commands(tmp_path: Path) -> None:
         sim.run_until_idle()
         assert dur.sources["src_01"]["verification_log"][-1]["actor"] == "human"
 
-        # Slash commands /sources corpus and /sources config
-        sim.inject(SlashCommand(raw="/sources corpus"))
-        sim.inject(SlashCommand(raw="/sources config"))
+        # /sources corpus save + /sources corpus opens a scrollable InspectorDocument!
+        sim.inject(SlashCommand(raw="/sources corpus save snap1"))
         sim.run_until_idle()
-        assert any("Active corpus:" in n.text for n in frontend.notices)
-        assert any("Science Workbench config:" in n.text for n in frontend.notices)
+        sim.inject(SlashCommand(raw="/sources corpus"))
+        sim.run_until_idle()
+        assert frontend.inspectors, "expected /sources corpus to publish an InspectorDocument"
+        corpus_doc = frontend.inspectors[-1].document
+        assert "Corpora" in corpus_doc.title
+        assert "snap1" in corpus_doc.body
+        assert "Active Session Corpus" in corpus_doc.body
+
+        # Native /config SettingsRequest round-trip lists & persists Science Workbench knobs to config.yaml.
+        from agent_zoo.events import SettingsRequest
+
+        sim.inject(SettingsRequest(request_id="list-sci", action="list"))
+        sim.run_until_idle()
+        list_reply = next(
+            r for r in frontend.replies if r.payload.get("request_id") == "list-sci"
+        )
+        assert list_reply.payload.get("ok") is True
+        binding = str(list_reply.payload["binding"])
+        settings_by_key = {row["key"]: row for row in list_reply.payload["settings"]}
+        assert "science_workbench.profiles.verifier" in settings_by_key
+        assert "science_workbench.local_tools.ocr_command" in settings_by_key
+        assert "science_workbench.limits.max_inline_answer_chars" in settings_by_key
+
+        sim.inject(
+            SettingsRequest(
+                request_id="set-sci-ocr",
+                action="set",
+                binding=binding,
+                key="science_workbench.local_tools.ocr_command",
+                value="docling --pdf",
+            )
+        )
+        sim.run_until_idle()
+        set_reply = next(
+            r for r in frontend.replies if r.payload.get("request_id") == "set-sci-ocr"
+        )
+        assert set_reply.payload.get("ok") is True
+        assert workbench_config(sess.state).local_tools.ocr_command == "docling --pdf"
+        reloaded_cfg, _, _, _ = materialize_and_load_config(tmp_path / "state_root")
+        assert reloaded_cfg.local_tools.ocr_command == "docling --pdf"
 
         # Panel detail nodes automatically render bare [src_XX] citations inside note bodies as clickable links!
         notes_tab = src_panel["root"]["tabs"][2]

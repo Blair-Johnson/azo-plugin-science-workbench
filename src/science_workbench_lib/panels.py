@@ -655,7 +655,7 @@ def build_sources_panel(
                     first=sources_table,
                     second=SelectedDetailNode(
                         source_id="sources_table",
-                        empty_markdown="*No sources yet. Register papers with `register_source`, import a corpus, or run `/sources demo`.*",
+                        empty_markdown="*No sources yet. Register papers with `register_source` or import a saved corpus via `/sources corpus import <key>`.*",
                     ),
                 ),
             ),
