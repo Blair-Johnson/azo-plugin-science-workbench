@@ -172,12 +172,18 @@ def _source_detail_node(
     if tags:
         caption_parts.append(f"Tags: {tags}")
 
+    raw_authors = src.get("authors")
+    if isinstance(raw_authors, (list, tuple)):
+        authors_text = ", ".join(str(a).strip() for a in raw_authors if str(a).strip())
+    else:
+        authors_text = str(raw_authors or "").strip()
+
     header = HeaderNode(
         badge=f"@{sid}",
         badge_tone=_verify_status_tone(vstatus),
         meta=" · ".join(meta_parts),
         title=str(src.get("title") or ""),
-        subtitle=str(src.get("authors") or "").strip() or None,
+        subtitle=authors_text or None,
         subtitle_tone="title",
         caption="  ·  ".join(caption_parts) if caption_parts else None,
         divider=True,
@@ -216,16 +222,35 @@ def _source_detail_node(
             lines.append(str(src["verification_summary"]))
         vsources = src.get("verification_sources") or []
         if vsources:
-            lines.append("**Independent sources checked:** " + ", ".join(f"[{u}]({u})" if u.startswith("http") else f"`{u}`" for u in vsources[:6]))
+            lines.append(
+                "**Independent sources checked:** "
+                + ", ".join(f"[{u}]({u})" if str(u).startswith("http") else f"`{u}`" for u in vsources)
+            )
         vlog = src.get("verification_log") or []
         if vlog:
-            recent = vlog[-4:] if detailed else vlog[-2:]
-            for entry in reversed(recent):
+            for entry in reversed(vlog):
                 ts = str(entry.get("timestamp") or "")
                 actor = str(entry.get("actor") or "")
                 st = str(entry.get("status") or "")
                 reason = str(entry.get("reason") or "")
                 lines.append(f"- `{ts}` · `{st}` ({actor})" + (f": {reason}" if reason else ""))
+
+    rlog = src.get("reader_log") or []
+    if rlog:
+        if lines:
+            lines.append("")
+        lines.append(f"### Reader Runs ({len(rlog)})")
+        for entry in reversed(rlog):
+            ts = str(entry.get("timestamp") or "")
+            st = str(entry.get("status") or "")
+            jid = str(entry.get("job_id") or "")
+            buf_id = str(entry.get("buffer_id") or "")
+            summary = str(entry.get("summary") or entry.get("error") or "")
+            parts = [f"`{ts}`" if ts else "", f"`{st}`" if st else "", f"`{jid}`" if jid else ""]
+            head = " · ".join(p for p in parts if p)
+            if buf_id:
+                head += f" · buffer `{buf_id}`"
+            lines.append(f"- {head}" + (f": {summary}" if summary else ""))
 
     if src.get("abstract"):
         if lines:
@@ -254,7 +279,7 @@ def _source_detail_node(
             if sp_status == "stale" and sp.get("stale_reason"):
                 lines.append(f"  - *Stale:* {sp['stale_reason']}")
             elif detailed and sp.get("quote"):
-                quote_lines = "\n".join(f"  > {ln}" for ln in str(sp.get("quote") or "").splitlines()[:8])
+                quote_lines = "\n".join(f"  > {ln}" for ln in str(sp.get("quote") or "").splitlines())
                 if quote_lines:
                     lines.append(quote_lines)
 
@@ -422,13 +447,16 @@ def _claim_detail_node(
 def _note_detail_node(durable: ScienceWorkbenchState, nt: dict[str, Any]) -> VStackNode:
     nid = str(nt["id"])
     source_ids = list(nt.get("source_ids") or ())
-    srcs = ", ".join(source_ids) if source_ids else "none"
     links = ", ".join(source_link(sid) for sid in source_ids if sid in durable.sources) or "*None*"
+    created = str(nt.get("created_at") or "").strip()
+    meta_parts = [f"{len(source_ids)} linked source{'s' if len(source_ids) != 1 else ''}"]
+    if created:
+        meta_parts.append(created)
 
     header = HeaderNode(
         badge=f"@{nid}",
         badge_tone="accent",
-        meta=f"Linked: {srcs}",
+        meta=" · ".join(meta_parts),
         title=str(nt.get("title") or ""),
         divider=True,
     )
