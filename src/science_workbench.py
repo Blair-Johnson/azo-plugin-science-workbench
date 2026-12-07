@@ -13,6 +13,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from agent_utils.core.pipeline import Feature
+from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider, CloseBuffer
 from agent_utils.features.core import IoFence, ToolRunner
 
@@ -51,6 +52,7 @@ from science_workbench_lib.tools import (
     RegisterSource,
     RemoveSource,
     SaveCorpus,
+    ScienceBufferSync,
     SearchCorpus,
     SetSourceText,
     UpdateClaimStatus,
@@ -76,6 +78,7 @@ def science_workbench_feature() -> Feature:
             SciencePanelHandler(),
             ScienceCitationRenderer(),
             SciencePromptAddendum(),
+            ScienceBufferSync(),
             RegisterSource(),
             UpdateSource(),
             SetSourceText(),
@@ -100,8 +103,8 @@ def science_workbench_feature() -> Feature:
             BufferManagerProvider,
             {ScienceSetup, ScienceStartup, ScienceIoObserver, ScienceJobHandler},
             ToolRunner,
-            CloseScienceSpan,
-            CloseBuffer,
+            {ScienceBufferSync, CloseScienceSpan},
+            Tool,
         ],
         drivers=[ScienceCorpusDriver],
         durable_state=SCIENCE_WORKBENCH_DURABLE_SPEC,

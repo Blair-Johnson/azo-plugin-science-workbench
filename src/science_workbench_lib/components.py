@@ -36,11 +36,14 @@ from agent_zoo.features.ui_panels import (
 
 from science_workbench_lib.config import ScienceWorkbenchConfig
 from science_workbench_lib.corpus_driver import (
+    CorpusCasMutateRequest,
+    CorpusCasSyncRequest,
     HydrateCorpusBuffersRequest,
     ImportCorpusRequest,
     ListCorporaRequest,
     LoadScienceConfigRequest,
     SaveCorpusManifestRequest,
+    WriteScienceBindingRequest,
     validate_corpus_segment,
 )
 from science_workbench_lib.panels import (
@@ -53,11 +56,15 @@ from science_workbench_lib.state import (
     VALID_CATALOG_TABS,
     VALID_SOURCES_TABS,
     append_verification_log,
+    apply_cas_snapshot,
     bind_science_namespaces,
+    build_corpus_seed,
     compute_access_tier,
     effective_corpus_key,
+    effective_root_session_id,
     format_bibtex_document,
     is_ephemeral_temp_path,
+    known_blob_shas,
     ref_abstract_buffer_id,
     ref_fulltext_buffer_id,
     revalidate_source_spans,
@@ -85,6 +92,25 @@ from science_workbench_lib.workers import (
 TAG_LOAD_CONFIG = "science_load_config"
 TAG_HYDRATE_BUFFERS = "science_hydrate_buffers"
 TAG_CMD_CORPUS = "science_cmd_corpus"
+TAG_BG_CAS_SYNC = "science_bg_cas_sync"
+TAG_BINDING_WRITE = "science_binding_write"
+
+_OBSERVER_CORPUS_OP_TYPES = frozenset(
+    {
+        "load_config",
+        "hydrate_buffers",
+        "bg_blob_save",
+        "verifier_blob",
+        "bg_manifest_save",
+        "verifier_file_ingest",
+        "cmd_corpus_save",
+        "cmd_corpus_list",
+        "cmd_corpus_inspector",
+        "cmd_corpus_import",
+        "bg_cas_sync",
+        "panel_cas_mutate",
+    }
+)
 
 _MANUAL_OVERRIDE_CYCLE: tuple[str, ...] = ("unverified", "verified", "partial", "unverifiable", "conflict")
 
@@ -186,8 +212,75 @@ def _submit_buffer_hydration(state: State) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _submit_panel_cas_mutation(state: State, payload: dict[str, Any]) -> None:
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = (None, {}) if rt.corpus_cas_version > 0 else build_corpus_seed(state)
+    op = state.io.submit(
+        CorpusCasMutateRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            corpus_key=ckey,
+            op="panel_mutation",
+            payload=payload,
+            max_span_chars=workbench_config(state).limits.max_span_chars,
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_BG_CAS_SYNC,
+        meta={"panel_action": str(payload.get("action") or "")},
+    )
+    rt.corpus_ops[op] = {"op_type": "panel_cas_mutate"}
+
+
+def _submit_bg_cas_sync(state: State) -> None:
+    rt = workbench_runtime(state)
+    if any(info.get("op_type") == "bg_cas_sync" for info in rt.corpus_ops.values()):
+        return
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = (None, {}) if rt.corpus_cas_version > 0 else build_corpus_seed(state)
+    op = state.io.submit(
+        CorpusCasSyncRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            corpus_key=ckey,
+            known_version=int(rt.corpus_cas_version or 0),
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_BG_CAS_SYNC,
+        meta={"corpus_key": ckey},
+    )
+    rt.corpus_ops[op] = {"op_type": "bg_cas_sync", "corpus_key": ckey}
+
+
+def _submit_root_binding_write(state: State, corpus_key: str, *, root_session_id: str = "") -> None:
+    rt = workbench_runtime(state)
+    if rt.is_rlm_bridge:
+        return
+    root_sid = str(root_session_id or "").strip() or effective_root_session_id(state)
+    if not root_sid:
+        return
+    op = state.io.submit(
+        WriteScienceBindingRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            root_session_id=root_sid,
+            corpus_key=corpus_key,
+            mode="science",
+        ),
+        tag=TAG_BINDING_WRITE,
+        meta={"root_session_id": root_sid, "corpus_key": corpus_key},
+    )
+    rt.binding_ops[op] = "write_binding"
+
+
 class ScienceSetup:
-    """Keep durable state registered and ``scispan_`` / ``ref_`` buffer namespaces bound."""
+    """Keep durable state registered, namespaces bound, and TUI synced with CAS corpus updates."""
 
     handles = (InputReceived, RunToolCall, TurnSettled)
     optional_reads = {"buffer_manager"}
@@ -195,14 +288,16 @@ class ScienceSetup:
     init: dict[str, Any] = {}
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
-        del event, emit
+        del emit
         workbench_state(state)
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
+        if isinstance(event, TurnSettled) and not workbench_runtime(state).is_rlm_bridge:
+            _submit_bg_cas_sync(state)
 
 
 class ScienceStartup:
-    """Bind namespaces, load config.yaml, hydrate corpus blobs, and auto-publish the active panel."""
+    """Bind namespaces, write root binding, load config.yaml, sync CAS corpus, and publish panel."""
 
     handles = (SessionReady, SessionRestored)
     optional_reads = {"buffer_manager", "config"}
@@ -215,17 +310,25 @@ class ScienceStartup:
         rt = workbench_runtime(state)
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
-        effective_corpus_key(state, durable)
+        ev_sid = str(getattr(event, "session_id", "") or "").strip()
+        if ev_sid and not rt.is_rlm_bridge:
+            rt.root_session_id = ev_sid
+            if not durable.corpus_key or durable.corpus_key == "default":
+                durable.corpus_key = ev_sid
+        ckey = effective_corpus_key(state, durable)
+        if not rt.is_rlm_bridge:
+            _submit_root_binding_write(state, ckey, root_session_id=ev_sid or rt.root_session_id)
         if not rt.config_loaded:
             _submit_config_load(state, notify_user=False)
         if isinstance(event, SessionRestored) or (isinstance(event, SessionReady) and event.restored):
             _submit_buffer_hydration(state)
+            _submit_bg_cas_sync(state)
         if durable.active_view != "none":
             publish_active_panels(state, bump_seq=True, focus_sources=False, focus_catalog=False)
 
 
 class ScienceIoObserver:
-    """Observe async BibTeX export, config load, buffer hydration, verifier ingestion, and corpus command IO."""
+    """Observe async BibTeX export, config load, buffer hydration, CAS sync, and corpus command IO."""
 
     handles = (IoCompleted, IoFailed)
     reads: set[str] = set()
@@ -235,6 +338,11 @@ class ScienceIoObserver:
         if not isinstance(event, (IoCompleted, IoFailed)):
             return
         rt = workbench_runtime(state)
+
+        if event.op_id in rt.binding_ops:
+            rt.binding_ops.pop(event.op_id, None)
+            event.stop()
+            return
 
         export_path = rt.export_ops.pop(event.op_id, None)
         if export_path is not None:
@@ -249,8 +357,7 @@ class ScienceIoObserver:
         if pending is None:
             return
         op_type = str(pending.get("op_type") or "")
-        # Tool-owned ops are handled by their respective Tool components.
-        if op_type in {"set_source_text_file", "save_corpus", "list_corpora", "import_corpus"}:
+        if op_type not in _OBSERVER_CORPUS_OP_TYPES:
             return
 
         rt.corpus_ops.pop(event.op_id, None)
@@ -260,6 +367,8 @@ class ScienceIoObserver:
             self._handle_load_config(event, pending, state, emit)
         elif op_type == "hydrate_buffers":
             self._handle_hydrate(event, state)
+        elif op_type in {"bg_cas_sync", "panel_cas_mutate"}:
+            self._handle_bg_cas_sync(event, state, emit)
         elif op_type in {"bg_blob_save", "verifier_blob"}:
             self._handle_blob_save(event, pending, state)
         elif op_type == "bg_manifest_save":
@@ -272,6 +381,28 @@ class ScienceIoObserver:
             self._handle_cmd_corpus_inspector(event, state, emit)
         elif op_type == "cmd_corpus_import":
             self._handle_cmd_corpus_import(event, pending, state, emit)
+
+    @staticmethod
+    def _handle_bg_cas_sync(
+        event: IoCompleted | IoFailed,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        if isinstance(event, IoFailed) or not isinstance(event.value, Mapping):
+            return
+        val = event.value
+        if val.get("status") != "complete" or val.get("unchanged") or val.get("manifest") is None:
+            return
+        changed = apply_cas_snapshot(
+            state,
+            cas_version=int(val.get("cas_version") or 0),
+            manifest=val.get("manifest"),
+            blobs=val.get("blobs") or {},
+            removed_buffers=val.get("removed_buffers") or (),
+        )
+        if changed and not workbench_runtime(state).is_rlm_bridge:
+            publish_active_panels(state)
+            emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
 
     @staticmethod
     def _handle_load_config(
@@ -499,13 +630,24 @@ class ScienceIoObserver:
         if val.get("status") != "complete":
             emit(EmitNotice(text=str(val.get("message") or "Import failed."), level="error"))
             return
-        msg = apply_imported_corpus(
-            state,
-            manifest=val.get("manifest") or {},
-            blobs_by_rel=val.get("blobs_by_rel") or {},
-            source_corpus_key=str(pending.get("source_corpus_key") or ""),
-            mode="merge",
-        )
+        if val.get("manifest") is not None:
+            apply_cas_snapshot(
+                state,
+                cas_version=int(val.get("cas_version") or 0),
+                manifest=val.get("manifest"),
+                blobs=val.get("blobs") or {},
+                removed_buffers=val.get("removed_buffers") or (),
+            )
+            publish_active_panels(state)
+            msg = str(val.get("message") or f"Imported corpus '{pending.get('source_corpus_key') or ''}'.")
+        else:
+            msg = apply_imported_corpus(
+                state,
+                manifest=val.get("manifest") or {},
+                blobs_by_rel=val.get("blobs_by_rel") or {},
+                source_corpus_key=str(pending.get("source_corpus_key") or ""),
+                mode="merge",
+            )
         emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
         emit(EmitNotice(text=msg, level="info"))
 
@@ -602,6 +744,7 @@ class SciencePanelHandler(UiPanelHandler):
                 return
             for sid in source_targets:
                 durable.sources[sid]["pinned"] = not bool(durable.sources[sid].get("pinned"))
+            _submit_panel_cas_mutation(state, {"action": "toggle_pin", "target_ids": source_targets})
             publish_active_panels(state)
             msg = (
                 f"{'Pinned' if durable.sources[source_targets[0]]['pinned'] else 'Unpinned'} {source_targets[0]}"
@@ -635,14 +778,19 @@ class SciencePanelHandler(UiPanelHandler):
                 emit(EmitNotice(text=summary_msg, level=level))
                 return
             if span_targets:
+                updated_statuses: dict[str, str] = {}
                 for tid in span_targets:
                     sp = durable.spans[tid]
                     if sp.get("match_status") == "stale":
                         continue
-                    sp["verification_status"] = _cycle_next(
+                    nxt = _cycle_next(
                         str(sp.get("verification_status") or "unverified"),
                         ("unverified", "supported", "disputed"),
                     )
+                    sp["verification_status"] = nxt
+                    updated_statuses[tid] = nxt
+                if updated_statuses:
+                    _submit_panel_cas_mutation(state, {"action": "set_span_status", "statuses": updated_statuses})
                 publish_active_panels(state)
                 msg = f"Updated verification status on {', '.join(span_targets)}"
                 notify_panel(state, panel_id, msg)
@@ -690,19 +838,38 @@ class SciencePanelHandler(UiPanelHandler):
                             reason="Manual batch status override from workbench panel.",
                         )
                     msg = f"Set {len(source_targets)} sources -> {new_status} (manual)"
+                _submit_panel_cas_mutation(
+                    state,
+                    {
+                        "action": "set_source_status",
+                        "target_ids": source_targets,
+                        "status": new_status,
+                        "actor": "human",
+                        "reason": (
+                            "Manual status override from workbench panel."
+                            if len(source_targets) == 1
+                            else "Manual batch status override from workbench panel."
+                        ),
+                    },
+                )
                 publish_active_panels(state)
                 notify_panel(state, panel_id, msg)
                 emit(EmitNotice(text=msg, level="info"))
                 return
             if span_targets:
+                updated_statuses: dict[str, str] = {}
                 for tid in span_targets:
                     sp = durable.spans[tid]
                     if sp.get("match_status") == "stale":
                         continue
-                    sp["verification_status"] = _cycle_next(
+                    nxt = _cycle_next(
                         str(sp.get("verification_status") or "unverified"),
                         ("unverified", "supported", "disputed"),
                     )
+                    sp["verification_status"] = nxt
+                    updated_statuses[tid] = nxt
+                if updated_statuses:
+                    _submit_panel_cas_mutation(state, {"action": "set_span_status", "statuses": updated_statuses})
                 publish_active_panels(state)
                 msg = f"Updated claim status on {', '.join(span_targets)}"
                 notify_panel(state, panel_id, msg)
@@ -738,11 +905,15 @@ class SciencePanelHandler(UiPanelHandler):
             span_targets = [tid for tid in targets if tid in durable.spans]
             if span_targets:
                 updated = 0
+                supported_map: dict[str, str] = {}
                 for tid in span_targets:
                     if durable.spans[tid].get("match_status") == "stale":
                         continue
                     durable.spans[tid]["verification_status"] = "supported"
+                    supported_map[tid] = "supported"
                     updated += 1
+                if supported_map:
+                    _submit_panel_cas_mutation(state, {"action": "set_span_status", "statuses": supported_map})
                 publish_active_panels(state)
                 msg = (
                     f"{span_targets[0]} -> supported"
@@ -761,8 +932,12 @@ class SciencePanelHandler(UiPanelHandler):
             span_targets = [tid for tid in targets if tid in durable.spans]
             source_targets = [tid for tid in targets if tid in durable.sources]
             if span_targets:
+                disputed_map: dict[str, str] = {}
                 for tid in span_targets:
                     durable.spans[tid]["verification_status"] = "disputed"
+                    disputed_map[tid] = "disputed"
+                if disputed_map:
+                    _submit_panel_cas_mutation(state, {"action": "set_span_status", "statuses": disputed_map})
                 publish_active_panels(state)
                 msg = (
                     f"{span_targets[0]} -> disputed"
@@ -778,6 +953,16 @@ class SciencePanelHandler(UiPanelHandler):
                     src["verification_status"] = "conflict"
                     src["status"] = "conflict"
                     append_verification_log(src, status="conflict", actor="human", reason="Marked conflict from panel.")
+                _submit_panel_cas_mutation(
+                    state,
+                    {
+                        "action": "set_source_status",
+                        "target_ids": source_targets,
+                        "status": "conflict",
+                        "actor": "human",
+                        "reason": "Marked conflict from panel.",
+                    },
+                )
                 publish_active_panels(state)
                 msg = (
                     f"{source_targets[0]} -> conflict"
@@ -902,6 +1087,7 @@ def _cmd_sources_corpus_save(ctx: CommandContext, key: str = "") -> CommandResul
     except ValueError as exc:
         return CommandResult.notice(str(exc), level="warn", refresh=False)
     durable.corpus_key = clean_key
+    _submit_root_binding_write(ctx.state, clean_key)
     op = ctx.state.io.submit(
         SaveCorpusManifestRequest(
             state_root=_state_root_str(ctx.state),
@@ -919,16 +1105,23 @@ def _cmd_sources_corpus_save(ctx: CommandContext, key: str = "") -> CommandResul
 def _cmd_sources_corpus_import(ctx: CommandContext, key: str) -> CommandResult:
     durable = workbench_state(ctx.state)
     rt = workbench_runtime(ctx.state)
+    cfg = workbench_config(ctx.state)
     try:
         src_key = validate_corpus_segment(key, kind="corpus_key")
     except ValueError as exc:
         return CommandResult.notice(str(exc), level="warn", refresh=False)
+    seed_manifest, seed_blobs = (None, {}) if rt.corpus_cas_version > 0 else build_corpus_seed(ctx.state)
     op = ctx.state.io.submit(
-        ImportCorpusRequest(
+        CorpusCasMutateRequest(
             state_root=_state_root_str(ctx.state),
             project_name=_project_name(ctx.state),
-            source_corpus_key=src_key,
-            target_corpus_key=effective_corpus_key(ctx.state, durable),
+            corpus_key=effective_corpus_key(ctx.state, durable),
+            op="apply_import",
+            payload={"source_corpus_key": src_key, "mode": "merge"},
+            max_span_chars=cfg.limits.max_span_chars,
+            known_blob_shas=known_blob_shas(ctx.state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
         ),
         tag=TAG_CMD_CORPUS,
     )

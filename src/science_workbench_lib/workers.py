@@ -25,16 +25,20 @@ from typing import Any
 
 from agent_utils.core.events import (
     Event,
+    InterruptRequested,
     IoCompleted,
     IoFailed,
+    IoInterrupted,
     IoProgress,
     RenderRequested,
+    RunToolCall,
     SessionRestored,
     TimerFired,
+    ToolCallFinished,
 )
 from agent_utils.core.io import StartTimer
 from agent_utils.core.pipeline import EmitFn
-from agent_utils.core.state import State
+from agent_utils.core.state import State, ToolCall
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 from agent_utils.core.tool import Tool
 from agent_utils.features.interrupts import InterruptQueued
@@ -76,8 +80,11 @@ from science_workbench_lib.config import (
     format_local_tools_guidance,
 )
 from science_workbench_lib.corpus_driver import (
+    CorpusCasMutateRequest,
+    CorpusCasSyncRequest,
     IngestFileToCorpusRequest,
     SaveCorpusBlobRequest,
+    VerifierPoolRequest,
 )
 from science_workbench_lib.panels import publish_active_panels
 from science_workbench_lib.state import (
@@ -85,16 +92,21 @@ from science_workbench_lib.state import (
     allocate_job_id,
     append_reader_log,
     append_verification_log,
+    apply_cas_snapshot,
+    build_corpus_seed,
     compute_access_tier,
     count_lines,
     effective_corpus_key,
+    effective_root_session_id,
     get_source_tracked_text,
     is_ephemeral_temp_path,
+    known_blob_shas,
     normalize_source_record_inplace,
     ref_abstract_buffer_id,
     ref_buffer_id,
     ref_fulltext_buffer_id,
     revalidate_source_spans,
+    science_tools_available,
     set_source_buffer_metadata,
     sha256_text,
     utc_now_iso,
@@ -126,6 +138,12 @@ TAG_JOB_REOBSERVE_TIMER = "science_job_reobserve_timer"
 TAG_JOB_LIFECYCLE = "science_job_lifecycle"
 TAG_VERIFY_FILE_INGEST = "science_verify_file_ingest"
 TAG_VERIFY_BLOB_SAVE = "science_verify_blob_save"
+TAG_VERIFIER_POOL = "science_verifier_pool"
+TAG_VERIFIER_DRAIN_TIMER = "science_verifier_drain_timer"
+TAG_VERIFY_CAS_INGEST = "science_verify_cas_ingest"
+TAG_ASK_CAS_SYNC = "science_ask_cas_sync"
+TAG_ASK_CAS_LOG = "science_ask_cas_log"
+VERIFIER_DRAIN_POLL_S = 1.0
 
 _SCIENCE_JOB_TAGS = frozenset(
     {
@@ -137,6 +155,10 @@ _SCIENCE_JOB_TAGS = frozenset(
         TAG_JOB_OBSERVE,
         TAG_JOB_REOBSERVE_TIMER,
         TAG_JOB_LIFECYCLE,
+        TAG_VERIFIER_POOL,
+        TAG_VERIFIER_DRAIN_TIMER,
+        TAG_VERIFY_CAS_INGEST,
+        TAG_ASK_CAS_LOG,
     }
 )
 _RECONCILE_HOLD = "science_worker_reconcile"
@@ -523,44 +545,80 @@ def _build_interactive_reader_system_message(
 # ---------------------------------------------------------------------------
 
 
-def launch_verify_source(
-    state: State,
-    source_id: str,
+def _complete_worker_tc(
+    tc: ToolCall,
+    text: str,
+    ts: float,
+    emit: EmitFn,
     *,
-    notes: str = "",
-    profile: str = "",
-) -> tuple[bool, str]:
-    """Dispatch a visible ``science-verifier`` RLM session for ``source_id``."""
+    error: bool = False,
+) -> None:
+    tc.waiting_op = None
+    tc._owner = None
+    tc.result = text
+    tc.error = error
+    tc.finished_at = ts
+    emit(ToolCallFinished(tc))
+
+
+def _allocate_tree_job_id(state: State, prefix: str) -> str:
+    durable = workbench_state(state)
+    base = allocate_job_id(durable, prefix)
+    parent_sid = str(session_state(state).session_id or "").strip()
+    root_sid = effective_root_session_id(state)
+    if parent_sid and root_sid and parent_sid != root_sid:
+        tag = sha256_text(parent_sid)[:4]
+        return f"{prefix}_{tag}_{base.split('_')[-1]}"
+    return base
+
+
+def _arm_verifier_drain_timer(state: State, *, needed: bool) -> None:
+    rt = workbench_runtime(state)
+    if needed:
+        if rt.verifier_drain_timer is None:
+            rt.verifier_drain_timer = state.io.submit(
+                StartTimer(delay_s=VERIFIER_DRAIN_POLL_S),
+                tag=TAG_VERIFIER_DRAIN_TIMER,
+            )
+    elif rt.verifier_drain_timer is not None:
+        op = rt.verifier_drain_timer
+        rt.verifier_drain_timer = None
+        state.io.cancel(op)
+
+
+def _has_local_queued_verifiers(state: State) -> bool:
+    durable = workbench_state(state)
+    return any(
+        j.get("job_type") == "verify" and j.get("status") == "queued"
+        for j in durable.active_jobs.values()
+    )
+
+
+def _cas_seed_if_needed(state: State) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    rt = workbench_runtime(state)
+    if rt.corpus_cas_version > 0:
+        return None, {}
+    return build_corpus_seed(state)
+
+
+def _spawn_verifier_session(
+    state: State,
+    *,
+    job_id: str,
+    source_id: str,
+    src: Mapping[str, Any],
+    prior_status: str,
+    notes: str,
+    profile_label: str,
+    model_name: str,
+    extra_prompt: str,
+    child_session_id: str,
+) -> str:
     durable = workbench_state(state)
     rt = workbench_runtime(state)
     cfg = workbench_config(state)
-    sid = str(source_id or "").strip()
-    src = durable.sources.get(sid)
-    if src is None:
-        return False, f"Unknown source_id {sid!r}."
-
-    # Avoid duplicate concurrent verification for the same source.
-    for existing in durable.active_jobs.values():
-        if (
-            existing.get("job_type") == "verify"
-            and existing.get("source_id") == sid
-            and existing.get("status") in {"spawning", "running", "cancelling"}
-        ):
-            csid = existing.get("child_session_id") or existing.get("job_id")
-            return False, f"Verification is already running for {sid} (session {csid})."
-
-    try:
-        model_name, extra_prompt, profile_label = resolve_science_role_profile(
-            state,
-            "verifier",
-            override_profile=profile,
-        )
-    except ValueError as exc:
-        return False, str(exc)
-
-    job_id = allocate_job_id(durable, "sciver")
     parent_sid = str(session_state(state).session_id or "")
-    child_sid = _worker_session_id("rlm", parent_sid=parent_sid, job_id=job_id, source_id=sid)
+    root_sid = effective_root_session_id(state) or parent_sid
     short_label = _short_source_label(src)
     title = f"verify: {short_label}"
     inherited = inherited_session_spec_kwargs(state)
@@ -568,18 +626,8 @@ def launch_verify_source(
     local_tools_block = format_local_tools_guidance(cfg, config_path=rt.config_path)
     prompt = _build_verifier_prompt(src, notes=notes, local_tools_block=local_tools_block)
 
-    prior_status = str(src.get("verification_status") or "unverified")
-    src["verification_status"] = "verifying"
-    src["status"] = "verifying"
-    append_verification_log(
-        src,
-        status="verifying",
-        actor="science-verifier",
-        reason=f"Dispatched verification worker {child_sid}" + (f" ({notes.strip()[:80]})" if notes.strip() else ""),
-    )
-
     spawn_req = SpawnSession(
-        session_id=child_sid,
+        session_id=child_session_id,
         source=SessionSource(kind="fresh"),
         spec=SessionSpec(
             **inherited,
@@ -587,6 +635,7 @@ def launch_verify_source(
             pipeline_key=MODE_VERIFIER,
             model=model_name,
             parent_session_id=parent_sid,
+            root_session_id=root_sid,
             title=title,
             startup_system_message=extra_prompt,
             first_user_message=prompt,
@@ -597,23 +646,27 @@ def launch_verify_source(
         launch_metadata={
             "science_job_id": job_id,
             "science_job_type": "verify",
-            "source_id": sid,
+            "source_id": source_id,
             "profile": profile_label,
         },
     )
-    op_id = state.io.submit(spawn_req, tag=TAG_VERIFY_SPAWN, meta={"job_id": job_id, "source_id": sid})
+    op_id = state.io.submit(spawn_req, tag=TAG_VERIFY_SPAWN, meta={"job_id": job_id, "source_id": source_id})
+    existing = durable.active_jobs.get(job_id) or {}
     durable.active_jobs[job_id] = {
+        **existing,
         "job_id": job_id,
         "job_type": "verify",
-        "source_id": sid,
+        "source_id": source_id,
         "prior_status": prior_status,
-        "child_session_id": child_sid,
+        "child_session_id": child_session_id,
         "instance_id": "",
         "title": title,
         "profile": profile_label,
         "model_name": model_name,
+        "extra_prompt": extra_prompt,
+        "notes": notes,
         "status": "spawning",
-        "created_at": utc_now_iso(),
+        "created_at": existing.get("created_at") or utc_now_iso(),
         "finished_at": "",
         "summary": "",
         "error": "",
@@ -621,12 +674,165 @@ def launch_verify_source(
     rt.job_ops[op_id] = job_id
     state.dirty = True
     ensure_science_job_provider(state)
-    publish_active_panels(state)
+    if not rt.is_rlm_bridge:
+        publish_active_panels(state)
     return (
-        True,
-        f"Dispatched verifier for [{sid}] ({short_label}, job_id={job_id}) — "
-        "verification results will arrive on completion.",
+        f"Dispatched verifier for [{source_id}] ({short_label}, job_id={job_id}) — "
+        "verification results will arrive on completion."
     )
+
+
+def submit_verify_source_request(
+    state: State,
+    source_id: str,
+    *,
+    notes: str = "",
+    profile: str = "",
+    tc: ToolCall | None = None,
+    owner_tool: Any = None,
+) -> tuple[bool, str]:
+    """Submit a tree-scoped CAS verifier slot/queue request for ``source_id``."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    sid = str(source_id or "").strip()
+    if not sid:
+        return False, "source_id must be a non-empty string."
+
+    # Fast local duplicate check before allocating a new job_id (CAS pool still checks across sibling RLMs).
+    for existing in durable.active_jobs.values():
+        if (
+            existing.get("job_type") == "verify"
+            and existing.get("source_id") == sid
+            and existing.get("status") in {"queued", "spawning", "running", "cancelling"}
+        ):
+            st = str(existing.get("status") or "running")
+            ref = str(existing.get("child_session_id") or existing.get("job_id") or "")
+            if st == "queued":
+                return False, f"Verification is already queued for {sid} (job {existing.get('job_id')})."
+            return False, f"Verification is already running for {sid} (session {ref})."
+
+    try:
+        model_name, extra_prompt, profile_label = resolve_science_role_profile(
+            state,
+            "verifier",
+            override_profile=profile,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+
+    job_id = _allocate_tree_job_id(state, "sciver")
+    parent_sid = str(session_state(state).session_id or "") or "default"
+    root_sid = effective_root_session_id(state) or parent_sid
+    child_sid = _worker_session_id("rlm", parent_sid=parent_sid, job_id=job_id, source_id=sid)
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+
+    op_id = state.io.submit(
+        VerifierPoolRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            root_session_id=root_sid,
+            corpus_key=ckey,
+            action="submit",
+            job_id=job_id,
+            source_id=sid,
+            owner_session_id=parent_sid,
+            child_session_id=child_sid,
+            notes=notes,
+            max_concurrent=int(cfg.limits.max_concurrent_verifiers),
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_VERIFIER_POOL,
+        meta={"action": "submit", "job_id": job_id, "source_id": sid},
+    )
+    rt.verifier_pool_ops[op_id] = {
+        "action": "submit",
+        "tc": tc,
+        "job_id": job_id,
+        "source_id": sid,
+        "notes": notes,
+        "profile": profile,
+        "model_name": model_name,
+        "extra_prompt": extra_prompt,
+        "profile_label": profile_label,
+        "child_session_id": child_sid,
+    }
+    if tc is not None:
+        tc.waiting_op = op_id
+        tc._owner = owner_tool
+    return True, f"Submitted verification request for [{sid}] (job_id={job_id})."
+
+
+def _release_verifier_slot(state: State, job_id: str) -> None:
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    parent_sid = str(session_state(state).session_id or "") or "default"
+    root_sid = effective_root_session_id(state) or parent_sid
+    ckey = effective_corpus_key(state, durable)
+    op_id = state.io.submit(
+        VerifierPoolRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            root_session_id=root_sid,
+            corpus_key=ckey,
+            action="release",
+            job_id=job_id,
+            owner_session_id=parent_sid,
+            max_concurrent=int(cfg.limits.max_concurrent_verifiers),
+        ),
+        tag=TAG_VERIFIER_POOL,
+        meta={"action": "release", "job_id": job_id},
+    )
+    rt.verifier_pool_ops[op_id] = {"action": "release", "job_id": job_id}
+
+
+def request_verifier_queue_drain(state: State) -> None:
+    """Attempt to promote locally queued verifier jobs in this root session tree."""
+    if not _has_local_queued_verifiers(state):
+        _arm_verifier_drain_timer(state, needed=False)
+        return
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    # Coalesce duplicate in-flight claim_next requests.
+    if any(info.get("action") == "claim_next" for info in rt.verifier_pool_ops.values()):
+        return
+    cfg = workbench_config(state)
+    parent_sid = str(session_state(state).session_id or "") or "default"
+    root_sid = effective_root_session_id(state) or parent_sid
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+    op_id = state.io.submit(
+        VerifierPoolRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            root_session_id=root_sid,
+            corpus_key=ckey,
+            action="claim_next",
+            owner_session_id=parent_sid,
+            max_concurrent=int(cfg.limits.max_concurrent_verifiers),
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_VERIFIER_POOL,
+        meta={"action": "claim_next"},
+    )
+    rt.verifier_pool_ops[op_id] = {"action": "claim_next"}
+
+
+def launch_verify_source(
+    state: State,
+    source_id: str,
+    *,
+    notes: str = "",
+    profile: str = "",
+) -> tuple[bool, str]:
+    """Dispatch (or queue under the tree concurrency cap) a ``science-verifier`` worker."""
+    return submit_verify_source_request(state, source_id, notes=notes, profile=profile)
 
 
 def launch_ask_source(
@@ -706,8 +912,9 @@ def launch_ask_source(
         else:
             resumed_note = " (no prior reader session for this source; started fresh session)"
 
-    job_id = allocate_job_id(durable, "sciask")
+    job_id = _allocate_tree_job_id(state, "sciask")
     parent_sid = str(session_state(state).session_id or "")
+    root_sid = effective_root_session_id(state) or parent_sid
     child_sid = resume_sid or _worker_session_id("rlm", parent_sid=parent_sid, job_id=job_id, source_id=sid)
     is_resume = bool(resume_sid)
     short_label = _short_source_label(src)
@@ -746,6 +953,7 @@ def launch_ask_source(
             pipeline_key=MODE_READER,
             model=model_name,
             parent_session_id=parent_sid,
+            root_session_id=root_sid,
             title=title,
             startup_system_message="" if is_resume else extra_prompt,
             first_user_message=prompt,
@@ -922,6 +1130,89 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _submit_cas_verification_ingest(
+    state: State,
+    *,
+    job_id: str,
+    source_id: str,
+    payload: dict[str, Any],
+    interrupt_prefix_failed: str = "",
+) -> None:
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    cfg = workbench_config(state)
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+    op = state.io.submit(
+        CorpusCasMutateRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            corpus_key=ckey,
+            op="ingest_verification",
+            payload=payload,
+            max_span_chars=cfg.limits.max_span_chars,
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_VERIFY_CAS_INGEST,
+        meta={"source_id": source_id, "job_id": job_id},
+    )
+    rt.corpus_ops[op] = {
+        "op_type": "verifier_cas_ingest",
+        "job_id": job_id,
+        "source_id": source_id,
+        "outcome": str(payload.get("outcome") or "complete"),
+        "interrupt_prefix_failed": interrupt_prefix_failed,
+    }
+
+
+def _submit_cas_reader_log(
+    state: State,
+    *,
+    source_id: str,
+    job_id: str,
+    status: str,
+    buffer_kind: str,
+    question_count: int,
+    child_session_id: str = "",
+    text_sha256: str = "",
+    buffer_id: str = "",
+    summary: str = "",
+    error: str = "",
+) -> None:
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    ckey = effective_corpus_key(state, durable)
+    seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+    op = state.io.submit(
+        CorpusCasMutateRequest(
+            state_root=_state_root_str(state),
+            project_name=_project_name(state),
+            corpus_key=ckey,
+            op="append_reader_log",
+            payload={
+                "source_id": source_id,
+                "job_id": job_id,
+                "status": status,
+                "buffer_kind": buffer_kind,
+                "question_count": question_count,
+                "child_session_id": child_session_id,
+                "text_sha256": text_sha256,
+                "buffer_id": buffer_id,
+                "summary": summary,
+                "error": error,
+            },
+            known_blob_shas=known_blob_shas(state),
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        ),
+        tag=TAG_ASK_CAS_LOG,
+        meta={"source_id": source_id, "job_id": job_id},
+    )
+    rt.corpus_ops[op] = {"op_type": "reader_cas_log", "source_id": source_id, "job_id": job_id}
+
+
 def _apply_verifier_report(
     state: State,
     job: dict[str, Any],
@@ -929,74 +1220,58 @@ def _apply_verifier_report(
     summary: str,
     emit: EmitFn,
 ) -> None:
-    durable = workbench_state(state)
-    rt = workbench_runtime(state)
+    del emit
     cfg = workbench_config(state)
     sid = str(job.get("source_id") or "")
     job_id = str(job.get("job_id") or "")
     job_part = f" | job={job_id}" if job_id else ""
-    src = durable.sources.get(sid)
-    if src is None:
-        publish_active_panels(state)
-        _queue_interrupt(
-            state,
-            emit,
-            f"[Science verification complete: {sid}{job_part}] Source was removed before completion.",
-        )
-        return
 
     raw_report = str(outputs.get("verification_report") or "").strip()
     if not raw_report:
-        # Try single returned buffer fallback if the verifier named it slightly differently.
         for key, val in outputs.items():
             if "report" in key.lower() or "verif" in key.lower():
                 raw_report = str(val).strip()
                 break
 
     if not raw_report:
-        src["verification_status"] = "failed"
-        src["status"] = "failed"
-        src["verification_summary"] = "Verification worker completed without returning verification_report."
-        append_verification_log(
-            src,
-            status="failed",
-            actor="science-verifier",
-            reason="Worker exited without required verification_report JSON buffer.",
-        )
-        publish_active_panels(state)
-        _queue_interrupt(
+        _submit_cas_verification_ingest(
             state,
-            emit,
-            f"[Science verification failed: {sid}{job_part}] Worker did not return verification_report JSON. "
-            f"Summary: {_clean_inline(summary) or '(none)'}",
+            job_id=job_id,
+            source_id=sid,
+            payload={
+                "source_id": sid,
+                "job_id": job_id,
+                "outcome": "failed",
+                "fallback_status": "failed",
+                "reason": "Worker exited without required verification_report JSON buffer.",
+            },
+            interrupt_prefix_failed=(
+                f"[Science verification failed: {sid}{job_part}] Worker did not return verification_report JSON. "
+                f"Summary: {_clean_inline(summary) or '(none)'}"
+            ),
         )
         return
 
     try:
         report = _extract_json_object(raw_report)
     except Exception as exc:
-        src["verification_status"] = "failed"
-        src["status"] = "failed"
-        src["verification_summary"] = f"Malformed verification_report JSON: {exc}"
-        append_verification_log(
-            src,
-            status="failed",
-            actor="science-verifier",
-            reason=f"Malformed verification_report JSON: {exc}",
-        )
-        publish_active_panels(state)
-        _queue_interrupt(
+        _submit_cas_verification_ingest(
             state,
-            emit,
-            f"[Science verification failed: {sid}{job_part}] Malformed verification_report JSON ({exc}).",
+            job_id=job_id,
+            source_id=sid,
+            payload={
+                "source_id": sid,
+                "job_id": job_id,
+                "outcome": "failed",
+                "fallback_status": "failed",
+                "reason": f"Malformed verification_report JSON: {exc}",
+            },
+            interrupt_prefix_failed=(
+                f"[Science verification failed: {sid}{job_part}] Malformed verification_report JSON ({exc})."
+            ),
         )
         return
 
-    raw_status = str(report.get("verification_status") or "partial").strip().lower()
-    if raw_status not in {"verified", "partial", "unverifiable", "conflict", "failed"}:
-        raw_status = "partial"
-
-    reason = str(report.get("reason") or summary or "").strip()
     seen_vs: set[str] = set()
     sources_consulted: list[str] = []
     for raw_u in report.get("sources_consulted") or []:
@@ -1004,182 +1279,28 @@ def _apply_verifier_report(
         if u and u not in seen_vs:
             seen_vs.add(u)
             sources_consulted.append(u)
-    source_format = str(report.get("source_format") or "").strip()
-    content_matches = report.get("content_matches_metadata")
-    if content_matches is False and raw_status == "verified":
-        raw_status = "conflict"
-        reason = f"Content/metadata mismatch reported by verifier. {reason}".strip()
-    # Structurally enforce multi-point verification (>=2 independent sources for 'verified').
-    if raw_status == "verified" and len(sources_consulted) < 2:
-        raw_status = "partial"
-        note = "Auto-downgraded from verified to partial: fewer than 2 independent sources reported."
-        reason = f"{reason} ({note})" if reason else note
 
-    allow_ingestion = raw_status in {"verified", "partial"} and content_matches is not False
-
-    # Apply canonical metadata corrections (only non-empty values when verified/partial).
-    meta = report.get("canonical_metadata")
-    updated_meta: list[str] = []
-    if isinstance(meta, Mapping) and allow_ingestion:
-        for field_name in ("title", "authors", "venue", "doi", "url", "local_path"):
-            val = meta.get(field_name)
-            if isinstance(val, str) and val.strip():
-                if field_name == "local_path" and is_ephemeral_temp_path(val):
-                    continue
-                if str(src.get(field_name) or "").strip() != val.strip():
-                    src[field_name] = val.strip()
-                    updated_meta.append(field_name)
-        if meta.get("year") is not None and str(meta.get("year")).strip():
-            try:
-                yr = int(meta["year"])
-                if src.get("year") != yr:
-                    src["year"] = yr
-                    updated_meta.append("year")
-            except (TypeError, ValueError):
-                pass
-        if meta.get("citations") is not None and str(meta.get("citations")).strip():
-            try:
-                cites = int(meta["citations"])
-                if src.get("citations") != cites:
-                    src["citations"] = cites
-                    updated_meta.append("citations")
-            except (TypeError, ValueError):
-                pass
-
-    # Ingest acquired abstract (from buffer or JSON field) and fulltext (from buffer or file path)
-    # ONLY when content matches metadata and status is verified/partial (never overwrite with mismatched text!).
-    acquired_abs = str(outputs.get("acquired_abstract") or report.get("abstract_text") or "").strip() if allow_ingestion else ""
-    acquired_full = str(outputs.get("acquired_fulltext") or "") if allow_ingestion else ""
-    fulltext_path = str(report.get("fulltext_path") or "").strip() if allow_ingestion else ""
-
-    ckey = effective_corpus_key(state, durable)
-    proj = _project_name(state)
-    sroot = _state_root_str(state)
-    stale_all: list[str] = []
-
-    if acquired_abs:
-        abs_buf, abs_changed = set_source_buffer_metadata(
-            src,
-            rt,
-            kind="abstract",
-            text=acquired_abs,
-            source_format=source_format,
-        )
-        if abs_changed:
-            reval = revalidate_source_spans(
-                durable, rt, sid, "abstract", max_span_chars=cfg.limits.max_span_chars
-            )
-            stale_all.extend(reval["stale"])
-        op = state.io.submit(
-            SaveCorpusBlobRequest(
-                state_root=sroot,
-                project_name=proj,
-                corpus_key=ckey,
-                source_id=sid,
-                kind="abstract",
-                text=acquired_abs,
-            ),
-            tag=TAG_VERIFY_BLOB_SAVE,
-            meta={"source_id": sid, "kind": "abstract"},
-        )
-        rt.corpus_ops[op] = {"op_type": "verifier_blob", "source_id": sid, "kind": "abstract"}
-
-    if acquired_full and acquired_full.strip():
-        ft_buf, ft_changed = set_source_buffer_metadata(
-            src,
-            rt,
-            kind="fulltext",
-            text=acquired_full,
-            source_format=source_format or "text",
-        )
-        if ft_changed:
-            reval = revalidate_source_spans(
-                durable, rt, sid, "fulltext", max_span_chars=cfg.limits.max_span_chars
-            )
-            stale_all.extend(reval["stale"])
-        op = state.io.submit(
-            SaveCorpusBlobRequest(
-                state_root=sroot,
-                project_name=proj,
-                corpus_key=ckey,
-                source_id=sid,
-                kind="fulltext",
-                text=acquired_full,
-            ),
-            tag=TAG_VERIFY_BLOB_SAVE,
-            meta={"source_id": sid, "kind": "fulltext"},
-        )
-        rt.corpus_ops[op] = {"op_type": "verifier_blob", "source_id": sid, "kind": "fulltext"}
-    elif fulltext_path:
-        # Defer final status announcement until file ingestion finishes?
-        # Even better: set status now and ingest the file asynchronously so fulltext is persisted immediately!
-        op = state.io.submit(
-            IngestFileToCorpusRequest(
-                state_root=sroot,
-                project_name=proj,
-                corpus_key=ckey,
-                source_id=sid,
-                kind="fulltext",
-                path=fulltext_path,
-                cwd=session_cwd(state),
-                ocr_command=cfg.local_tools.ocr_command,
-                pdf_text_command=cfg.local_tools.pdf_text_command,
-            ),
-            tag=TAG_VERIFY_FILE_INGEST,
-            meta={"source_id": sid, "kind": "fulltext"},
-        )
-        rt.corpus_ops[op] = {
-            "op_type": "verifier_file_ingest",
-            "job_id": str(job.get("job_id") or ""),
-            "source_id": sid,
-            "kind": "fulltext",
-            "source_format": source_format or "text",
-            "verification_status": raw_status,
-            "reason": reason,
-            "sources_consulted": sources_consulted,
-            "updated_meta": updated_meta,
-            "stale_spans": stale_all,
-        }
-        src["verification_status"] = raw_status
-        src["status"] = raw_status
-        src["verification_sources"] = sources_consulted
-        src["verification_summary"] = reason
-        append_verification_log(
-            src,
-            status=raw_status,
-            actor="science-verifier",
-            reason=reason or f"Verification finished ({raw_status})",
-            changed_fields=updated_meta or None,
-            sources_consulted=sources_consulted or None,
-        )
-        publish_active_panels(state)
-        return
-
-    src["verification_status"] = raw_status
-    src["status"] = raw_status
-    src["access_tier"] = compute_access_tier(src)
-    src["verification_sources"] = sources_consulted
-    src["verification_summary"] = reason
-    append_verification_log(
-        src,
-        status=raw_status,
-        actor="science-verifier",
-        reason=reason or f"Verification finished ({raw_status})",
-        changed_fields=updated_meta or None,
-        sources_consulted=sources_consulted or None,
-    )
-    publish_active_panels(state)
-    emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
-    _queue_interrupt(
+    _submit_cas_verification_ingest(
         state,
-        emit,
-        _format_verification_interrupt(
-            src,
-            updated_meta=updated_meta,
-            stale_spans=stale_all,
-            reason=reason,
-            job_id=str(job.get("job_id") or ""),
-        ),
+        job_id=job_id,
+        source_id=sid,
+        payload={
+            "source_id": sid,
+            "job_id": job_id,
+            "outcome": "complete",
+            "verification_status": str(report.get("verification_status") or "partial").strip().lower(),
+            "reason": str(report.get("reason") or summary or "").strip(),
+            "sources_consulted": sources_consulted,
+            "source_format": str(report.get("source_format") or "").strip(),
+            "content_matches_metadata": report.get("content_matches_metadata"),
+            "canonical_metadata": report.get("canonical_metadata"),
+            "acquired_abstract": str(outputs.get("acquired_abstract") or report.get("abstract_text") or "").strip(),
+            "acquired_fulltext": str(outputs.get("acquired_fulltext") or ""),
+            "fulltext_path": str(report.get("fulltext_path") or "").strip(),
+            "cwd": session_cwd(state),
+            "ocr_command": cfg.local_tools.ocr_command,
+            "pdf_text_command": cfg.local_tools.pdf_text_command,
+        },
     )
 
 
@@ -1277,6 +1398,18 @@ def _apply_ask_result(
             buffer_id=buf_id,
             summary=clean_summary,
         )
+    _submit_cas_reader_log(
+        state,
+        source_id=sid,
+        job_id=job_id,
+        status="completed",
+        buffer_kind=buf_kind,
+        question_count=q_count,
+        child_session_id=str(job.get("child_session_id") or ""),
+        text_sha256=str(job.get("text_sha256") or ""),
+        buffer_id=buf_id,
+        summary=clean_summary,
+    )
 
     inline_cap = min(max(0, int(cfg.limits.max_inline_answer_chars)), MAX_SAFE_INLINE_ANSWER_CHARS)
     if answers and inline_cap > 0 and len(answers) <= inline_cap:
@@ -1294,7 +1427,8 @@ def _apply_ask_result(
     else:
         body = f"{header}{caution}\nSummary: {clean_summary or '(no answer text returned)'}"
 
-    publish_active_panels(state)
+    if not workbench_runtime(state).is_rlm_bridge:
+        publish_active_panels(state)
     _queue_interrupt(state, emit, body)
 
 
@@ -1308,8 +1442,16 @@ class VerifySource(Tool):
 
     name = "verify_source"
     group = "Science Workbench"
+    io_tag = TAG_VERIFIER_POOL
+    handles = (RunToolCall, IoInterrupted, InterruptRequested)
     reads: set[str] = set()
+    optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
+
+    _bridge_only: bool = False
+
+    def available(self, state: State) -> bool:
+        return science_tools_available(state, write=True, bridge_only=self._bridge_only)
 
     def call(
         self,
@@ -1324,14 +1466,53 @@ class VerifySource(Tool):
         sources, acquires the best available abstract and full text (using configured local
         PDF/OCR tools when needed), confirms the acquired text matches the canonical paper,
         and reports an honest status (``verified``, ``partial``, ``unverifiable``, or ``conflict``).
+        Respects ``limits.max_concurrent_verifiers`` within the primary science session tree,
+        automatically queuing additional submissions until a slot opens.
 
         Args:
             source_id: Registered source ID (e.g. ``src_01``).
             notes: Optional verification hints (e.g. suspect DOI, local PDF path, specific arXiv version).
             profile: Optional profile or model override (defaults to ``profiles.verifier`` in config.yaml).
         """
-        ok, msg = launch_verify_source(state, source_id, notes=notes, profile=profile)
-        return msg if ok else f"ERROR: {msg}"
+        raise NotImplementedError("VerifySource executes via handle()")
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        if isinstance(event, RunToolCall):
+            tc = event.tool_call
+            if tc.name != self.name or tc.result is not None:
+                return
+            event.stop()
+            if tc.started_at is None:
+                tc.started_at = event.ts
+            if not self.available(state):
+                _complete_worker_tc(tc, f"ERROR: {self.name} is not currently available.", event.ts, emit, error=True)
+                return
+            args = dict(tc.parsed_args or {})
+            ok, msg = submit_verify_source_request(
+                state,
+                str(args.get("source_id") or ""),
+                notes=str(args.get("notes") or ""),
+                profile=str(args.get("profile") or ""),
+                tc=tc,
+                owner_tool=self,
+            )
+            if not ok:
+                _complete_worker_tc(tc, f"ERROR: {msg}", event.ts, emit, error=True)
+        elif isinstance(event, IoInterrupted):
+            rt = workbench_runtime(state)
+            pending = rt.verifier_pool_ops.get(event.op_id)
+            if pending is not None and pending.get("action") == "submit" and pending.get("tc") is not None:
+                rt.verifier_pool_ops.pop(event.op_id, None)
+                pending["tc"].waiting_op = None
+                pending["tc"]._owner = None
+        elif isinstance(event, InterruptRequested):
+            if not getattr(event, "cancel_tools", True):
+                return
+            rt = workbench_runtime(state)
+            for op, info in list(rt.verifier_pool_ops.items()):
+                if info.get("action") == "submit" and info.get("tc") is not None:
+                    rt.verifier_pool_ops.pop(op, None)
+                    state.io.cancel(op)
 
 
 class AskSource(Tool):
@@ -1339,8 +1520,16 @@ class AskSource(Tool):
 
     name = "ask_source"
     group = "Science Workbench"
+    io_tag = TAG_ASK_CAS_SYNC
+    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested)
     reads: set[str] = set()
+    optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
+
+    _bridge_only: bool = False
+
+    def available(self, state: State) -> bool:
+        return science_tools_available(state, write=True, bridge_only=self._bridge_only)
 
     def call(
         self,
@@ -1365,15 +1554,82 @@ class AskSource(Tool):
                 text SHA-256 is unchanged). Defaults to False (fresh session to avoid compaction).
             profile: Optional profile or model override (defaults to ``profiles.reader`` in config.yaml).
         """
-        ok, msg = launch_ask_source(
-            state,
-            source_id,
-            questions,
-            allow_abstract_only=allow_abstract_only,
-            resume_last=resume_last,
-            profile=profile,
-        )
-        return msg if ok else f"ERROR: {msg}"
+        raise NotImplementedError("AskSource executes via handle()")
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        if isinstance(event, RunToolCall):
+            tc = event.tool_call
+            if tc.name != self.name or tc.result is not None:
+                return
+            event.stop()
+            if tc.started_at is None:
+                tc.started_at = event.ts
+            if not self.available(state):
+                _complete_worker_tc(tc, f"ERROR: {self.name} is not currently available.", event.ts, emit, error=True)
+                return
+            durable = workbench_state(state)
+            rt = workbench_runtime(state)
+            ckey = effective_corpus_key(state, durable)
+            seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+            op = state.io.submit(
+                CorpusCasSyncRequest(
+                    state_root=_state_root_str(state),
+                    project_name=_project_name(state),
+                    corpus_key=ckey,
+                    known_version=int(rt.corpus_cas_version or 0),
+                    known_blob_shas=known_blob_shas(state),
+                    seed_manifest=seed_manifest,
+                    seed_blobs=seed_blobs,
+                ),
+                tag=TAG_ASK_CAS_SYNC,
+                meta={"corpus_key": ckey},
+            )
+            rt.corpus_ops[op] = {"op_type": "ask_cas_sync", "tc": tc}
+            tc._owner = self
+            tc.waiting_op = op
+        elif isinstance(event, (IoCompleted, IoFailed)):
+            rt = workbench_runtime(state)
+            pending = rt.corpus_ops.get(event.op_id)
+            if pending is None or pending.get("op_type") != "ask_cas_sync":
+                return
+            rt.corpus_ops.pop(event.op_id, None)
+            event.stop()
+            tc: ToolCall = pending["tc"]
+            if isinstance(event, IoCompleted) and isinstance(event.value, Mapping):
+                val = event.value
+                if val.get("status") == "complete" and not val.get("unchanged") and val.get("manifest") is not None:
+                    apply_cas_snapshot(
+                        state,
+                        cas_version=int(val.get("cas_version") or 0),
+                        manifest=val.get("manifest"),
+                        blobs=val.get("blobs") or {},
+                        removed_buffers=val.get("removed_buffers") or (),
+                    )
+            args = dict(tc.parsed_args or {})
+            ok, msg = launch_ask_source(
+                state,
+                str(args.get("source_id") or ""),
+                args.get("questions") or [],
+                allow_abstract_only=bool(args.get("allow_abstract_only", False)),
+                resume_last=bool(args.get("resume_last", False)),
+                profile=str(args.get("profile") or ""),
+            )
+            _complete_worker_tc(tc, msg if ok else f"ERROR: {msg}", event.ts, emit, error=not ok)
+        elif isinstance(event, IoInterrupted):
+            rt = workbench_runtime(state)
+            pending = rt.corpus_ops.get(event.op_id)
+            if pending is not None and pending.get("op_type") == "ask_cas_sync":
+                rt.corpus_ops.pop(event.op_id, None)
+                pending["tc"].waiting_op = None
+                pending["tc"]._owner = None
+        elif isinstance(event, InterruptRequested):
+            if not getattr(event, "cancel_tools", True):
+                return
+            rt = workbench_runtime(state)
+            for op, info in list(rt.corpus_ops.items()):
+                if info.get("op_type") == "ask_cas_sync":
+                    rt.corpus_ops.pop(op, None)
+                    state.io.cancel(op)
 
 
 # ---------------------------------------------------------------------------
@@ -1390,7 +1646,12 @@ def list_science_external_jobs(state: State) -> list[ExternalRLMJobView]:
         if jtype == "interactive_reader":
             continue
         raw_status = str(job.get("status") or "spawning")
-        norm_status = "launching" if raw_status == "spawning" else raw_status
+        if raw_status == "spawning":
+            norm_status = "launching"
+        elif raw_status == "queued":
+            norm_status = "waiting"
+        else:
+            norm_status = raw_status
         sid = str(job.get("source_id") or "")
         task_name = f"{jtype}:{sid}" if jtype and sid else str(job.get("title") or jid)
         summary = str(job.get("summary") or "")
@@ -1427,6 +1688,15 @@ def cancel_science_job(state: State, job_id: str, reason: str = "") -> str:
         return f"Science worker job {job_id} is already {status}."
     if status == "cancelling":
         return f"Cancellation already in progress for science worker job {job_id}."
+    if status == "queued":
+        job["status"] = "cancelled"
+        job["error"] = _clean_inline(reason or "cancel_rlm")
+        job["finished_at"] = utc_now_iso()
+        state.dirty = True
+        _release_verifier_slot(state, job_id)
+        if not rt.is_rlm_bridge:
+            publish_active_panels(state)
+        return f"Cancelled queued science worker job {job_id}."
 
     job["status"] = "cancelling"
     job["error"] = _clean_inline(reason or "cancel_rlm")
@@ -1522,6 +1792,11 @@ class ScienceJobHandler:
 
         if isinstance(event, TimerFired):
             rt = workbench_runtime(state)
+            if rt.verifier_drain_timer is not None and event.op_id == rt.verifier_drain_timer:
+                rt.verifier_drain_timer = None
+                event.stop()
+                request_verifier_queue_drain(state)
+                return
             if event.op_id in rt.reobserve_timers:
                 job_id, attempt = rt.reobserve_timers.pop(event.op_id)
                 durable = workbench_state(state)
@@ -1596,6 +1871,33 @@ class ScienceJobHandler:
         else:
             state.readiness.release(_RECONCILE_HOLD)
 
+        # Reconcile any stale verifier pool slots owned by this session and drain surviving queued jobs.
+        live_verify_ids = tuple(
+            str(jid)
+            for jid, j in durable.active_jobs.items()
+            if j.get("job_type") == "verify" and j.get("status") in {"spawning", "running", "cancelling", "queued"}
+        )
+        parent_sid = str(session_state(state).session_id or "") or "default"
+        root_sid = effective_root_session_id(state) or parent_sid
+        if root_sid and (live_verify_ids or not rt.is_rlm_bridge):
+            op_id = state.io.submit(
+                VerifierPoolRequest(
+                    state_root=_state_root_str(state),
+                    project_name=_project_name(state),
+                    root_session_id=root_sid,
+                    corpus_key=effective_corpus_key(state, durable),
+                    action="reconcile",
+                    owner_session_id=parent_sid,
+                    live_job_ids=live_verify_ids,
+                    max_concurrent=int(workbench_config(state).limits.max_concurrent_verifiers),
+                ),
+                tag=TAG_VERIFIER_POOL,
+                meta={"action": "reconcile"},
+            )
+            rt.verifier_pool_ops[op_id] = {"action": "reconcile"}
+        if _has_local_queued_verifiers(state):
+            request_verifier_queue_drain(state)
+
     @staticmethod
     def _finish_reconcile_if_idle(state: State) -> None:
         rt = workbench_runtime(state)
@@ -1653,6 +1955,21 @@ class ScienceJobHandler:
         rt = workbench_runtime(state)
         durable = workbench_state(state)
 
+        # 0. Tree-scoped verifier pool operations (submit / claim_next / release / reconcile)
+        if event.op_id in rt.verifier_pool_ops:
+            info = rt.verifier_pool_ops.pop(event.op_id)
+            event.stop()
+            self._handle_verifier_pool_completed(info, event.value, event.ts, state, emit)
+            return
+
+        # 0b. CAS verification ingestion & reader log commits
+        pending_corpus = rt.corpus_ops.get(event.op_id)
+        if pending_corpus is not None and pending_corpus.get("op_type") in {"verifier_cas_ingest", "reader_cas_log"}:
+            rt.corpus_ops.pop(event.op_id, None)
+            event.stop()
+            self._handle_worker_cas_completed(pending_corpus, event.value, state, emit)
+            return
+
         # 1. Restore observation completion
         if event.op_id in rt.observe_ops:
             job_id = rt.observe_ops.pop(event.op_id)
@@ -1704,6 +2021,28 @@ class ScienceJobHandler:
     def _handle_failed(self, event: IoFailed, state: State, emit: EmitFn) -> None:
         rt = workbench_runtime(state)
         durable = workbench_state(state)
+
+        if event.op_id in rt.verifier_pool_ops:
+            info = rt.verifier_pool_ops.pop(event.op_id)
+            event.stop()
+            tc = info.get("tc")
+            if tc is not None:
+                _complete_worker_tc(tc, f"ERROR: {event.error}", event.ts, emit, error=True)
+            return
+
+        pending_corpus = rt.corpus_ops.get(event.op_id)
+        if pending_corpus is not None and pending_corpus.get("op_type") in {"verifier_cas_ingest", "reader_cas_log"}:
+            rt.corpus_ops.pop(event.op_id, None)
+            event.stop()
+            if pending_corpus.get("op_type") == "verifier_cas_ingest":
+                sid = str(pending_corpus.get("source_id") or "")
+                jid = str(pending_corpus.get("job_id") or "")
+                _queue_interrupt(
+                    state,
+                    emit,
+                    f"[Science verification failed: {sid} | job={jid}] Failed to persist verification result: {event.error}",
+                )
+            return
 
         if event.op_id in rt.observe_ops:
             job_id = rt.observe_ops.pop(event.op_id)
@@ -1913,11 +2252,216 @@ class ScienceJobHandler:
 
         if job.get("job_type") == "verify":
             _apply_verifier_report(state, job, outputs, summary, emit)
+            _release_verifier_slot(state, job_id)
         elif job.get("job_type") == "ask":
             _apply_ask_result(state, job, outputs, summary, emit)
 
         _prune_terminal_jobs(workbench_state(state).active_jobs)
         emit(CheckpointRequested(reason=f"science_job_completed:{job['job_id']}"))
+
+    def _handle_verifier_pool_completed(
+        self,
+        info: dict[str, Any],
+        value: Any,
+        ts: float,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        action = str(info.get("action") or "")
+        val = value if isinstance(value, Mapping) else {}
+        durable = workbench_state(state)
+        rt = workbench_runtime(state)
+
+        if val.get("manifest") is not None:
+            apply_cas_snapshot(
+                state,
+                cas_version=int(val.get("cas_version") or 0),
+                manifest=val.get("manifest"),
+                blobs=val.get("blobs") or {},
+                removed_buffers=val.get("removed_buffers") or (),
+            )
+
+        if action == "submit":
+            tc: ToolCall | None = info.get("tc")
+            status = str(val.get("status") or "")
+            sid = str(info.get("source_id") or "")
+            job_id = str(info.get("job_id") or "")
+            if status == "not_found":
+                msg = str(val.get("message") or f"Unknown source_id {sid!r}.")
+                if tc is not None:
+                    _complete_worker_tc(tc, f"ERROR: {msg}", ts, emit, error=True)
+                return
+            if status == "duplicate":
+                dup_state = str(val.get("state") or "running")
+                dup_ref = str(val.get("child_session_id") or val.get("job_id") or "")
+                if dup_state == "queued":
+                    msg = f"Verification is already queued for {sid} (position {val.get('position', '?')}, job {dup_ref})."
+                else:
+                    msg = f"Verification is already running for {sid} (session {dup_ref})."
+                if tc is not None:
+                    _complete_worker_tc(tc, f"ERROR: {msg}", ts, emit, error=True)
+                return
+            if status == "launch":
+                src = val.get("source") if isinstance(val.get("source"), Mapping) else (durable.sources.get(sid) or {"id": sid})
+                msg = _spawn_verifier_session(
+                    state,
+                    job_id=job_id,
+                    source_id=sid,
+                    src=src,
+                    prior_status=str(val.get("prior_status") or "unverified"),
+                    notes=str(info.get("notes") or ""),
+                    profile_label=str(info.get("profile_label") or ""),
+                    model_name=str(info.get("model_name") or ""),
+                    extra_prompt=str(info.get("extra_prompt") or ""),
+                    child_session_id=str(info.get("child_session_id") or ""),
+                )
+                if tc is not None:
+                    _complete_worker_tc(tc, msg, ts, emit, error=False)
+                return
+            if status == "queued":
+                src = val.get("source") if isinstance(val.get("source"), Mapping) else (durable.sources.get(sid) or {"id": sid})
+                short_label = _short_source_label(src)
+                pos = int(val.get("position") or 1)
+                active_n = int(val.get("active_count") or 0)
+                limit = int(val.get("limit") or 0)
+                durable.active_jobs[job_id] = {
+                    "job_id": job_id,
+                    "job_type": "verify",
+                    "source_id": sid,
+                    "prior_status": str(val.get("prior_status") or "unverified"),
+                    "child_session_id": str(info.get("child_session_id") or ""),
+                    "instance_id": "",
+                    "title": f"verify: {short_label}",
+                    "profile": str(info.get("profile_label") or ""),
+                    "model_name": str(info.get("model_name") or ""),
+                    "extra_prompt": str(info.get("extra_prompt") or ""),
+                    "notes": str(info.get("notes") or ""),
+                    "status": "queued",
+                    "created_at": utc_now_iso(),
+                    "finished_at": "",
+                    "summary": f"queued #{pos} ({active_n}/{limit} active)",
+                    "error": "",
+                }
+                state.dirty = True
+                ensure_science_job_provider(state)
+                if not rt.is_rlm_bridge:
+                    publish_active_panels(state)
+                if val.get("other_owners_active"):
+                    _arm_verifier_drain_timer(state, needed=True)
+                msg = (
+                    f"Queued verifier for [{sid}] ({short_label}, job_id={job_id}; "
+                    f"position #{pos} in tree queue, {active_n}/{limit} active) — "
+                    "will launch automatically when a slot opens."
+                )
+                if tc is not None:
+                    _complete_worker_tc(tc, msg, ts, emit, error=False)
+                return
+            if tc is not None:
+                _complete_worker_tc(tc, f"ERROR: Unexpected verifier pool response ({status!r}).", ts, emit, error=True)
+            return
+
+        if action == "release":
+            if val.get("owner_has_queued") or _has_local_queued_verifiers(state):
+                request_verifier_queue_drain(state)
+            else:
+                _arm_verifier_drain_timer(state, needed=False)
+            return
+
+        if action == "claim_next":
+            for item in val.get("claimed") or ():
+                if not isinstance(item, Mapping):
+                    continue
+                jid = str(item.get("job_id") or "")
+                sid = str(item.get("source_id") or "")
+                job = durable.active_jobs.get(jid)
+                if job is None:
+                    # Job was cancelled locally before claim returned; release slot immediately.
+                    _release_verifier_slot(state, jid)
+                    continue
+                if item.get("missing_source"):
+                    job["status"] = "failed"
+                    job["error"] = f"Source {sid} removed while queued"
+                    job["finished_at"] = utc_now_iso()
+                    continue
+                src = item.get("source") if isinstance(item.get("source"), Mapping) else (durable.sources.get(sid) or {"id": sid})
+                _spawn_verifier_session(
+                    state,
+                    job_id=jid,
+                    source_id=sid,
+                    src=src,
+                    prior_status=str(item.get("prior_status") or job.get("prior_status") or "unverified"),
+                    notes=str(job.get("notes") or ""),
+                    profile_label=str(job.get("profile") or ""),
+                    model_name=str(job.get("model_name") or ""),
+                    extra_prompt=str(job.get("extra_prompt") or ""),
+                    child_session_id=str(job.get("child_session_id") or ""),
+                )
+            still_queued = _has_local_queued_verifiers(state) and bool(val.get("owner_has_queued", True))
+            need_timer = still_queued and bool(val.get("other_owners_active") or val.get("other_owner_at_head"))
+            _arm_verifier_drain_timer(state, needed=need_timer)
+            return
+
+        if action == "reconcile":
+            if _has_local_queued_verifiers(state):
+                request_verifier_queue_drain(state)
+
+    def _handle_worker_cas_completed(
+        self,
+        pending: dict[str, Any],
+        value: Any,
+        state: State,
+        emit: EmitFn,
+    ) -> None:
+        val = value if isinstance(value, Mapping) else {}
+        rt = workbench_runtime(state)
+        if val.get("manifest") is not None:
+            apply_cas_snapshot(
+                state,
+                cas_version=int(val.get("cas_version") or 0),
+                manifest=val.get("manifest"),
+                blobs=val.get("blobs") or {},
+                removed_buffers=val.get("removed_buffers") or (),
+            )
+        if not rt.is_rlm_bridge:
+            publish_active_panels(state)
+
+        if pending.get("op_type") != "verifier_cas_ingest":
+            return
+
+        emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+        outcome = str(pending.get("outcome") or "complete")
+        sid = str(pending.get("source_id") or "")
+        job_id = str(pending.get("job_id") or "")
+        job_part = f" | job={job_id}" if job_id else ""
+        extra = val.get("extra") if isinstance(val.get("extra"), Mapping) else {}
+
+        if outcome == "failed":
+            custom_msg = str(pending.get("interrupt_prefix_failed") or "").strip()
+            if custom_msg:
+                _queue_interrupt(state, emit, custom_msg)
+            return
+
+        if extra.get("missing_source"):
+            _queue_interrupt(
+                state,
+                emit,
+                f"[Science verification complete: {sid}{job_part}] Source was removed before completion.",
+            )
+            return
+
+        durable = workbench_state(state)
+        src = durable.sources.get(sid) or (extra.get("source") if isinstance(extra.get("source"), Mapping) else {"id": sid})
+        _queue_interrupt(
+            state,
+            emit,
+            _format_verification_interrupt(
+                src,
+                updated_meta=list(extra.get("updated_meta") or ()),
+                stale_spans=list(extra.get("stale_spans") or ()),
+                reason=str(extra.get("reason") or ""),
+                job_id=job_id,
+            ),
+        )
 
     def _handle_cancel_result(
         self,
@@ -2008,8 +2552,8 @@ class ScienceJobHandler:
         durable = workbench_state(state)
         src = durable.sources.get(sid)
         if job.get("job_type") == "verify":
+            prior = str(job.get("prior_status") or "unverified")
             if src is not None:
-                prior = str(job.get("prior_status") or "unverified")
                 if src.get("verification_status") == "verifying":
                     src["verification_status"] = prior
                     src["status"] = prior
@@ -2019,6 +2563,19 @@ class ScienceJobHandler:
                     actor="science-verifier",
                     reason=f"Verification worker {job_id} cancelled: {clean_reason}",
                 )
+            _submit_cas_verification_ingest(
+                state,
+                job_id=job_id,
+                source_id=sid,
+                payload={
+                    "source_id": sid,
+                    "job_id": job_id,
+                    "outcome": "failed",
+                    "fallback_status": prior,
+                    "reason": f"Verification worker {job_id} cancelled: {clean_reason}",
+                },
+            )
+            _release_verifier_slot(state, job_id)
             _queue_interrupt(
                 state,
                 emit,
@@ -2034,13 +2591,23 @@ class ScienceJobHandler:
                     question_count=len(job.get("questions") or []),
                     error=clean_reason,
                 )
+            _submit_cas_reader_log(
+                state,
+                source_id=sid,
+                job_id=job_id,
+                status="cancelled",
+                buffer_kind=str(job.get("buffer_kind") or "fulltext"),
+                question_count=len(job.get("questions") or []),
+                error=clean_reason,
+            )
             _queue_interrupt(
                 state,
                 emit,
                 f"[Science reader cancelled: {sid} | job={job_id}] {clean_reason}.",
             )
 
-        publish_active_panels(state)
+        if not rt.is_rlm_bridge:
+            publish_active_panels(state)
         _prune_terminal_jobs(durable.active_jobs)
         emit(CheckpointRequested(reason=f"science_job_cancelled:{job_id}"))
 
@@ -2085,7 +2652,21 @@ class ScienceJobHandler:
                     actor="science-verifier",
                     reason=clean_reason,
                 )
-            publish_active_panels(state)
+            _submit_cas_verification_ingest(
+                state,
+                job_id=job_id,
+                source_id=sid,
+                payload={
+                    "source_id": sid,
+                    "job_id": job_id,
+                    "outcome": "failed",
+                    "fallback_status": "failed",
+                    "reason": f"Verification worker failed: {clean_reason}",
+                },
+            )
+            _release_verifier_slot(state, job_id)
+            if not rt.is_rlm_bridge:
+                publish_active_panels(state)
             _queue_interrupt(
                 state,
                 emit,
@@ -2103,7 +2684,17 @@ class ScienceJobHandler:
                     question_count=len(job.get("questions") or []),
                     error=clean_reason,
                 )
-            publish_active_panels(state)
+            _submit_cas_reader_log(
+                state,
+                source_id=sid,
+                job_id=job_id,
+                status=job["status"],
+                buffer_kind=str(job.get("buffer_kind") or "fulltext"),
+                question_count=len(job.get("questions") or []),
+                error=clean_reason,
+            )
+            if not rt.is_rlm_bridge:
+                publish_active_panels(state)
             _queue_interrupt(
                 state,
                 emit,

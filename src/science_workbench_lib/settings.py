@@ -52,6 +52,21 @@ def _apply_config_update(
     )
 
 
+def _set_max_concurrent_verifiers(ctx: SettingsContext, value: Any) -> None:
+    cap = max(0, int(value))
+    _apply_config_update(
+        ctx,
+        lambda old: replace(
+            old,
+            limits=replace(old.limits, max_concurrent_verifiers=cap),
+        ),
+    )
+    if ctx.state is not None:
+        from science_workbench_lib.workers import request_verifier_queue_drain
+
+        request_verifier_queue_drain(ctx.state)
+
+
 def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
     cfg = workbench_config(ctx.state) if ctx.state is not None else ScienceWorkbenchConfig()
     return [
@@ -184,6 +199,21 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
                     limits=replace(old.limits, max_span_chars=max(256, int(v))),
                 ),
             ),
+        ),
+        Setting(
+            key="science_workbench.limits.max_concurrent_verifiers",
+            label="Max concurrent verifiers",
+            kind="int",
+            min=0,
+            max=64,
+            zero_label="Unlimited",
+            group=_GROUP,
+            help=(
+                "Maximum number of science-verifier workers running concurrently within a single "
+                "root science session tree (extra submissions queue automatically; 0 = unlimited)."
+            ),
+            get=lambda c: workbench_config(c.state).limits.max_concurrent_verifiers,
+            set=lambda c, v: _set_max_concurrent_verifiers(c, v),
         ),
     ]
 

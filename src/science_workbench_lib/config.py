@@ -34,6 +34,7 @@ MAX_SAFE_INLINE_ANSWER_CHARS = 3_000
 DEFAULT_MAX_BATCH_QUESTIONS = 12
 DEFAULT_MAX_SPAN_CHARS = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 1500
+DEFAULT_MAX_CONCURRENT_VERIFIERS = 4
 
 DEFAULT_CONFIG_YAML = """\
 # Science Workbench Configuration
@@ -76,6 +77,8 @@ limits:
   max_span_chars: 16000
   # Preview length cap for long abstracts in get_source (full text always in ref_src_XX_abstract).
   tool_preview_chars: 1500
+  # Maximum concurrent science-verifier workers within a single root science session tree (0 = unlimited).
+  max_concurrent_verifiers: 4
 """
 
 
@@ -115,6 +118,7 @@ class ScienceLimitsConfig:
     max_batch_questions: int = DEFAULT_MAX_BATCH_QUESTIONS
     max_span_chars: int = DEFAULT_MAX_SPAN_CHARS
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
+    max_concurrent_verifiers: int = DEFAULT_MAX_CONCURRENT_VERIFIERS
 
 
 @dataclass(frozen=True)
@@ -147,6 +151,7 @@ class ScienceWorkbenchConfig:
                 "max_batch_questions": self.limits.max_batch_questions,
                 "max_span_chars": self.limits.max_span_chars,
                 "tool_preview_chars": self.limits.tool_preview_chars,
+                "max_concurrent_verifiers": self.limits.max_concurrent_verifiers,
             },
         }
 
@@ -206,6 +211,11 @@ class ScienceWorkbenchConfig:
                     limits.get("tool_preview_chars"),
                     DEFAULT_TOOL_PREVIEW_CHARS,
                     minimum=120,
+                ),
+                max_concurrent_verifiers=_positive_int(
+                    limits.get("max_concurrent_verifiers"),
+                    DEFAULT_MAX_CONCURRENT_VERIFIERS,
+                    minimum=0,
                 ),
             ),
         )

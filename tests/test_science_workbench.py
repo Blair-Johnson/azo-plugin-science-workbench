@@ -167,7 +167,9 @@ def test_manifest_three_visible_modes_and_reader_isolation(tmp_path: Path) -> No
     manifest = load_plugin_manifest(REPO_ROOT)
     assert manifest is not None
     assert manifest.name == "science-workbench"
-    assert manifest.default_policy == "on-demand"
+    assert manifest.default_policy == "enabled"
+    assert manifest.default_modes == ("rlm", "rlm-readonly")
+    assert manifest.files.get("rlm") == ["src/science_rlm_bridge.py"]
     assert len(manifest.modes) == 3
 
     by_name = {m.name: m for m in manifest.modes}
@@ -1964,3 +1966,513 @@ def test_science_prompt_addendum_is_cache_stable_across_corpus_mutations(tmp_pat
     finally:
         drv.close()
         fs_drv.close()
+
+
+# ---------------------------------------------------------------------------
+# 15. Live CAS Shared Corpus, Conditional RLM Bridge (Nested), & Tree Verifier Cap
+# ---------------------------------------------------------------------------
+
+
+def _build_rlm_bridge_session(
+    tmp_path: Path,
+    *,
+    state_root: Path,
+    project_name: str = "testproj",
+    mode_name: str = "rlm",
+    root_session_id: str = "",
+    parent_session_id: str = "",
+    tree_depth: int = 1,
+    capture_timers: bool = False,
+) -> tuple[Session, SimulationRuntime, ScienceCorpusDriver, list[tuple[Any, Any]]]:
+    import science_rlm_bridge
+    from agent_zoo.core.feature_state import rlm_state, session_contract, session_state
+
+    cfg = load_layered_config()
+    cfg["state_root"] = str(state_root)
+    cfg["store_root"] = str(state_root)
+    cfg["project_name"] = project_name
+
+    sess = Session(system_prompt="RLM system prompt.", cwd=str(tmp_path))
+    sess.state.config = cfg
+    smeta = session_state(sess.state)
+    smeta.project_name = project_name
+    smeta.mode_name = mode_name
+    if parent_session_id:
+        smeta.parent_session_id = parent_session_id
+    if root_session_id:
+        rstate = rlm_state(sess.state)
+        rstate.root_session_id = root_session_id
+        rstate.depth = tree_depth
+        contract = session_contract(sess.state)
+        contract.active = True
+        contract.result_key = f"rlm_job_{tree_depth}"
+        contract.root_session_id = root_session_id
+        contract.tree_depth = tree_depth
+
+    base = "rlm-readonly" if mode_name in {"rlm-readonly", "rlm_readonly", "science-reader"} else "rlm"
+    builder = derive_pipeline_builder(
+        sess,
+        base=base,
+        config=cfg,
+        include_plugins=False,
+        include_llm_drivers=False,
+    )
+    science_rlm_bridge.register_features(builder, config=cfg)
+    sess.pipeline = builder.build(suppress_warnings=True)
+
+    sim = SimulationRuntime(sess)
+    captured: list[tuple[Any, Any]] = []
+    captured_req_types: tuple[type, ...] = (SpawnSession, ObserveSession, AdoptSession)
+    if capture_timers:
+        from agent_utils.core.io import StartTimer
+
+        captured_req_types = (*captured_req_types, StartTimer)
+    for req_cls in captured_req_types:
+        sim.register_handler(req_cls, lambda op_id, req, _sim: (captured.append((op_id, req)), SimPending)[1])
+
+    drv = ScienceCorpusDriver()
+    drv.register_sim(sim)
+    return sess, sim, drv, captured
+
+
+def test_cas_shared_corpus_live_across_parent_rlm_and_nested_rlm(tmp_path: Path) -> None:
+    """Parent science session, child RLM, and nested grandchild RLM share one live CAS corpus."""
+    from agent_utils.core.events import TurnSettled
+    from agent_zoo.core.feature_state import session_state
+    from agent_zoo.features.turn._helpers import has_turn_blockers
+    from science_workbench_lib.state import science_tools_available
+    from science_workbench_lib.corpus_driver import CorpusCasMutateRequest
+
+    state_root = tmp_path / "shared_state"
+    root_sess, root_sim, _fe, root_drv, fs_drv, _cap = _build_session(tmp_path)
+    root_sess.state.config["state_root"] = str(state_root)
+    root_sess.state.config["store_root"] = str(state_root)
+    root_sess.state.config["project_name"] = "sharedproj"
+    session_state(root_sess.state).project_name = "sharedproj"
+
+    child_drv = None
+    grand_drv = None
+    try:
+        root_sim.inject(SessionReady(session_id="root-sci-1"))
+        root_sim.run_until_idle()
+
+        tc_r1 = _run_tool(
+            root_sim,
+            "register_source",
+            {"title": "Root Anchor Paper", "authors": "Alice", "year": 2025, "doi": "10.1000/root.1"},
+            "r1",
+        )
+        assert not tc_r1.error and "[src_01]" in tc_r1.result
+        tc_ft1 = _run_tool(
+            root_sim,
+            "set_source_text",
+            {"source_id": "src_01", "kind": "fulltext", "text": "Key finding: CAS latency is 0.4 ms.\n"},
+            "r2",
+        )
+        assert not tc_ft1.error
+
+        # Spawn child RLM descended from root-sci-1
+        child_sess, child_sim, child_drv, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="sharedproj",
+            mode_name="rlm",
+            root_session_id="root-sci-1",
+            parent_session_id="root-sci-1",
+            tree_depth=1,
+        )
+        # Before SessionReady, bridge tools are hidden.
+        assert science_tools_available(child_sess.state, write=True, bridge_only=True) is False
+        child_sim.inject(SessionReady(session_id="rlm-child-1"))
+        child_sim.run_until_idle()
+        assert has_turn_blockers(child_sess.state) is False
+        assert science_tools_available(child_sess.state, write=True) is True
+        assert workbench_state(child_sess.state).corpus_key == "root-sci-1"
+
+        # Child RLM sees prompt addendum and all science tools available in tool_schemas.
+        child_sys = child_sess.state.entries[0].render(child_sess.state, channel=MODEL_RENDER_CHANNEL)[0]["content"]
+        assert "Shared Science Workbench Corpus (Live CAS Access)" in child_sys
+        assert "root-sci-1" not in child_sys  # cache-stable: no mutable corpus key in entries[0]
+        for tool_name in ("register_source", "verify_source", "ask_source", "search_corpus", "attribute_span"):
+            assert child_sess.state.tool_schemas[tool_name]["available"] is True
+
+        # Child RLM reads parent's source via search_corpus and view(buffer=...)
+        tc_c_search = _run_tool(child_sim, "search_corpus", {"pattern": "0\\.4 ms"}, "cs1")
+        assert not tc_c_search.error and "src_01" in tc_c_search.result
+        tc_c_view = _run_tool(child_sim, "view", {"buffer": ref_fulltext_buffer_id("src_01")}, "cv1")
+        assert not tc_c_view.error and "CAS latency is 0.4 ms" in tc_c_view.result
+
+        # Child RLM registers src_02, attributes span_01 on src_01, and adds note_01
+        tc_c_reg = _run_tool(
+            child_sim,
+            "register_source",
+            {"title": "Child Discovered Paper", "authors": "Bob", "year": 2026},
+            "cr1",
+        )
+        assert not tc_c_reg.error and "[src_02]" in tc_c_reg.result
+        tc_c_span = _run_tool(
+            child_sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "CAS latency is 0.4 ms",
+                "start_regex": "CAS latency",
+                "end_regex": r"0\.4 ms\.",
+            },
+            "csp1",
+        )
+        assert not tc_c_span.error and "[span_01]" in tc_c_span.result
+        tc_c_note = _run_tool(
+            child_sim,
+            "add_research_note",
+            {"title": "Child Synthesis", "body": "Confirmed [src_01] and found [src_02].", "source_ids": ["src_01", "src_02"]},
+            "cn1",
+        )
+        assert not tc_c_note.error and "[note_01]" in tc_c_note.result
+
+        # Prompt system message stayed byte-identical on child RLM across all corpus writes!
+        child_sim.inject(RenderRequested(channels=(MODEL_RENDER_CHANNEL,)))
+        child_sim.run_until_idle()
+        assert child_sess.state.entries[0].render(child_sess.state, channel=MODEL_RENDER_CHANNEL)[0]["content"] == child_sys
+
+        # Nested grandchild RLM (depth=2) also inherits root-sci-1 and sees everything live!
+        grand_sess, grand_sim, grand_drv, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="sharedproj",
+            mode_name="rlm",
+            root_session_id="root-sci-1",
+            parent_session_id="rlm-child-1",
+            tree_depth=2,
+        )
+        grand_sim.inject(SessionReady(session_id="rlm-grand-1"))
+        grand_sim.run_until_idle()
+        assert science_tools_available(grand_sess.state, write=True) is True
+        tc_g_list = _run_tool(grand_sim, "list_sources", {}, "gl1")
+        assert "src_01" in tc_g_list.result and "src_02" in tc_g_list.result
+        tc_g_reg = _run_tool(grand_sim, "register_source", {"title": "Grandchild Paper", "year": 2026}, "gr1")
+        assert not tc_g_reg.error and "[src_03]" in tc_g_reg.result
+
+        # Primary session immediately sees child + grandchild additions via tools AND view(science_sources)!
+        tc_p_view = _run_tool(root_sim, "view", {"buffer": "science_sources"}, "pv1")
+        assert not tc_p_view.error
+        assert "src_01" in tc_p_view.result and "src_02" in tc_p_view.result and "src_03" in tc_p_view.result
+        assert "span_01" in workbench_state(root_sess.state).spans
+        assert "note_01" in workbench_state(root_sess.state).notes
+
+        # CAS expected_version conflict check works directly in driver
+        conflict_res = root_drv.execute(
+            CorpusCasMutateRequest(
+                state_root=str(state_root),
+                project_name="sharedproj",
+                corpus_key="root-sci-1",
+                op="register_source",
+                payload={"title": "Stale Version Paper"},
+                expected_version=1,
+            )
+        )
+        assert conflict_res["status"] == "conflict"
+        assert conflict_res["actual_version"] > 1
+
+        # Background CAS sync on TurnSettled keeps primary session in sync cleanly
+        root_sim.inject(TurnSettled())
+        root_sim.run_until_idle()
+    finally:
+        root_drv.close()
+        fs_drv.close()
+        if child_drv is not None:
+            child_drv.close()
+        if grand_drv is not None:
+            grand_drv.close()
+
+
+def test_rlm_bridge_conditional_activation_and_mode_exclusions(tmp_path: Path) -> None:
+    """Non-science RLMs, science-reader, and science-verifier never get bridge tools; rlm-readonly gets read-only."""
+    from agent_zoo.core.feature_state import session_state
+    from agent_zoo.features.turn._helpers import has_turn_blockers
+    from science_workbench_lib.state import science_tools_available
+
+    state_root = tmp_path / "cond_state"
+    root_sess, root_sim, _fe, root_drv, fs_drv, _ = _build_session(tmp_path)
+    root_sess.state.config["state_root"] = str(state_root)
+    root_sess.state.config["store_root"] = str(state_root)
+    root_sess.state.config["project_name"] = "condproj"
+    session_state(root_sess.state).project_name = "condproj"
+
+    drivers: list[ScienceCorpusDriver] = []
+    try:
+        root_sim.inject(SessionReady(session_id="sci-root-ok"))
+        root_sim.run_until_idle()
+        _run_tool(root_sim, "register_source", {"title": "Visible Paper"}, "r1")
+
+        # 1. RLM from a NON-science root -> ZERO science tools, ZERO prompt addendum
+        non_sess, non_sim, d1, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="condproj",
+            mode_name="rlm",
+            root_session_id="normal-default-root",
+            parent_session_id="normal-default-root",
+        )
+        drivers.append(d1)
+        non_sim.inject(SessionReady(session_id="rlm-normal"))
+        non_sim.run_until_idle()
+        assert has_turn_blockers(non_sess.state) is False
+        assert science_tools_available(non_sess.state, write=False) is False
+        assert non_sess.state.tool_schemas["register_source"]["available"] is False
+        assert non_sess.state.tool_schemas["list_sources"]["available"] is False
+        assert non_sess.state.tool_schemas["verify_source"]["available"] is False
+        non_sys = non_sess.state.entries[0].render(non_sess.state, channel=MODEL_RENDER_CHANNEL)[0]["content"]
+        assert "Shared Science Workbench Corpus" not in non_sys
+
+        # 2. Standalone RLM with no root_session_id -> ZERO science tools, ZERO blockers
+        solo_sess, solo_sim, d2, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="condproj",
+            mode_name="rlm",
+            root_session_id="",
+        )
+        drivers.append(d2)
+        solo_sim.inject(SessionReady(session_id="rlm-solo"))
+        solo_sim.run_until_idle()
+        assert has_turn_blockers(solo_sess.state) is False
+        assert science_tools_available(solo_sess.state, write=False) is False
+
+        # 3. rlm-readonly descended from science root -> read tools ONLY, write tools disabled
+        ro_sess, ro_sim, d3, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="condproj",
+            mode_name="rlm-readonly",
+            root_session_id="sci-root-ok",
+            parent_session_id="sci-root-ok",
+        )
+        drivers.append(d3)
+        ro_sim.inject(SessionReady(session_id="rlm-ro-1"))
+        ro_sim.run_until_idle()
+        assert science_tools_available(ro_sess.state, write=False) is True
+        assert science_tools_available(ro_sess.state, write=True) is False
+        assert ro_sess.state.tool_schemas["list_sources"]["available"] is True
+        assert ro_sess.state.tool_schemas["search_corpus"]["available"] is True
+        assert ro_sess.state.tool_schemas["register_source"]["available"] is False
+        assert ro_sess.state.tool_schemas["verify_source"]["available"] is False
+        tc_ro_list = _run_tool(ro_sim, "list_sources", {}, "rol1")
+        assert not tc_ro_list.error and "Visible Paper" in tc_ro_list.result
+        tc_ro_reg = _run_tool(ro_sim, "register_source", {"title": "Blocked"}, "ror1")
+        assert tc_ro_reg.error and "not currently available" in tc_ro_reg.result
+
+        # 4. science-reader and science-verifier excluded even with science root_session_id
+        for excluded_mode in ("science-reader", "science-verifier"):
+            ex_sess, ex_sim, d_ex, _ = _build_rlm_bridge_session(
+                tmp_path,
+                state_root=state_root,
+                project_name="condproj",
+                mode_name=excluded_mode,
+                root_session_id="sci-root-ok",
+                parent_session_id="sci-root-ok",
+            )
+            drivers.append(d_ex)
+            ex_sim.inject(SessionReady(session_id=f"sess-{excluded_mode}"))
+            ex_sim.run_until_idle()
+            assert science_tools_available(ex_sess.state, write=False) is False
+
+        # 5. Strict Sans-I/O verification on both rlm and rlm-readonly bridge pipelines
+        assert_pipeline_sans_io(ro_sess.pipeline)
+        assert_pipeline_sans_io(non_sess.pipeline)
+    finally:
+        root_drv.close()
+        fs_drv.close()
+        for d in drivers:
+            d.close()
+
+
+def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path) -> None:
+    """Verifier cap queues excess submissions within a single root science tree without affecting other trees."""
+    from agent_zoo.core.feature_state import session_state
+    from agent_zoo.features.settings import SettingsContext
+    from science_workbench_lib.config import ScienceLimitsConfig, save_config
+    from science_workbench_lib.settings import science_settings
+    from science_workbench_lib.state import workbench_config
+
+    state_root = tmp_path / "pool_state"
+    # Persist max_concurrent_verifiers=2 in config.yaml so all sessions load cap=2.
+    save_config(
+        ScienceWorkbenchConfig(limits=ScienceLimitsConfig(max_concurrent_verifiers=2)),
+        state_root=state_root,
+    )
+
+    # Tree A: primary science session + child RLM sharing cap=2
+    sess_a, sim_a, _fe_a, drv_a, fs_a, cap_a = _build_session(tmp_path)
+    sess_a.state.config["state_root"] = str(state_root)
+    sess_a.state.config["store_root"] = str(state_root)
+    sess_a.state.config["project_name"] = "poolproj"
+    session_state(sess_a.state).project_name = "poolproj"
+
+    # Tree B: completely independent root science session in the SAME project & state_root
+    sess_b, sim_b, _fe_b, drv_b, fs_b, cap_b = _build_session(tmp_path)
+    sess_b.state.config["state_root"] = str(state_root)
+    sess_b.state.config["store_root"] = str(state_root)
+    sess_b.state.config["project_name"] = "poolproj"
+    session_state(sess_b.state).project_name = "poolproj"
+
+    child_drv = None
+    try:
+        sim_a.inject(SessionReady(session_id="tree-root-A"))
+        sim_a.run_until_idle()
+        sim_b.inject(SessionReady(session_id="tree-root-B"))
+        sim_b.run_until_idle()
+        assert workbench_config(sess_a.state).limits.max_concurrent_verifiers == 2
+
+        for i in range(1, 6):
+            _run_tool(sim_a, "register_source", {"title": f"Tree A Paper {i}", "year": 2026}, f"ra_{i}")
+        for i in range(1, 4):
+            _run_tool(sim_b, "register_source", {"title": f"Tree B Paper {i}", "year": 2026}, f"rb_{i}")
+
+        # Tree A submits 4 verifiers: first 2 spawn immediately, next 2 queue!
+        tc_v1 = _run_tool(sim_a, "verify_source", {"source_id": "src_01"}, "va1")
+        tc_v2 = _run_tool(sim_a, "verify_source", {"source_id": "src_02"}, "va2")
+        tc_v3 = _run_tool(sim_a, "verify_source", {"source_id": "src_03"}, "va3")
+        tc_v4 = _run_tool(sim_a, "verify_source", {"source_id": "src_04"}, "va4")
+        assert "Dispatched verifier" in tc_v1.result
+        assert "Dispatched verifier" in tc_v2.result
+        assert "Queued verifier" in tc_v3.result and "position #1" in tc_v3.result
+        assert "Queued verifier" in tc_v4.result and "position #2" in tc_v4.result
+        assert len(_captured_of(cap_a, SpawnSession)) == 2
+
+        # Queued verifiers show up in rlm_status as waiting!
+        tc_st = _run_tool(sim_a, "rlm_status", {"include_completed": False, "refresh": False}, "st_a")
+        assert not tc_st.error
+        assert "sciver_003" in tc_st.result and "waiting" in tc_st.result
+
+        # Child RLM in Tree A shares the EXACT SAME cap & dedup pool!
+        child_a, child_sim_a, child_drv, cap_child_a = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="poolproj",
+            mode_name="rlm",
+            root_session_id="tree-root-A",
+            parent_session_id="tree-root-A",
+            capture_timers=True,
+        )
+        child_sim_a.inject(SessionReady(session_id="tree-A-rlm-1"))
+        child_sim_a.run_until_idle()
+
+        tc_dup_run = _run_tool(child_sim_a, "verify_source", {"source_id": "src_01"}, "cdup1")
+        assert tc_dup_run.error and "already running" in tc_dup_run.result
+        tc_dup_q = _run_tool(child_sim_a, "verify_source", {"source_id": "src_03"}, "cdup2")
+        assert tc_dup_q.error and "already queued" in tc_dup_q.result
+        tc_c5 = _run_tool(child_sim_a, "verify_source", {"source_id": "src_05"}, "cv5")
+        assert not tc_c5.error and "Queued verifier" in tc_c5.result and "position #3" in tc_c5.result
+        assert len(_captured_of(cap_child_a, SpawnSession)) == 0
+
+        # Tree B is COMPLETELY INDEPENDENT: its first 2 verifiers launch immediately even while Tree A is full!
+        tc_b1 = _run_tool(sim_b, "verify_source", {"source_id": "src_01"}, "vb1")
+        tc_b2 = _run_tool(sim_b, "verify_source", {"source_id": "src_02"}, "vb2")
+        tc_b3 = _run_tool(sim_b, "verify_source", {"source_id": "src_03"}, "vb3")
+        assert "Dispatched verifier" in tc_b1.result
+        assert "Dispatched verifier" in tc_b2.result
+        assert "Queued verifier" in tc_b3.result and "position #1" in tc_b3.result
+        assert len(_captured_of(cap_b, SpawnSession)) == 2
+
+        # Cancel queued sciver_004 in Tree A before it spawns
+        tc_cancel_q = _run_tool(sim_a, "cancel_rlm", {"job_id": "sciver_004", "reason": "not needed"}, "can4")
+        assert not tc_cancel_q.error and "Cancelled queued" in tc_cancel_q.result
+        assert workbench_state(sess_a.state).active_jobs["sciver_004"]["status"] == "cancelled"
+
+        # Complete sciver_001 in Tree A -> queued sciver_003 automatically dequeues and spawns!
+        op_a1, _ = _captured_of(cap_a, SpawnSession)[0]
+        sim_a.inject(
+            IoCompleted(
+                op_id=op_a1,
+                value={
+                    "summary": "Verified src_01",
+                    "outputs": {
+                        "verification_report": json.dumps(
+                            {
+                                "verification_status": "verified",
+                                "access_tier": "abstract_only",
+                                "sources_consulted": ["Crossref", "arXiv"],
+                                "content_matches_metadata": True,
+                                "reason": "Verified.",
+                            }
+                        )
+                    },
+                },
+            )
+        )
+        sim_a.run_until_idle()
+        assert len(_captured_of(cap_a, SpawnSession)) == 3
+        assert workbench_state(sess_a.state).active_jobs["sciver_003"]["status"] == "spawning"
+
+        # Also complete sciver_002 in Tree A and fire child_a's drain timer -> child_a claims the freed slot for src_05!
+        op_a2, _ = _captured_of(cap_a, SpawnSession)[1]
+        sim_a.inject(
+            IoCompleted(
+                op_id=op_a2,
+                value={
+                    "summary": "Verified src_02",
+                    "outputs": {
+                        "verification_report": json.dumps(
+                            {
+                                "verification_status": "verified",
+                                "access_tier": "abstract_only",
+                                "sources_consulted": ["Crossref", "OpenAlex"],
+                                "content_matches_metadata": True,
+                                "reason": "Verified.",
+                            }
+                        )
+                    },
+                },
+            )
+        )
+        sim_a.run_until_idle()
+        child_timer = workbench_runtime(child_a.state).verifier_drain_timer
+        assert child_timer is not None
+        from agent_utils.core.events import TimerFired
+
+        child_sim_a.inject(TimerFired(op_id=child_timer))
+        child_sim_a.run_until_idle()
+        assert len(_captured_of(cap_child_a, SpawnSession)) == 1
+        assert workbench_runtime(child_a.state).verifier_drain_timer is None
+
+        # Raising max_concurrent_verifiers via native /config SettingsDispatcher persists & triggers queue draining!
+        from agent_zoo.events import SettingsRequest
+
+        provider = science_settings()[0]
+        sctx = SettingsContext(state=sess_b.state, config=sess_b.state.config)
+        by_key = {s.key: s for s in provider.build(sctx)}
+        assert "science_workbench.limits.max_concurrent_verifiers" in by_key
+        setting = by_key["science_workbench.limits.max_concurrent_verifiers"]
+        assert setting.get(sctx) == 2
+
+        sim_b.inject(
+            SettingsRequest(
+                request_id="req_list_b",
+                action="list",
+            )
+        )
+        sim_b.run_until_idle()
+        dispatcher = next(c for c in sess_b.pipeline.components if c.__class__.__name__ == "SettingsDispatcher")
+        binding_tok = dispatcher.registry.binding
+        sim_b.inject(
+            SettingsRequest(
+                request_id="req_set_b",
+                action="set",
+                binding=binding_tok,
+                key="science_workbench.limits.max_concurrent_verifiers",
+                value=4,
+            )
+        )
+        sim_b.run_until_idle()
+        # Tree B's queued src_03 automatically launched when cap increased 2 -> 4 via /config!
+        assert workbench_config(sess_b.state).limits.max_concurrent_verifiers == 4
+        assert len(_captured_of(cap_b, SpawnSession)) == 3
+        assert workbench_state(sess_b.state).active_jobs["sciver_003"]["status"] == "spawning"
+    finally:
+        drv_a.close()
+        fs_a.close()
+        drv_b.close()
+        fs_b.close()
+        if child_drv is not None:
+            child_drv.close()

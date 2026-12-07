@@ -9,7 +9,8 @@ python = ">=3.11,<3.14"
 
 [tool.agent-zoo.plugin]
 name = "science-workbench"
-default-policy = "on-demand"
+default-modes = ["rlm", "rlm-readonly"]
+rlm = ["src/science_rlm_bridge.py"]
 
 [tool.agent-zoo.modes.science]
 description = "Science workbench for rigorous literature review: independent multi-source verification, full-text reader RLMs, regex-anchored spans, and project corpora"
@@ -46,7 +47,8 @@ You are operating in **Science Workbench** mode. Deep scientific research differ
 - Cite registered items simply as bare tokens: `[src_01]`, `[span_01]`, `[note_01]` (or comma lists `[src_01, src_04]`).
 - **Do NOT construct `azo://` Markdown links manually** — the harness automatically renders registered tokens into clickable panel links for the user. Never fabricate unregistered IDs.
 
-### 5. Synthesis & Cross-Session Corpora (`add_research_note`, `save_corpus`, `list_corpora`, `import_corpus`)
+### 5. Synthesis, Parallel Research RLMs & Cross-Session Corpora (`submit_rlm`, `add_research_note`, `save_corpus`, `list_corpora`, `import_corpus`)
+- **Parallel research fan-out:** Any RLM sub-agent launched via `submit_rlm` from a `science` session (or any nested descendant RLM) automatically receives live CAS-backed access to this session's corpus and Science Workbench tools (`register_source`, `verify_source`, `ask_source`, `search_corpus`, `attribute_span`, `add_research_note`, readonly buffers). Verifier concurrency is automatically capped and queued within this session tree via `limits.max_concurrent_verifiers`.
 - Capture cross-paper comparisons, contradictions, and open questions with `add_research_note`.
 - Corpora default to per-session persistence keyed by `project + corpus_key`. Use `save_corpus(corpus_key=...)` to snapshot a named corpus and `list_corpora()` / `import_corpus(corpus_key=...)` when starting a fresh session to pick up where you left off.
 """

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from agent_utils.core.io import IoRequest
@@ -24,6 +25,21 @@ from agent_zoo.durability import (
     resolve_state_root,
 )
 
+from science_workbench_lib.cas_ops import (
+    apply_add_research_note,
+    apply_append_reader_log,
+    apply_attribute_span,
+    apply_import_manifest_cas,
+    apply_ingest_verification,
+    apply_panel_mutation,
+    apply_register_source,
+    apply_remove_source,
+    apply_set_source_text,
+    apply_update_claim_status,
+    apply_update_source,
+    durable_from_manifest,
+    manifest_from_durable,
+)
 from science_workbench_lib.config import (
     CONFIG_PLUGIN_NAME,
     ScienceWorkbenchConfig,
@@ -35,7 +51,10 @@ from science_workbench_lib.span_driver import (
     _clip_worker,
 )
 from science_workbench_lib.state import (
+    append_verification_log,
     count_lines,
+    ref_abstract_buffer_id,
+    ref_fulltext_buffer_id,
     sha256_text,
     utc_now_iso,
 )
@@ -61,6 +80,21 @@ def corpus_root_dir(state_root: str | Path | None, project_name: str) -> Path:
     root = resolve_state_root(state_root or None)
     proj = validate_corpus_segment(project_name or "default", kind="project_name")
     return root / "projects" / proj / "plugins" / CONFIG_PLUGIN_NAME / "corpora"
+
+
+def plugin_project_dir(state_root: str | Path | None, project_name: str) -> Path:
+    root = resolve_state_root(state_root or None)
+    proj = validate_corpus_segment(project_name or "default", kind="project_name")
+    return root / "projects" / proj / "plugins" / CONFIG_PLUGIN_NAME
+
+
+def bindings_dir(state_root: str | Path | None, project_name: str) -> Path:
+    return plugin_project_dir(state_root, project_name) / "bindings"
+
+
+def tree_pool_dir(state_root: str | Path | None, project_name: str, root_session_id: str) -> Path:
+    rsid = validate_corpus_segment(root_session_id, kind="root_session_id")
+    return plugin_project_dir(state_root, project_name) / "trees" / rsid
 
 
 def corpus_dir(state_root: str | Path | None, project_name: str, corpus_key: str) -> Path:
@@ -179,6 +213,76 @@ class ImportCorpusRequest(IoRequest):
     project_name: str
     source_corpus_key: str
     target_corpus_key: str
+
+
+@dataclass
+class WriteScienceBindingRequest(IoRequest):
+    """Persist root ``science`` session -> active ``corpus_key`` binding for descendant RLMs."""
+
+    state_root: str
+    project_name: str
+    root_session_id: str
+    corpus_key: str
+    mode: str = "science"
+
+
+@dataclass
+class ResolveScienceBindingRequest(IoRequest):
+    """Check whether ``root_session_id`` has an active science binding; if so, load config + corpus."""
+
+    state_root: str
+    project_name: str
+    root_session_id: str
+
+
+@dataclass
+class CorpusCasSyncRequest(IoRequest):
+    """Read-through CAS sync returning updated manifest + delta blobs when version changed."""
+
+    state_root: str
+    project_name: str
+    corpus_key: str
+    known_version: int = 0
+    known_blob_shas: dict[str, str] = field(default_factory=dict)
+    seed_manifest: dict[str, Any] | None = None
+    seed_blobs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class CorpusCasMutateRequest(IoRequest):
+    """Execute an atomic CAS mutation on the shared corpus under ``.corpus.lock``."""
+
+    state_root: str
+    project_name: str
+    corpus_key: str
+    op: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    max_span_chars: int = 16_000
+    expected_version: int | None = None
+    known_blob_shas: dict[str, str] = field(default_factory=dict)
+    seed_manifest: dict[str, Any] | None = None
+    seed_blobs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class VerifierPoolRequest(IoRequest):
+    """Tree-scoped (``root_session_id``) verifier concurrency cap & FIFO queue operation."""
+
+    state_root: str
+    project_name: str
+    root_session_id: str
+    corpus_key: str
+    action: str  # "submit" | "claim_next" | "release" | "reconcile" | "status"
+    job_id: str = ""
+    source_id: str = ""
+    owner_session_id: str = ""
+    child_session_id: str = ""
+    notes: str = ""
+    max_concurrent: int = 4
+    live_job_ids: tuple[str, ...] = ()
+    known_blob_shas: dict[str, str] = field(default_factory=dict)
+    seed_manifest: dict[str, Any] | None = None
+    seed_blobs: dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +542,819 @@ def _run_import_corpus(req: ImportCorpusRequest) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# CAS-Backed Shared Corpus, Root Bindings, & Tree-Scoped Verifier Pool
+# ---------------------------------------------------------------------------
+
+_REF_BUF_RE = re.compile(r"^ref_(src_\d+)_(fulltext|abstract)$")
+_HEAD_STALE_SKIP_S = 3.0
+
+
+def _read_text_file_validated(
+    path: str,
+    *,
+    cwd: str = "",
+    ocr_command: str = "marker_single",
+    pdf_text_command: str = "pdftotext -layout",
+) -> dict[str, Any]:
+    resolved = Path(path).expanduser()
+    if not resolved.is_absolute():
+        resolved = (Path(cwd) / resolved) if cwd else resolved
+    try:
+        resolved = resolved.resolve(strict=True)
+    except OSError as exc:
+        return {"status": "error", "code": "not_found", "message": f"File not found: {path} ({exc})"}
+    if not resolved.is_file():
+        return {"status": "error", "code": "invalid_file", "message": f"Not a regular file: {resolved}"}
+    size = resolved.stat().st_size
+    if size > MAX_INGEST_BYTES:
+        return {
+            "status": "error",
+            "code": "file_too_large",
+            "message": f"File is {size:,} bytes (limit: {MAX_INGEST_BYTES:,} bytes).",
+        }
+    raw_bytes = resolved.read_bytes()
+    if raw_bytes.startswith(b"%PDF-") or resolved.suffix.lower() == ".pdf":
+        return {
+            "status": "error",
+            "code": "binary_pdf",
+            "message": (
+                f"{resolved.name} is a binary PDF, not extracted text. "
+                f"Convert it to UTF-8 text/Markdown first using `{pdf_text_command}` "
+                f"or `{ocr_command}`, then pass the resulting text/Markdown file to set_source_text."
+            ),
+        }
+    if b"\x00" in raw_bytes[:4096]:
+        return {
+            "status": "error",
+            "code": "binary_file",
+            "message": f"{resolved.name} appears to be a binary file; set_source_text requires UTF-8 text or Markdown.",
+        }
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            text = raw_bytes.decode("utf-8", errors="replace")
+        except Exception as exc:
+            return {"status": "error", "code": "invalid_utf8", "message": f"Failed to decode UTF-8: {exc}"}
+    if not text.strip():
+        return {"status": "error", "code": "empty_file", "message": f"File {resolved.name} is empty."}
+    return {"status": "ok", "text": text, "resolved_path": str(resolved)}
+
+
+def _load_manifest_unlocked(cdir: Path) -> dict[str, Any] | None:
+    manifest_path = cdir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _seed_corpus_unlocked(
+    cdir: Path,
+    *,
+    corpus_key: str,
+    project_name: str,
+    seed_manifest: dict[str, Any] | None,
+    seed_blobs: dict[str, str] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(seed_manifest, dict):
+        return None
+    sources = seed_manifest.get("sources") or {}
+    spans = seed_manifest.get("spans") or {}
+    notes = seed_manifest.get("notes") or {}
+    if not (sources or spans or notes):
+        return None
+    cdir.mkdir(parents=True, exist_ok=True)
+    seeded = dict(seed_manifest)
+    seeded["schema"] = "azo.science-corpus"
+    seeded["version"] = 2
+    seeded["cas_version"] = max(1, int(seeded.get("cas_version") or 1))
+    seeded["corpus_key"] = corpus_key
+    seeded["project_name"] = project_name
+    seeded["updated_at"] = utc_now_iso()
+    src_map = {str(k): dict(v) for k, v in sources.items() if isinstance(v, dict)}
+    for buf_id, text in (seed_blobs or {}).items():
+        if not text:
+            continue
+        digest, blob_rel = _write_blob_if_missing(cdir, text)
+        m = _REF_BUF_RE.match(buf_id)
+        if m and m.group(1) in src_map:
+            kind = m.group(2)
+            src_map[m.group(1)][f"{kind}_blob_rel"] = blob_rel
+            src_map[m.group(1)][f"{kind}_sha256"] = digest
+    seeded["sources"] = src_map
+    atomic_write_json(cdir / "manifest.json", seeded, indent=2)
+    return seeded
+
+
+def _collect_delta_blobs_unlocked(
+    cdir: Path,
+    manifest: dict[str, Any],
+    known_blob_shas: dict[str, str] | None,
+) -> tuple[dict[str, str], list[str]]:
+    known = dict(known_blob_shas or {})
+    sources = manifest.get("sources") if isinstance(manifest.get("sources"), dict) else {}
+    delta_blobs: dict[str, str] = {}
+    valid_bufs: set[str] = set()
+
+    for sid, src in sources.items():
+        if not isinstance(src, dict):
+            continue
+        for kind, buf_id in (
+            ("fulltext", ref_fulltext_buffer_id(sid)),
+            ("abstract", ref_abstract_buffer_id(sid)),
+        ):
+            blob_rel = str(src.get(f"{kind}_blob_rel") or "").strip()
+            expected_sha = str(src.get(f"{kind}_sha256") or "").strip()
+            if blob_rel:
+                valid_bufs.add(buf_id)
+                if expected_sha and known.get(buf_id) == expected_sha:
+                    continue
+                text = _read_blob(cdir, blob_rel)
+                if text is not None:
+                    actual_sha = sha256_text(text)
+                    if known.get(buf_id) != actual_sha:
+                        delta_blobs[buf_id] = text
+            elif kind == "abstract" and str(src.get("abstract") or "").strip():
+                valid_bufs.add(buf_id)
+                abs_txt = str(src["abstract"])
+                if known.get(buf_id) != sha256_text(abs_txt):
+                    delta_blobs[buf_id] = abs_txt
+
+    removed = [bid for bid in known if bid not in valid_bufs]
+    return delta_blobs, removed
+
+
+def _hydrate_all_blobs_unlocked(cdir: Path, manifest: dict[str, Any]) -> dict[str, str]:
+    blobs, _ = _collect_delta_blobs_unlocked(cdir, manifest, {})
+    return blobs
+
+
+def _persist_written_blobs_unlocked(
+    cdir: Path,
+    durable: Any,
+    written_blobs: dict[str, str],
+) -> None:
+    for buf_id, text in (written_blobs or {}).items():
+        if not text:
+            continue
+        digest, blob_rel = _write_blob_if_missing(cdir, text)
+        m = _REF_BUF_RE.match(buf_id)
+        if m:
+            sid, kind = m.group(1), m.group(2)
+            src = durable.sources.get(sid)
+            if isinstance(src, dict):
+                src[f"{kind}_blob_rel"] = blob_rel
+                src[f"{kind}_sha256"] = digest
+
+
+def _run_write_binding(req: WriteScienceBindingRequest) -> dict[str, Any]:
+    rsid = validate_corpus_segment(req.root_session_id, kind="root_session_id")
+    ckey = validate_corpus_segment(req.corpus_key, kind="corpus_key")
+    bdir = bindings_dir(req.state_root or None, req.project_name)
+    bdir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema": "azo.science-binding",
+        "root_session_id": rsid,
+        "mode": str(req.mode or "science"),
+        "corpus_key": ckey,
+        "project_name": req.project_name,
+        "updated_at": utc_now_iso(),
+    }
+    with file_lock(bdir / ".bindings.lock"):
+        atomic_write_json(bdir / f"{rsid}.json", record, indent=2)
+    return {"status": "complete", "root_session_id": rsid, "corpus_key": ckey}
+
+
+def _run_resolve_binding(req: ResolveScienceBindingRequest) -> dict[str, Any]:
+    raw_rsid = str(req.root_session_id or "").strip()
+    if not raw_rsid:
+        return {"status": "complete", "bound": False}
+    try:
+        rsid = validate_corpus_segment(raw_rsid, kind="root_session_id")
+    except ValueError:
+        return {"status": "complete", "bound": False}
+
+    bdir = bindings_dir(req.state_root or None, req.project_name)
+    bpath = bdir / f"{rsid}.json"
+    if not bpath.is_file():
+        return {"status": "complete", "bound": False}
+
+    try:
+        with file_lock(bdir / ".bindings.lock"):
+            if not bpath.is_file():
+                return {"status": "complete", "bound": False}
+            binding = json.loads(bpath.read_text(encoding="utf-8"))
+    except Exception:
+        return {"status": "complete", "bound": False}
+
+    if not isinstance(binding, dict) or binding.get("mode") != "science":
+        return {"status": "complete", "bound": False}
+
+    ckey = str(binding.get("corpus_key") or rsid).strip() or rsid
+    cfg, cfg_path, _created, warning = materialize_and_load_config(req.state_root or None)
+
+    manifest = None
+    blobs: dict[str, str] = {}
+    cas_version = 0
+    try:
+        cdir = corpus_dir(req.state_root or None, req.project_name, ckey)
+        if cdir.is_dir():
+            with file_lock(cdir / ".corpus.lock"):
+                manifest = _load_manifest_unlocked(cdir)
+                if manifest is not None:
+                    cas_version = max(1, int(manifest.get("cas_version") or 1))
+                    blobs = _hydrate_all_blobs_unlocked(cdir, manifest)
+    except ValueError:
+        pass
+
+    return {
+        "status": "complete",
+        "bound": True,
+        "root_session_id": rsid,
+        "corpus_key": ckey,
+        "config": cfg.to_dict(),
+        "config_path": cfg_path,
+        "warning": warning,
+        "cas_version": cas_version,
+        "manifest": manifest,
+        "blobs": blobs,
+    }
+
+
+def _run_cas_sync(req: CorpusCasSyncRequest) -> dict[str, Any]:
+    cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
+    if not cdir.is_dir() and not req.seed_manifest:
+        return {
+            "status": "complete",
+            "exists": False,
+            "unchanged": True,
+            "corpus_key": req.corpus_key,
+            "cas_version": 0,
+            "manifest": None,
+            "blobs": {},
+            "removed_buffers": [],
+        }
+
+    cdir.mkdir(parents=True, exist_ok=True)
+    with file_lock(cdir / ".corpus.lock"):
+        manifest = _load_manifest_unlocked(cdir)
+        if manifest is None:
+            manifest = _seed_corpus_unlocked(
+                cdir,
+                corpus_key=req.corpus_key,
+                project_name=req.project_name,
+                seed_manifest=req.seed_manifest,
+                seed_blobs=req.seed_blobs,
+            )
+        if manifest is None:
+            return {
+                "status": "complete",
+                "exists": False,
+                "unchanged": True,
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+            }
+        cur_ver = max(1, int(manifest.get("cas_version") or 1))
+        delta_blobs, removed = _collect_delta_blobs_unlocked(cdir, manifest, req.known_blob_shas)
+        if cur_ver == int(req.known_version or 0) and not delta_blobs and not removed:
+            return {
+                "status": "complete",
+                "exists": True,
+                "unchanged": True,
+                "corpus_key": req.corpus_key,
+                "cas_version": cur_ver,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+            }
+        return {
+            "status": "complete",
+            "exists": True,
+            "unchanged": False,
+            "corpus_key": req.corpus_key,
+            "cas_version": cur_ver,
+            "manifest": manifest,
+            "blobs": delta_blobs,
+            "removed_buffers": removed,
+        }
+
+
+def _run_cas_mutate(req: CorpusCasMutateRequest) -> dict[str, Any]:
+    payload = dict(req.payload or {})
+
+    # Pre-lock file reads so disk validation never holds .corpus.lock.
+    if req.op == "set_source_text" and payload.get("path"):
+        file_res = _read_text_file_validated(
+            str(payload["path"]),
+            cwd=str(payload.get("cwd") or ""),
+            ocr_command=str(payload.get("ocr_command") or "marker_single"),
+            pdf_text_command=str(payload.get("pdf_text_command") or "pdftotext -layout"),
+        )
+        if file_res["status"] != "ok":
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": f"ERROR ({file_res['code']}): {file_res['message']}",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {"code": file_res["code"]},
+            }
+        payload["text"] = file_res["text"]
+        payload["resolved_path"] = file_res["resolved_path"]
+    elif req.op == "ingest_verification" and payload.get("fulltext_path") and not payload.get("acquired_fulltext"):
+        file_res = _read_text_file_validated(
+            str(payload["fulltext_path"]),
+            cwd=str(payload.get("cwd") or ""),
+            ocr_command=str(payload.get("ocr_command") or "marker_single"),
+            pdf_text_command=str(payload.get("pdf_text_command") or "pdftotext -layout"),
+        )
+        if file_res["status"] == "ok":
+            payload["acquired_fulltext"] = file_res["text"]
+            payload["fulltext_resolved_path"] = file_res["resolved_path"]
+        else:
+            payload["fulltext_ingest_error"] = file_res["message"]
+    elif req.op == "apply_import":
+        imp_res = _run_import_corpus(
+            ImportCorpusRequest(
+                state_root=req.state_root,
+                project_name=req.project_name,
+                source_corpus_key=str(payload.get("source_corpus_key") or ""),
+                target_corpus_key=req.corpus_key,
+            )
+        )
+        if imp_res.get("status") != "complete":
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": f"ERROR: {imp_res.get('message', 'Import failed.')}",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {},
+            }
+        payload["manifest"] = imp_res["manifest"]
+        payload["blobs_by_rel"] = imp_res["blobs_by_rel"]
+
+    cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
+    cdir.mkdir(parents=True, exist_ok=True)
+    with file_lock(cdir / ".corpus.lock"):
+        manifest = _load_manifest_unlocked(cdir)
+        if manifest is None:
+            manifest = _seed_corpus_unlocked(
+                cdir,
+                corpus_key=req.corpus_key,
+                project_name=req.project_name,
+                seed_manifest=req.seed_manifest,
+                seed_blobs=req.seed_blobs,
+            )
+        cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
+        if req.expected_version is not None and cur_ver != int(req.expected_version):
+            return {
+                "status": "conflict",
+                "expected_version": int(req.expected_version),
+                "actual_version": cur_ver,
+                "corpus_key": req.corpus_key,
+            }
+
+        existing_blobs = _hydrate_all_blobs_unlocked(cdir, manifest) if manifest is not None else {}
+        durable, mem_rt, _ = durable_from_manifest(manifest, corpus_key=req.corpus_key, blobs_by_buf=existing_blobs)
+
+        if req.op == "register_source":
+            outcome = apply_register_source(durable, mem_rt, payload)
+        elif req.op == "update_source":
+            outcome = apply_update_source(durable, mem_rt, payload, max_span_chars=req.max_span_chars)
+        elif req.op == "set_source_text":
+            outcome = apply_set_source_text(durable, mem_rt, payload, max_span_chars=req.max_span_chars)
+        elif req.op == "remove_source":
+            outcome = apply_remove_source(durable, mem_rt, payload)
+        elif req.op == "attribute_span":
+            outcome = apply_attribute_span(durable, mem_rt, payload, max_span_chars=req.max_span_chars)
+        elif req.op == "update_claim_status":
+            outcome = apply_update_claim_status(durable, mem_rt, payload)
+        elif req.op == "add_research_note":
+            outcome = apply_add_research_note(durable, mem_rt, payload)
+        elif req.op == "ingest_verification":
+            outcome = apply_ingest_verification(durable, mem_rt, payload, max_span_chars=req.max_span_chars)
+        elif req.op == "append_reader_log":
+            outcome = apply_append_reader_log(durable, mem_rt, payload)
+        elif req.op == "panel_mutation":
+            outcome = apply_panel_mutation(durable, mem_rt, payload)
+        elif req.op == "apply_import":
+            outcome = apply_import_manifest_cas(
+                durable,
+                mem_rt,
+                manifest=payload["manifest"],
+                blobs_by_rel=payload["blobs_by_rel"],
+                source_corpus_key=str(payload.get("source_corpus_key") or ""),
+                mode=str(payload.get("mode") or "merge"),
+                max_span_chars=req.max_span_chars,
+            )
+        else:
+            raise ValueError(f"Unknown CAS corpus op: {req.op!r}")
+
+        mutated = bool(outcome.get("mutated", False))
+        new_ver = cur_ver
+        out_manifest = manifest
+        if mutated:
+            _persist_written_blobs_unlocked(cdir, durable, outcome.get("written_blobs") or {})
+            new_ver = cur_ver + 1
+            out_manifest = manifest_from_durable(
+                durable,
+                corpus_key=req.corpus_key,
+                project_name=req.project_name,
+                cas_version=new_ver,
+            )
+            out_manifest["updated_at"] = utc_now_iso()
+            atomic_write_json(cdir / "manifest.json", out_manifest, indent=2)
+
+        delta_blobs: dict[str, str] = {}
+        removed_bufs: list[str] = list(outcome.get("removed_buffers") or ())
+        if out_manifest is not None:
+            delta_blobs, sync_removed = _collect_delta_blobs_unlocked(cdir, out_manifest, req.known_blob_shas)
+            for bid in sync_removed:
+                if bid not in removed_bufs:
+                    removed_bufs.append(bid)
+
+        return {
+            "status": "complete",
+            "mutated": mutated,
+            "is_error": bool(outcome.get("is_error", False)),
+            "result_text": str(outcome.get("result_text") or ""),
+            "corpus_key": req.corpus_key,
+            "cas_version": new_ver,
+            "manifest": out_manifest,
+            "blobs": delta_blobs,
+            "removed_buffers": removed_bufs,
+            "extra": dict(outcome.get("extra") or {}),
+        }
+
+
+def _load_pool_unlocked(pdir: Path, root_session_id: str) -> dict[str, Any]:
+    ppath = pdir / "verifier_pool.json"
+    if ppath.is_file():
+        try:
+            data = json.loads(ppath.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("cas_version", 1)
+                data.setdefault("root_session_id", root_session_id)
+                data.setdefault("active", {})
+                data.setdefault("queue", [])
+                return data
+        except Exception:
+            pass
+    return {
+        "cas_version": 0,
+        "root_session_id": root_session_id,
+        "active": {},
+        "queue": [],
+    }
+
+
+def _save_pool_unlocked(pdir: Path, pool: dict[str, Any]) -> None:
+    pool["cas_version"] = int(pool.get("cas_version") or 0) + 1
+    pool["updated_at"] = utc_now_iso()
+    atomic_write_json(pdir / "verifier_pool.json", pool, indent=2)
+
+
+def _mark_source_verifying_in_corpus(
+    cdir: Path,
+    *,
+    corpus_key: str,
+    project_name: str,
+    source_id: str,
+    child_session_id: str,
+    notes: str,
+    known_blob_shas: dict[str, str] | None,
+    seed_manifest: dict[str, Any] | None,
+    seed_blobs: dict[str, str] | None,
+) -> tuple[dict[str, Any] | None, int, dict[str, Any] | None, str, dict[str, str], list[str]]:
+    """Mark ``source_id`` as ``verifying`` inside the CAS corpus manifest under ``.corpus.lock``."""
+    cdir.mkdir(parents=True, exist_ok=True)
+    with file_lock(cdir / ".corpus.lock"):
+        manifest = _load_manifest_unlocked(cdir)
+        if manifest is None:
+            manifest = _seed_corpus_unlocked(
+                cdir,
+                corpus_key=corpus_key,
+                project_name=project_name,
+                seed_manifest=seed_manifest,
+                seed_blobs=seed_blobs,
+            )
+        cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
+        existing_blobs = _hydrate_all_blobs_unlocked(cdir, manifest) if manifest is not None else {}
+        durable, _, _ = durable_from_manifest(manifest, corpus_key=corpus_key, blobs_by_buf=existing_blobs)
+        src = durable.sources.get(source_id)
+        if src is None:
+            return None, cur_ver, manifest, "", {}, []
+        prior_status = str(src.get("verification_status") or "unverified")
+        src["verification_status"] = "verifying"
+        src["status"] = "verifying"
+        append_verification_log(
+            src,
+            status="verifying",
+            actor="science-verifier",
+            reason=f"Dispatched verification worker {child_session_id}" + (f" ({notes.strip()[:80]})" if notes.strip() else ""),
+        )
+        new_ver = cur_ver + 1
+        out_manifest = manifest_from_durable(
+            durable,
+            corpus_key=corpus_key,
+            project_name=project_name,
+            cas_version=new_ver,
+        )
+        out_manifest["updated_at"] = utc_now_iso()
+        atomic_write_json(cdir / "manifest.json", out_manifest, indent=2)
+        delta_blobs, removed = _collect_delta_blobs_unlocked(cdir, out_manifest, known_blob_shas)
+        return dict(src), new_ver, out_manifest, prior_status, delta_blobs, removed
+
+
+def _run_verifier_pool(req: VerifierPoolRequest) -> dict[str, Any]:
+    """Execute tree-scoped verifier concurrency pool operations.
+
+    Lock ordering invariant: always acquire ``.pool.lock`` BEFORE ``.corpus.lock``.
+    """
+    pdir = tree_pool_dir(req.state_root or None, req.project_name, req.root_session_id)
+    pdir.mkdir(parents=True, exist_ok=True)
+    cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
+    cap = max(0, int(req.max_concurrent))
+    unlimited = cap == 0
+
+    with file_lock(pdir / ".pool.lock"):
+        pool = _load_pool_unlocked(pdir, req.root_session_id)
+        active: dict[str, dict[str, Any]] = pool["active"]
+        queue: list[dict[str, Any]] = pool["queue"]
+
+        if req.action == "status":
+            return {
+                "status": "complete",
+                "active_count": len(active),
+                "queued_count": len(queue),
+                "active": dict(active),
+                "queue": list(queue),
+            }
+
+        if req.action == "reconcile":
+            live_set = set(req.live_job_ids or ())
+            removed = 0
+            for jid, rec in list(active.items()):
+                if rec.get("owner_session_id") == req.owner_session_id and jid not in live_set:
+                    active.pop(jid, None)
+                    removed += 1
+            new_q = []
+            for entry in queue:
+                if entry.get("owner_session_id") == req.owner_session_id and entry.get("job_id") not in live_set:
+                    removed += 1
+                    continue
+                new_q.append(entry)
+            pool["queue"] = new_q
+            if removed:
+                _save_pool_unlocked(pdir, pool)
+            return {
+                "status": "complete",
+                "removed": removed,
+                "active_count": len(active),
+                "queued_count": len(pool["queue"]),
+            }
+
+        if req.action == "release":
+            released = False
+            if req.job_id in active:
+                active.pop(req.job_id, None)
+                released = True
+            new_q = [e for e in queue if e.get("job_id") != req.job_id]
+            if len(new_q) != len(queue):
+                pool["queue"] = new_q
+                released = True
+            if released:
+                _save_pool_unlocked(pdir, pool)
+            owner_has_queued = any(e.get("owner_session_id") == req.owner_session_id for e in pool["queue"])
+            other_owners_active = any(a.get("owner_session_id") != req.owner_session_id for a in active.values())
+            return {
+                "status": "complete",
+                "released": released,
+                "active_count": len(active),
+                "queued_count": len(pool["queue"]),
+                "owner_has_queued": owner_has_queued,
+                "other_owners_active": other_owners_active,
+            }
+
+        if req.action == "submit":
+            # Check duplicate in active or queue for this tree.
+            for rec in active.values():
+                if rec.get("source_id") == req.source_id:
+                    return {
+                        "status": "duplicate",
+                        "state": "running",
+                        "job_id": str(rec.get("job_id") or ""),
+                        "child_session_id": str(rec.get("child_session_id") or ""),
+                        "owner_session_id": str(rec.get("owner_session_id") or ""),
+                    }
+            for idx, entry in enumerate(queue, start=1):
+                if entry.get("source_id") == req.source_id:
+                    return {
+                        "status": "duplicate",
+                        "state": "queued",
+                        "position": idx,
+                        "job_id": str(entry.get("job_id") or ""),
+                        "owner_session_id": str(entry.get("owner_session_id") or ""),
+                    }
+
+            # Verify source exists in CAS corpus before allocating slot / queuing.
+            can_launch_now = unlimited or (len(active) < cap and not queue)
+            if can_launch_now:
+                src, new_ver, out_manifest, prior_status, delta_blobs, removed = _mark_source_verifying_in_corpus(
+                    cdir,
+                    corpus_key=req.corpus_key,
+                    project_name=req.project_name,
+                    source_id=req.source_id,
+                    child_session_id=req.child_session_id,
+                    notes=req.notes,
+                    known_blob_shas=req.known_blob_shas,
+                    seed_manifest=req.seed_manifest,
+                    seed_blobs=req.seed_blobs,
+                )
+                if src is None:
+                    return {"status": "not_found", "message": f"Unknown source_id {req.source_id!r}."}
+                active[req.job_id] = {
+                    "job_id": req.job_id,
+                    "source_id": req.source_id,
+                    "owner_session_id": req.owner_session_id,
+                    "child_session_id": req.child_session_id,
+                    "started_at": utc_now_iso(),
+                }
+                _save_pool_unlocked(pdir, pool)
+                return {
+                    "status": "launch",
+                    "job_id": req.job_id,
+                    "source": src,
+                    "prior_status": prior_status,
+                    "cas_version": new_ver,
+                    "manifest": out_manifest,
+                    "blobs": delta_blobs,
+                    "removed_buffers": removed,
+                    "active_count": len(active),
+                    "queued_count": len(queue),
+                    "limit": cap,
+                }
+
+            # At capacity -> check source exists (read-only under corpus lock) and enqueue.
+            cdir.mkdir(parents=True, exist_ok=True)
+            with file_lock(cdir / ".corpus.lock"):
+                manifest = _load_manifest_unlocked(cdir)
+                if manifest is None:
+                    manifest = _seed_corpus_unlocked(
+                        cdir,
+                        corpus_key=req.corpus_key,
+                        project_name=req.project_name,
+                        seed_manifest=req.seed_manifest,
+                        seed_blobs=req.seed_blobs,
+                    )
+                cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
+                sources = manifest.get("sources") if isinstance(manifest, dict) and isinstance(manifest.get("sources"), dict) else {}
+                raw_src = sources.get(req.source_id)
+                if not isinstance(raw_src, dict):
+                    return {"status": "not_found", "message": f"Unknown source_id {req.source_id!r}."}
+                src_copy = dict(raw_src)
+                delta_blobs, removed = _collect_delta_blobs_unlocked(cdir, manifest, req.known_blob_shas)
+
+            queue.append(
+                {
+                    "job_id": req.job_id,
+                    "source_id": req.source_id,
+                    "owner_session_id": req.owner_session_id,
+                    "child_session_id": req.child_session_id,
+                    "notes": req.notes,
+                    "enqueued_at": utc_now_iso(),
+                    "first_free_ts": 0.0,
+                }
+            )
+            _save_pool_unlocked(pdir, pool)
+            other_owners_active = any(a.get("owner_session_id") != req.owner_session_id for a in active.values())
+            return {
+                "status": "queued",
+                "job_id": req.job_id,
+                "position": len(queue),
+                "active_count": len(active),
+                "queued_count": len(queue),
+                "limit": cap,
+                "other_owners_active": other_owners_active,
+                "source": src_copy,
+                "prior_status": str(src_copy.get("verification_status") or "unverified"),
+                "cas_version": cur_ver,
+                "manifest": manifest,
+                "blobs": delta_blobs,
+                "removed_buffers": removed,
+            }
+
+        if req.action == "claim_next":
+            now = time.time()
+            claimed: list[dict[str, Any]] = []
+            last_manifest = None
+            last_ver = 0
+            last_blobs: dict[str, str] = {}
+            last_removed: list[str] = []
+            pool_dirty = False
+
+            while queue and (unlimited or len(active) < cap):
+                # Prefer strict FIFO at head; if head is owned by another session and has waited
+                # > _HEAD_STALE_SKIP_S while capacity was free, allow skipping so a dead sibling
+                # cannot head-of-line block.
+                pick_idx: int | None = None
+                for idx, entry in enumerate(queue):
+                    if entry.get("owner_session_id") == req.owner_session_id:
+                        pick_idx = idx
+                        break
+                    first_free = float(entry.get("first_free_ts") or 0.0)
+                    if first_free <= 0.0:
+                        entry["first_free_ts"] = now
+                        pool_dirty = True
+                        break
+                    if (now - first_free) < _HEAD_STALE_SKIP_S:
+                        break
+                if pick_idx is None:
+                    break
+
+                entry = queue.pop(pick_idx)
+                pool_dirty = True
+                jid = str(entry.get("job_id") or "")
+                sid = str(entry.get("source_id") or "")
+                csid = str(entry.get("child_session_id") or "")
+                notes = str(entry.get("notes") or "")
+                src, new_ver, out_manifest, prior_status, delta_blobs, removed = _mark_source_verifying_in_corpus(
+                    cdir,
+                    corpus_key=req.corpus_key,
+                    project_name=req.project_name,
+                    source_id=sid,
+                    child_session_id=csid,
+                    notes=notes,
+                    known_blob_shas=req.known_blob_shas,
+                    seed_manifest=req.seed_manifest,
+                    seed_blobs=req.seed_blobs,
+                )
+                if src is None:
+                    claimed.append({"job_id": jid, "source_id": sid, "missing_source": True})
+                    continue
+                active[jid] = {
+                    "job_id": jid,
+                    "source_id": sid,
+                    "owner_session_id": req.owner_session_id,
+                    "child_session_id": csid,
+                    "started_at": utc_now_iso(),
+                }
+                last_manifest = out_manifest
+                last_ver = new_ver
+                last_blobs.update(delta_blobs)
+                for rb in removed:
+                    if rb not in last_removed:
+                        last_removed.append(rb)
+                claimed.append(
+                    {
+                        "job_id": jid,
+                        "source_id": sid,
+                        "source": src,
+                        "prior_status": prior_status,
+                        "missing_source": False,
+                    }
+                )
+
+            if pool_dirty:
+                _save_pool_unlocked(pdir, pool)
+
+            owner_has_queued = any(e.get("owner_session_id") == req.owner_session_id for e in queue)
+            other_owners_active = any(a.get("owner_session_id") != req.owner_session_id for a in active.values())
+            other_owner_at_head = bool(queue and queue[0].get("owner_session_id") != req.owner_session_id)
+            return {
+                "status": "complete",
+                "claimed": claimed,
+                "active_count": len(active),
+                "queued_count": len(queue),
+                "owner_has_queued": owner_has_queued,
+                "other_owners_active": other_owners_active,
+                "other_owner_at_head": other_owner_at_head,
+                "cas_version": last_ver,
+                "manifest": last_manifest,
+                "blobs": last_blobs,
+                "removed_buffers": last_removed,
+            }
+
+        raise ValueError(f"Unknown VerifierPoolRequest action: {req.action!r}")
+
+
 class ScienceCorpusDriver(ThreadPoolDriver):
     """Unified thread-pool driver for Science Workbench config, corpus persistence, and file clips."""
 
@@ -451,6 +1368,11 @@ class ScienceCorpusDriver(ThreadPoolDriver):
         SaveCorpusManifestRequest,
         ListCorporaRequest,
         ImportCorpusRequest,
+        WriteScienceBindingRequest,
+        ResolveScienceBindingRequest,
+        CorpusCasSyncRequest,
+        CorpusCasMutateRequest,
+        VerifierPoolRequest,
         ClipScienceSpanRequest,
     )
     max_workers = MAX_WORKERS
@@ -476,6 +1398,16 @@ class ScienceCorpusDriver(ThreadPoolDriver):
             return _run_list_corpora(req)
         if isinstance(req, ImportCorpusRequest):
             return _run_import_corpus(req)
+        if isinstance(req, WriteScienceBindingRequest):
+            return _run_write_binding(req)
+        if isinstance(req, ResolveScienceBindingRequest):
+            return _run_resolve_binding(req)
+        if isinstance(req, CorpusCasSyncRequest):
+            return _run_cas_sync(req)
+        if isinstance(req, CorpusCasMutateRequest):
+            return _run_cas_mutate(req)
+        if isinstance(req, VerifierPoolRequest):
+            return _run_verifier_pool(req)
         if isinstance(req, ClipScienceSpanRequest):
             return _clip_worker(req.path, req.prefix, req.suffix, req.cwd)
         raise TypeError(f"ScienceCorpusDriver does not support {type(req).__name__}")

@@ -221,11 +221,24 @@ class ScienceWorkbenchRuntime:
     reobserve_attempts: dict[str, int] = field(default_factory=dict)
     reconciled_key: tuple[str, int] | None = None
     ref_texts: dict[str, str] = field(default_factory=dict)
+    ref_blob_shas: dict[str, str] = field(default_factory=dict)
     config: ScienceWorkbenchConfig = field(default_factory=ScienceWorkbenchConfig)
     config_path: str = ""
     config_warning: str = ""
     config_loaded: bool = False
     hydrated_key: tuple[str, int] | None = None
+    # CAS-backed shared corpus & conditional RLM bridge runtime fields
+    corpus_cas_version: int = 0
+    root_session_id: str = ""
+    is_rlm_bridge: bool = False
+    rlm_binding_checked: bool = False
+    rlm_science_bound: bool = False
+    rlm_readonly: bool = False
+    binding_ops: dict[OpId, str] = field(default_factory=dict)
+    synced_tool_calls: set[str] = field(default_factory=set)
+    pending_buffer_reads: dict[OpId, Any] = field(default_factory=dict)
+    verifier_pool_ops: dict[OpId, dict[str, Any]] = field(default_factory=dict)
+    verifier_drain_timer: OpId | None = None
 
 
 def workbench_state(state: State) -> ScienceWorkbenchState:
@@ -465,21 +478,233 @@ def next_opened_seq(durable: ScienceWorkbenchState) -> int:
 
 
 def effective_corpus_key(state: State, durable: ScienceWorkbenchState | None = None) -> str:
-    """Return the active corpus key, defaulting lazily to the current session ID."""
+    """Return the active corpus key, defaulting lazily to the root/current session ID."""
     dur = durable if durable is not None else workbench_state(state)
     if dur.corpus_key and str(dur.corpus_key).strip():
         return str(dur.corpus_key).strip()
-    try:
-        from agent_zoo.core.feature_state import session_state
-
-        sid = str(session_state(state).session_id or "").strip()
-    except Exception:
-        sid = ""
-    if sid:
-        dur.corpus_key = sid
-        return sid
+    root_sid = effective_root_session_id(state)
+    if root_sid:
+        dur.corpus_key = root_sid
+        return root_sid
     dur.corpus_key = "default"
     return "default"
+
+
+def effective_root_session_id(state: State) -> str:
+    """Return the primary (root) session ID for this session tree.
+
+    On a root ``science`` session this is its own ``session_id``; on any descendant RLM
+    (at arbitrary nesting depth) this is ``rlm_state(state).root_session_id``.
+    """
+    rt = workbench_runtime(state)
+    if rt.root_session_id:
+        return rt.root_session_id
+    try:
+        from agent_zoo.core.feature_state import rlm_state, session_state
+
+        r_root = str(rlm_state(state).root_session_id or "").strip()
+        if r_root:
+            return r_root
+        sid = str(session_state(state).session_id or "").strip()
+        if sid:
+            return sid
+    except Exception:
+        pass
+    return ""
+
+
+def science_tools_available(
+    state: State,
+    *,
+    write: bool = True,
+    bridge_only: bool = False,
+) -> bool:
+    """Return True when Science Workbench tools should be exposed on ``state``."""
+    rt = workbench_runtime(state)
+    is_bridge = bool(bridge_only or rt.is_rlm_bridge or getattr(state, "_science_rlm_bridge_mode", False))
+    if not is_bridge:
+        return True
+    if not rt.rlm_science_bound:
+        return False
+    if write and rt.rlm_readonly:
+        return False
+    return True
+
+
+def is_science_buffer_id(buffer_id: str) -> bool:
+    """Return True if ``buffer_id`` targets a live Science Workbench readonly buffer."""
+    clean = str(buffer_id or "").strip()
+    if not clean:
+        return False
+    return (
+        clean in SCIENCE_INDEX_BUFFER_IDS
+        or clean.startswith(REF_BUFFER_PREFIX)
+        or clean.startswith(SPAN_BUFFER_PREFIX)
+        or clean.startswith(NOTE_BUFFER_PREFIX)
+    )
+
+
+def known_blob_shas(state: State) -> dict[str, str]:
+    """Return cached ``buffer_id -> sha256`` map for currently hydrated ``ref_*`` texts."""
+    rt = workbench_runtime(state)
+    out: dict[str, str] = {}
+    for buf_id, text in rt.ref_texts.items():
+        sha = rt.ref_blob_shas.get(buf_id)
+        if not sha:
+            sha = sha256_text(text)
+            rt.ref_blob_shas[buf_id] = sha
+        out[buf_id] = sha
+    return out
+
+
+def build_corpus_seed(state: State) -> tuple[dict[str, Any] | None, dict[str, str]]:
+    """Build an optional initial CAS seed from legacy in-memory ``ScienceWorkbenchState``."""
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    if not (durable.sources or durable.spans or durable.notes):
+        return None, {}
+    seed_manifest = {
+        "schema": "azo.science-corpus",
+        "version": 2,
+        "cas_version": max(1, int(rt.corpus_cas_version or 1)),
+        "corpus_key": effective_corpus_key(state, durable),
+        "sources": {k: dict(v) for k, v in durable.sources.items()},
+        "spans": {k: dict(v) for k, v in durable.spans.items()},
+        "notes": {k: dict(v) for k, v in durable.notes.items()},
+        "span_buffers": dict(durable.span_buffers),
+        "next_source_num": durable.next_source_num,
+        "next_span_num": durable.next_span_num,
+        "next_note_num": durable.next_note_num,
+    }
+    seed_blobs = {k: v for k, v in rt.ref_texts.items() if isinstance(v, str) and v}
+    return seed_manifest, seed_blobs
+
+
+def apply_cas_snapshot(
+    state: State,
+    *,
+    cas_version: int,
+    manifest: Mapping[str, Any] | None,
+    blobs: Mapping[str, str] | None = None,
+    removed_buffers: Iterable[str] = (),
+) -> bool:
+    """Apply a CAS-committed corpus manifest and delta blobs to local cached state.
+
+    Returns True if the local cached mirror changed.
+    """
+    durable = workbench_state(state)
+    rt = workbench_runtime(state)
+    changed = False
+
+    if manifest is not None:
+        in_sources = manifest.get("sources") if isinstance(manifest.get("sources"), Mapping) else {}
+        in_spans = manifest.get("spans") if isinstance(manifest.get("spans"), Mapping) else {}
+        in_notes = manifest.get("notes") if isinstance(manifest.get("notes"), Mapping) else {}
+        in_span_bufs = manifest.get("span_buffers") if isinstance(manifest.get("span_buffers"), Mapping) else None
+
+        new_sources: dict[str, dict[str, Any]] = {}
+        for k, raw in in_sources.items():
+            if isinstance(raw, Mapping):
+                rec = dict(raw)
+                normalize_source_record_inplace(rec)
+                new_sources[str(k)] = rec
+
+        new_spans = {str(k): dict(v) for k, v in in_spans.items() if isinstance(v, Mapping)}
+        new_notes = {str(k): dict(v) for k, v in in_notes.items() if isinstance(v, Mapping)}
+
+        if (
+            int(cas_version or 0) != int(rt.corpus_cas_version or 0)
+            or new_sources != durable.sources
+            or new_spans != durable.spans
+            or new_notes != durable.notes
+        ):
+            changed = True
+
+        # Update dicts in-place so existing references to durable.sources[sid] stay fresh.
+        for dead_k in list(durable.sources):
+            if dead_k not in new_sources:
+                durable.sources.pop(dead_k, None)
+        for k, rec in new_sources.items():
+            if k in durable.sources:
+                durable.sources[k].clear()
+                durable.sources[k].update(rec)
+            else:
+                durable.sources[k] = rec
+
+        for dead_k in list(durable.spans):
+            if dead_k not in new_spans:
+                durable.spans.pop(dead_k, None)
+        for k, rec in new_spans.items():
+            if k in durable.spans:
+                durable.spans[k].clear()
+                durable.spans[k].update(rec)
+            else:
+                durable.spans[k] = rec
+
+        for dead_k in list(durable.notes):
+            if dead_k not in new_notes:
+                durable.notes.pop(dead_k, None)
+        for k, rec in new_notes.items():
+            if k in durable.notes:
+                durable.notes[k].clear()
+                durable.notes[k].update(rec)
+            else:
+                durable.notes[k] = rec
+
+        if in_span_bufs is not None:
+            durable.span_buffers = {str(k): str(v) for k, v in in_span_bufs.items()}
+        else:
+            # Rebuild span buffers for spans that have materialized text.
+            rebuilt: dict[str, str] = {}
+            for sp_id, sp in durable.spans.items():
+                buf_id = str(sp.get("buffer_id") or "")
+                if buf_id and sp.get("quoted_text"):
+                    rebuilt[buf_id] = _build_regex_span_buffer_json(sp)
+            durable.span_buffers = rebuilt
+
+        if manifest.get("next_source_num") is not None:
+            durable.next_source_num = max(1, int(manifest["next_source_num"]))
+        if manifest.get("next_span_num") is not None:
+            durable.next_span_num = max(1, int(manifest["next_span_num"]))
+        if manifest.get("next_note_num") is not None:
+            durable.next_note_num = max(1, int(manifest["next_note_num"]))
+        ckey = str(manifest.get("corpus_key") or "").strip()
+        if ckey and not durable.corpus_key:
+            durable.corpus_key = ckey
+
+    for buf_id in removed_buffers:
+        if buf_id in rt.ref_texts:
+            rt.ref_texts.pop(buf_id, None)
+            rt.ref_blob_shas.pop(buf_id, None)
+            changed = True
+
+    if blobs:
+        for buf_id, text in blobs.items():
+            if not isinstance(text, str):
+                continue
+            sha = sha256_text(text)
+            if rt.ref_blob_shas.get(buf_id) != sha or rt.ref_texts.get(buf_id) != text:
+                rt.ref_texts[buf_id] = text
+                rt.ref_blob_shas[buf_id] = sha
+                changed = True
+
+    # Ensure inline abstracts are mirrored into ref_texts if no blob text is cached yet.
+    for sid, src in durable.sources.items():
+        abs_buf = ref_abstract_buffer_id(sid)
+        abs_txt = str(src.get("abstract") or "").strip()
+        if abs_txt and abs_buf not in rt.ref_texts:
+            rt.ref_texts[abs_buf] = abs_txt
+            rt.ref_blob_shas[abs_buf] = sha256_text(abs_txt)
+
+    if int(cas_version or 0) > int(rt.corpus_cas_version or 0):
+        rt.corpus_cas_version = int(cas_version)
+        changed = True
+    elif cas_version and rt.corpus_cas_version != int(cas_version):
+        rt.corpus_cas_version = int(cas_version)
+
+    if changed:
+        state.dirty = True
+    return changed
 
 
 # ---------------------------------------------------------------------------
