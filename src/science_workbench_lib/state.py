@@ -521,7 +521,7 @@ def science_tools_available(
 ) -> bool:
     """Return True when Science Workbench tools should be exposed on ``state``."""
     rt = workbench_runtime(state)
-    is_bridge = bool(bridge_only or rt.is_rlm_bridge or getattr(state, "_science_rlm_bridge_mode", False))
+    is_bridge = bool(bridge_only or rt.is_rlm_bridge)
     if not is_bridge:
         return True
     if not rt.rlm_science_bound:

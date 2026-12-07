@@ -308,6 +308,12 @@ class ScienceStartup:
         del emit
         durable = workbench_state(state)
         rt = workbench_runtime(state)
+        # Scrub any legacy serialized bridge marker from older checkpoints.
+        if hasattr(state, "_science_rlm_bridge_mode"):
+            try:
+                delattr(state, "_science_rlm_bridge_mode")
+            except Exception:
+                pass
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
         ev_sid = str(getattr(event, "session_id", "") or "").strip()

@@ -116,17 +116,13 @@ def _resolve_inherited_root_session_id(state: State) -> str:
     return ""
 
 
-def _always_true() -> bool:
-    return True
-
-
 class ScienceRlmBridgeStartup:
     """Resolve root science binding before turn 1 so RLM corpus tools activate cache-safely."""
 
     handles = (SessionReady, SessionRestored, IoCompleted, IoFailed, IoInterrupted)
     optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
-    init: dict[str, Any] = {"_science_rlm_bridge_mode": _always_true}
+    init: dict[str, Any] = {}
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         rt = workbench_runtime(state)
@@ -250,7 +246,7 @@ class ScienceRlmPromptAddendum(RenderTransformRegistrar):
             return
         if not state.entries:
             return
-        if not science_tools_available(state, write=False):
+        if not science_tools_available(state, write=False, bridge_only=True):
             return
         state.entries[0].append_render_transform(
             MODEL_RENDER_CHANNEL,
@@ -260,7 +256,7 @@ class ScienceRlmPromptAddendum(RenderTransformRegistrar):
 
     @staticmethod
     def _transform(messages: list[dict[str, Any]], state: State) -> list[dict[str, Any]]:
-        if not messages or not science_tools_available(state, write=False):
+        if not messages or not science_tools_available(state, write=False, bridge_only=True):
             return messages
         rt = workbench_runtime(state)
         cfg = workbench_config(state)
