@@ -1903,3 +1903,64 @@ def test_ask_source_and_interactive_reader_always_inject_full_text_in_context(tm
     finally:
         drv.close()
         fs_drv.close()
+
+
+def test_science_prompt_addendum_is_cache_stable_across_corpus_mutations(tmp_path: Path) -> None:
+    """System prompt rendering must stay byte-identical across corpus state mutations."""
+    sess, sim, _frontend, drv, fs_drv, _captured = _build_session(tmp_path)
+    try:
+        sim.inject(SessionReady(session_id="sess-cache-stable"))
+        sim.run_until_idle()
+
+        def _render_system() -> str:
+            sim.inject(RenderRequested(channels=(MODEL_RENDER_CHANNEL,)))
+            sim.run_until_idle()
+            return str(sess.state.entries[0].render(sess.state, channel=MODEL_RENDER_CHANNEL)[0]["content"])
+
+        baseline = _render_system()
+        assert "## Science Workbench Environment" in baseline
+        assert "search_corpus" in baseline
+        assert "science_sources" in baseline
+        assert "sess-cache-stable" not in baseline
+        assert "0 sources" not in baseline
+
+        # Register source, add fulltext, attribute span, add note, update metadata, rename corpus key, remove source.
+        _run_tool(sim, "register_source", {"title": "Cache Stability Paper"}, "cs1")
+        assert _render_system() == baseline
+
+        _run_tool(
+            sim,
+            "set_source_text",
+            {"source_id": "src_01", "kind": "fulltext", "text": "Measured cache hit rate reached 98.1%."},
+            "cs2",
+        )
+        assert _render_system() == baseline
+
+        _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Hit rate reached 98.1%",
+                "start_regex": "Measured cache",
+                "end_regex": r"98\.1%\.",
+                "target_buffer": "fulltext",
+            },
+            "cs3",
+        )
+        assert _render_system() == baseline
+
+        _run_tool(sim, "add_research_note", {"title": "Note 1", "content": "Prompt prefix stayed invariant."}, "cs4")
+        assert _render_system() == baseline
+
+        _run_tool(sim, "update_source", {"source_id": "src_01", "year": 2026}, "cs5")
+        assert _render_system() == baseline
+
+        _run_tool(sim, "save_corpus", {"corpus_key": "renamed-corpus"}, "cs6")
+        assert _render_system() == baseline
+
+        _run_tool(sim, "remove_source", {"source_id": "src_01"}, "cs7")
+        assert _render_system() == baseline
+    finally:
+        drv.close()
+        fs_drv.close()

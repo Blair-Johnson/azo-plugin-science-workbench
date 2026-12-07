@@ -6,8 +6,9 @@
   without ever mutating ``MODEL_RENDER_CHANNEL`` or stored ``state.entries``.
 - Fenced code blocks, inline code spans, and existing Markdown links are strictly preserved.
 - Unregistered IDs are left untouched as plain text so fabricated IDs never become fake links.
-- ``SciencePromptAddendum`` injects user-configured ``local_tools`` extraction guidance and
-  current corpus context into ``MODEL_RENDER_CHANNEL`` system prompt rendering.
+- ``SciencePromptAddendum`` injects static user-configured ``local_tools`` extraction guidance
+  and corpus/buffer usage pointers into ``MODEL_RENDER_CHANNEL`` system prompt rendering,
+  never mutable per-turn corpus state (which would invalidate LLM prompt caching).
 """
 
 from __future__ import annotations
@@ -24,14 +25,12 @@ from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 
 from science_workbench_lib.config import format_local_tools_guidance
 from science_workbench_lib.state import (
-    effective_corpus_key,
     note_uri,
     source_uri,
     span_uri,
     workbench_config,
     workbench_runtime,
     workbench_state,
-    workbench_stats,
 )
 
 # Match protected regions that must NEVER be rewritten:
@@ -239,7 +238,13 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
 
 
 class SciencePromptAddendum(RenderTransformRegistrar):
-    """Inject user-configured local PDF/OCR tools and active corpus key into ``MODEL_RENDER_CHANNEL``."""
+    """Inject static local PDF/OCR tool config and corpus pointers into ``MODEL_RENDER_CHANNEL``.
+
+    Cache-stability invariant: ``state.entries[0]`` is the system prompt prefix for LLM
+    prompt caching. Never interpolate mutable session/corpus state (source/span/note counts,
+    mutable ``corpus_key``, timestamps, etc.) here — any change invalidates the entire
+    downstream conversation cache.
+    """
 
     handles = (RenderRequested,)
     reads = {"entries"}
@@ -264,24 +269,18 @@ class SciencePromptAddendum(RenderTransformRegistrar):
             return messages
         cfg = workbench_config(state)
         rt = workbench_runtime(state)
-        durable = workbench_state(state)
-        ckey = effective_corpus_key(state, durable)
-        st = workbench_stats(durable)
 
         sections: list[str] = [
             "## Science Workbench Environment",
             format_local_tools_guidance(cfg, config_path=rt.config_path),
             (
-                f"### Active Corpus & Readonly Buffers\n"
-                f"- **Corpus key:** `{ckey}` "
-                f"({st['sources']} sources, {st['verified_sources']} verified, "
-                f"{st['fulltext_sources']} full-text, {st['spans']} spans, {st['notes']} notes)\n"
-                f"- **Corpus-wide search:** use `search_corpus(pattern=..., scope='all'|'fulltext'|'abstract'|'metadata'|'spans'|'notes')` "
-                f"to search across all tracked full texts, abstracts, spans, and notes in-harness — never grep `/tmp` or scratch OCR directories.\n"
-                f"- **Live readonly index buffers (`view` / `grep`):** "
-                f"`science_sources` (all sources + buffer IDs), `science_spans` (all claims & verbatim quotes), "
-                f"`science_notes` (all research notes); per-item buffers: `ref_<src_id>_fulltext`, `ref_<src_id>_abstract`, "
-                f"`scispan_<span_id>`, `scinote_<note_id>`."
+                "### Corpus Search & Readonly Buffers\n"
+                "- **Corpus-wide search:** use `search_corpus(pattern=..., scope='all'|'fulltext'|'abstract'|'metadata'|'spans'|'notes')` "
+                "to search across all tracked full texts, abstracts, spans, and notes in-harness — never grep `/tmp` or scratch OCR directories.\n"
+                "- **Live readonly index buffers (`view` / `grep`):** "
+                "`science_sources` (active corpus key, counts, all sources + buffer IDs), `science_spans` (all claims & verbatim quotes), "
+                "`science_notes` (all research notes); per-item buffers: `ref_<src_id>_fulltext`, `ref_<src_id>_abstract`, "
+                "`scispan_<span_id>`, `scinote_<note_id>`."
             ),
         ]
         addendum = "\n\n".join(sections)
