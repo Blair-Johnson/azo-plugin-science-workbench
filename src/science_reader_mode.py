@@ -80,7 +80,9 @@ def science_reader_feature() -> Feature:
 
 
 def register_features(builder: Any, *, config: Any) -> None:
-    """Register inline source-text injection for ``science-reader`` sessions."""
+    """Register inline source-text injection for ``science-reader`` sessions, without the RLM corpus bridge."""
     del config
+    if hasattr(builder, "has") and builder.has("science_rlm_bridge"):
+        builder.remove("science_rlm_bridge")
     builder.add(science_reader_feature())
 

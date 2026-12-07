@@ -2280,6 +2280,35 @@ def test_rlm_bridge_conditional_activation_and_mode_exclusions(tmp_path: Path) -
         # 5. Strict Sans-I/O verification on both rlm and rlm-readonly bridge pipelines
         assert_pipeline_sans_io(ro_sess.pipeline)
         assert_pipeline_sans_io(non_sess.pipeline)
+
+        # 6. Regression: applying both science_rlm_bridge.py and mode hooks never duplicates or hides tools!
+        cfg = load_layered_config()
+        bridge_entry = REPO_ROOT / "src" / "science_rlm_bridge.py"
+        verifier_entry = REPO_ROOT / "src" / "science_verifier_mode.py"
+        reader_entry = REPO_ROOT / "src" / "science_reader_mode.py"
+        for order in ([PLUGIN_ENTRY, bridge_entry], [bridge_entry, PLUGIN_ENTRY]):
+            sci_s = Session(system_prompt="Science overlap check.", cwd=str(tmp_path))
+            sci_s.state.config = dict(cfg)
+            b = build_default_builder(sci_s, config=cfg, include_plugins=False, include_llm_drivers=False)
+            apply_plugin_files(b, order, session=sci_s, config=cfg, strict=True)
+            sci_s.pipeline = b.build(suppress_warnings=True)
+            assert sum(1 for c in sci_s.pipeline.components if getattr(c, "name", "") == "register_source") == 1
+            assert not any(c.__class__.__name__ == "ScienceRlmBridgeStartup" for c in sci_s.pipeline.components)
+            sim_chk = SimulationRuntime(sci_s)
+            sim_chk.inject(SessionReady(session_id="chk-sci"))
+            sim_chk.inject(RenderRequested())
+            sim_chk.run_until_idle()
+            for tname in ("register_source", "list_sources", "verify_source", "ask_source", "search_corpus"):
+                assert sci_s.state.tool_schemas[tname]["available"] is True
+
+        for base_mode, hook_path in (("rlm", verifier_entry), ("rlm-readonly", reader_entry)):
+            m_s = Session(system_prompt="Worker overlap check.", cwd=str(tmp_path))
+            m_s.state.config = dict(cfg)
+            b = derive_pipeline_builder(m_s, base=base_mode, config=cfg, include_plugins=False, include_llm_drivers=False)
+            apply_plugin_files(b, [bridge_entry, hook_path], session=m_s, config=cfg, strict=True)
+            pipe = b.build(suppress_warnings=True)
+            assert not any(c.__class__.__name__ == "ScienceRlmBridgeStartup" for c in pipe.components)
+            assert sum(1 for c in pipe.components if getattr(c, "name", "") == "register_source") == 0
     finally:
         root_drv.close()
         fs_drv.close()

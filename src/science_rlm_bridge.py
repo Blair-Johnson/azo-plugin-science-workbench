@@ -344,8 +344,17 @@ def science_rlm_bridge_feature() -> Feature:
 
 
 def register_features(builder: Any, *, config: Any) -> None:
-    """Agent Zoo plugin hook registering the conditional Science Workbench RLM bridge."""
+    """Agent Zoo plugin hook registering the conditional Science Workbench RLM bridge.
+
+    Only attaches to RLM pipelines (those containing ``rlm_child``) and never attaches
+    to ``science``, ``science-verifier``, or ``science-reader`` mode pipelines.
+    """
     del config
+    if hasattr(builder, "has"):
+        if not builder.has("rlm_child"):
+            return
+        if builder.has("science_workbench") or builder.has("science_reader") or builder.has("science_verifier"):
+            return
     builder.add(science_rlm_bridge_feature())
 
 

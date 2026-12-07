@@ -114,6 +114,8 @@ def science_workbench_feature() -> Feature:
 def register_features(builder: Any, *, config: Any) -> None:
     """Agent Zoo plugin hook registering the Science Workbench feature."""
     del config
+    if hasattr(builder, "has") and builder.has("science_rlm_bridge"):
+        builder.remove("science_rlm_bridge")
     builder.add(science_workbench_feature())
 
 
