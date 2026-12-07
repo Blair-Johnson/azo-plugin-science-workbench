@@ -2476,3 +2476,236 @@ def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path
         fs_b.close()
         if child_drv is not None:
             child_drv.close()
+
+
+def test_legacy_pre_cas_corpus_and_session_migration(tmp_path: Path) -> None:
+    """Legacy pre-CAS manifests and resumed legacy sessions migrate cleanly without losing checkpoint edits."""
+    from agent_zoo.core.feature_state import session_state
+    from science_workbench_lib.corpus_driver import corpus_dir
+    from science_workbench_lib.state import (
+        create_note_record,
+        create_source_record,
+        create_span_record,
+        match_regex_span,
+        sha256_text,
+    )
+
+    state_root = tmp_path / "legacy_state"
+    legacy_sid = "legacy-sci-10674c1d"
+    legacy_fulltext = "Theorem 1: Legacy pre-CAS corpora migrate cleanly with zero data loss.\n"
+    ft_sha = sha256_text(legacy_fulltext)
+    ft_rel = f"blobs/{ft_sha}.txt"
+
+    # 1. Write a realistic pre-CAS v2 manifest.json on disk (NO cas_version, NO span_buffers)
+    #    containing ONLY src_01 (stale compared to the session checkpoint that added src_02/span_01/note_01).
+    cdir = corpus_dir(str(state_root), "legproj", legacy_sid)
+    (cdir / "blobs").mkdir(parents=True, exist_ok=True)
+    (cdir / ft_rel).write_text(legacy_fulltext, encoding="utf-8")
+    legacy_disk_manifest = {
+        "schema": "azo.science-corpus",
+        "version": 2,
+        "corpus_key": legacy_sid,
+        "project_name": "legproj",
+        "updated_at": "2026-12-06T23:59:00Z",
+        "sources": {
+            "src_01": {
+                "id": "src_01",
+                "title": "Legacy Anchor Paper",
+                "authors": "Ada Lovelace",
+                "year": 2025,
+                "verification_status": "verified",
+                "status": "verified",
+                "access_tier": "full_text",
+                "fulltext_sha256": ft_sha,
+                "fulltext_blob_rel": ft_rel,
+                "fulltext_chars": len(legacy_fulltext),
+                "fulltext_lines": 1,
+            }
+        },
+        "spans": {},
+        "notes": {},
+        "next_source_num": 2,
+        "next_span_num": 1,
+        "next_note_num": 1,
+    }
+    (cdir / "manifest.json").write_text(json.dumps(legacy_disk_manifest, indent=2), encoding="utf-8")
+
+    # Also create a second legacy named corpus for import_corpus verification.
+    named_dir = corpus_dir(str(state_root), "legproj", "legacy-named-corpus")
+    (named_dir / "blobs").mkdir(parents=True, exist_ok=True)
+    named_ft = "Section 2: Named legacy corpora import with rebuilt span buffers.\n"
+    named_sha = sha256_text(named_ft)
+    named_rel = f"blobs/{named_sha}.txt"
+    (named_dir / named_rel).write_text(named_ft, encoding="utf-8")
+    named_match = match_regex_span(named_ft, "Named legacy corpora", r"span buffers\.")
+    (named_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "azo.science-corpus",
+                "version": 2,
+                "corpus_key": "legacy-named-corpus",
+                "project_name": "legproj",
+                "updated_at": "2026-12-05T03:25:00Z",
+                "sources": {
+                    "src_01": {
+                        "id": "src_01",
+                        "title": "Named Archive Paper",
+                        "authors": "Grace Hopper",
+                        "year": 2024,
+                        "verification_status": "verified",
+                        "status": "verified",
+                        "access_tier": "full_text",
+                        "fulltext_sha256": named_sha,
+                        "fulltext_blob_rel": named_rel,
+                        "fulltext_chars": len(named_ft),
+                        "fulltext_lines": 1,
+                    }
+                },
+                "spans": {
+                    "span_01": {
+                        "id": "span_01",
+                        "source_id": "src_01",
+                        "claim": "Named legacy corpora rebuild span buffers on import",
+                        "quote": named_match["quote"],
+                        "mode": "regex_buffer",
+                        "target_buffer": "fulltext",
+                        "start_regex": "Named legacy corpora",
+                        "end_regex": r"span buffers\.",
+                        "buffer_sha256": named_match["buffer_sha256"],
+                        "char_start": named_match["char_start"],
+                        "char_end": named_match["char_end"],
+                        "line_start": named_match["line_start"],
+                        "line_end": named_match["line_end"],
+                        "verification_status": "supported",
+                        "match_status": "valid",
+                        "buffer_id": span_buffer_id("span_01"),
+                    }
+                },
+                "notes": {
+                    "note_01": {
+                        "id": "note_01",
+                        "title": "Archive Note",
+                        "body": "See [src_01] for details.",
+                        "source_ids": ["src_01"],
+                    }
+                },
+                "next_source_num": 2,
+                "next_span_num": 2,
+                "next_note_num": 2,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Simulate resuming legacy_sid whose checkpoint has unsaved edits ahead of legacy manifest.json.
+    sess, sim, _fe, drv, fs_drv, _ = _build_session(tmp_path)
+    sess.state.config["state_root"] = str(state_root)
+    sess.state.config["store_root"] = str(state_root)
+    sess.state.config["project_name"] = "legproj"
+    session_state(sess.state).project_name = "legproj"
+    session_state(sess.state).session_id = legacy_sid
+
+    durable = workbench_state(sess.state)
+    durable.corpus_key = legacy_sid
+    # Populate restored checkpoint state (src_01 + unsaved src_02, span_01, note_01) with empty runtime ref_texts!
+    durable.sources["src_01"] = dict(legacy_disk_manifest["sources"]["src_01"])
+    durable.next_source_num = 2
+    create_source_record(durable, title="Unsaved Post-Flush Paper", authors="Alan Turing", year=2026)
+    m1 = match_regex_span(legacy_fulltext, "Legacy pre-CAS corpora", r"zero data loss\.")
+    create_span_record(
+        durable,
+        source_id="src_01",
+        claim="Zero data loss on legacy resume",
+        quote=m1["quote"],
+        mode="regex_buffer",
+        target_buffer="fulltext",
+        start_regex="Legacy pre-CAS corpora",
+        end_regex=r"zero data loss\.",
+        buffer_sha256=m1["buffer_sha256"],
+        char_start=m1["char_start"],
+        char_end=m1["char_end"],
+        line_start=m1["line_start"],
+        line_end=m1["line_end"],
+        verification_status="supported",
+    )
+    create_note_record(
+        durable,
+        title="Unsaved Checkpoint Note",
+        body="Synthesizing [src_01] and [src_02].",
+        source_ids=["src_01", "src_02"],
+    )
+
+    child_drv = None
+    fresh_drv = None
+    fresh_fs = None
+    try:
+        sim.inject(SessionReady(session_id=legacy_sid, restored=True))
+        sim.run_until_idle()
+
+        # Verify zero checkpoint data loss AND blob hydration AND on-disk CAS upgrade!
+        assert set(durable.sources) == {"src_01", "src_02"}
+        assert set(durable.spans) == {"span_01"}
+        assert set(durable.notes) == {"note_01"}
+        assert span_buffer_id("span_01") in durable.span_buffers
+        assert workbench_runtime(sess.state).ref_texts.get(ref_fulltext_buffer_id("src_01")) == legacy_fulltext
+        assert workbench_runtime(sess.state).corpus_cas_version == 1
+
+        migrated_disk = json.loads((cdir / "manifest.json").read_text(encoding="utf-8"))
+        assert migrated_disk["cas_version"] == 1
+        assert set(migrated_disk["sources"]) == {"src_01", "src_02"}
+        assert set(migrated_disk["spans"]) == {"span_01"}
+        assert set(migrated_disk["notes"]) == {"note_01"}
+
+        # 3. Child RLM spawned from the resumed legacy session sees all migrated state + fulltext live!
+        child_sess, child_sim, child_drv, _ = _build_rlm_bridge_session(
+            tmp_path,
+            state_root=state_root,
+            project_name="legproj",
+            mode_name="rlm",
+            root_session_id=legacy_sid,
+            parent_session_id=legacy_sid,
+        )
+        child_sim.inject(SessionReady(session_id="rlm-after-legacy-resume"))
+        child_sim.run_until_idle()
+        tc_c_list = _run_tool(child_sim, "list_sources", {}, "cl1")
+        assert not tc_c_list.error
+        assert "Legacy Anchor Paper" in tc_c_list.result
+        assert "Unsaved Post-Flush Paper" in tc_c_list.result
+        tc_c_view = _run_tool(child_sim, "view", {"buffer": ref_fulltext_buffer_id("src_01")}, "cv1")
+        assert not tc_c_view.error and "zero data loss" in tc_c_view.result
+
+        # Child RLM registers src_03 -> CAS advances to v2; later restore must NOT overwrite CAS v2!
+        tc_c_reg = _run_tool(child_sim, "register_source", {"title": "Post-Migration Child Paper", "year": 2026}, "cr3")
+        assert not tc_c_reg.error and "[src_03]" in tc_c_reg.result
+        workbench_runtime(sess.state).corpus_cas_version = 0  # simulate fresh process restart with older checkpoint
+        sim.inject(SessionRestored())
+        sim.run_until_idle()
+        assert "src_03" in workbench_state(sess.state).sources
+        assert workbench_runtime(sess.state).corpus_cas_version == 2
+
+        # 4. Importing a legacy named pre-CAS corpus into a brand-new science session works cleanly!
+        fresh_sess, fresh_sim, _fe2, fresh_drv, fresh_fs, _ = _build_session(tmp_path)
+        fresh_sess.state.config["state_root"] = str(state_root)
+        fresh_sess.state.config["store_root"] = str(state_root)
+        fresh_sess.state.config["project_name"] = "legproj"
+        session_state(fresh_sess.state).project_name = "legproj"
+        fresh_sim.inject(SessionReady(session_id="fresh-sci-import"))
+        fresh_sim.run_until_idle()
+
+        tc_imp = _run_tool(fresh_sim, "import_corpus", {"corpus_key": "legacy-named-corpus"}, "imp1")
+        assert not tc_imp.error
+        assert "+1 sources (1 full-text buffers ready), +1 spans, +1 notes" in tc_imp.result
+        tc_iv = _run_tool(fresh_sim, "view", {"buffer": ref_fulltext_buffer_id("src_01")}, "iv1")
+        assert not tc_iv.error and "Named legacy corpora" in tc_iv.result
+        tc_sv = _run_tool(fresh_sim, "view", {"buffer": span_buffer_id("span_01")}, "sv1")
+        assert not tc_sv.error and "Named legacy corpora" in tc_sv.result
+    finally:
+        drv.close()
+        fs_drv.close()
+        if child_drv is not None:
+            child_drv.close()
+        if fresh_drv is not None:
+            fresh_drv.close()
+        if fresh_fs is not None:
+            fresh_fs.close()

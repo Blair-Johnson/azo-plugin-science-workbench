@@ -195,6 +195,7 @@ def _build_corpus_manifest(durable: ScienceWorkbenchState, corpus_key: str) -> d
         "sources": {k: dict(v) for k, v in durable.sources.items()},
         "spans": {k: dict(v) for k, v in durable.spans.items()},
         "notes": {k: dict(v) for k, v in durable.notes.items()},
+        "span_buffers": dict(durable.span_buffers),
         "next_source_num": durable.next_source_num,
         "next_span_num": durable.next_span_num,
         "next_note_num": durable.next_note_num,

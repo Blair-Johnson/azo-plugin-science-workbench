@@ -435,16 +435,38 @@ def _run_save_manifest(req: SaveCorpusManifestRequest) -> dict[str, Any]:
     manifest["updated_at"] = utc_now_iso()
 
     with file_lock(lock_path):
+        existing = _load_manifest_unlocked(cdir)
+        existing_ver = (
+            int(existing.get("cas_version") or 0)
+            if isinstance(existing, dict) and isinstance(existing.get("cas_version"), int)
+            else 0
+        )
+        req_ver = int(manifest.get("cas_version") or 0) if isinstance(manifest.get("cas_version"), int) else 0
+        manifest["cas_version"] = max(existing_ver + 1, req_ver, 1)
+
+        src_map = (
+            {str(k): dict(v) for k, v in manifest["sources"].items() if isinstance(v, dict)}
+            if isinstance(manifest.get("sources"), dict)
+            else {}
+        )
         blob_rels: dict[str, str] = {}
         for buf_id, text in (req.blobs or {}).items():
             if text:
                 digest, rel = _write_blob_if_missing(cdir, text)
                 blob_rels[buf_id] = rel
+                m = _REF_BUF_RE.match(buf_id)
+                if m and m.group(1) in src_map:
+                    kind = m.group(2)
+                    src_map[m.group(1)][f"{kind}_blob_rel"] = rel
+                    src_map[m.group(1)][f"{kind}_sha256"] = digest
+        if src_map:
+            manifest["sources"] = src_map
         atomic_write_json(cdir / "manifest.json", manifest, indent=2)
 
     return {
         "status": "complete",
         "corpus_key": req.corpus_key,
+        "cas_version": manifest["cas_version"],
         "path": str(cdir / "manifest.json"),
         "blob_count": len(blob_rels),
         "source_count": len(manifest.get("sources") or {}),
@@ -651,6 +673,90 @@ def _seed_corpus_unlocked(
     return seeded
 
 
+def _is_legacy_unmigrated_manifest(manifest: dict[str, Any] | None) -> bool:
+    """Return True if ``manifest`` was written pre-CAS (missing a positive integer ``cas_version``)."""
+    if not isinstance(manifest, dict):
+        return False
+    raw = manifest.get("cas_version")
+    return not isinstance(raw, int) or isinstance(raw, bool) or raw <= 0
+
+
+def _merge_legacy_blob_refs(
+    seed_manifest: dict[str, Any],
+    legacy_manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve any existing disk blob references from ``legacy_manifest`` on matching seeded sources."""
+    merged = dict(seed_manifest)
+    seed_sources = seed_manifest.get("sources")
+    legacy_sources = legacy_manifest.get("sources")
+    if not isinstance(seed_sources, dict) or not isinstance(legacy_sources, dict):
+        return merged
+    out_sources: dict[str, dict[str, Any]] = {}
+    for sid, raw in seed_sources.items():
+        if not isinstance(raw, dict):
+            continue
+        rec = dict(raw)
+        old = legacy_sources.get(sid)
+        if isinstance(old, dict):
+            for field in (
+                "fulltext_blob_rel",
+                "fulltext_sha256",
+                "abstract_blob_rel",
+                "abstract_sha256",
+            ):
+                if not str(rec.get(field) or "").strip() and str(old.get(field) or "").strip():
+                    rec[field] = old[field]
+        out_sources[str(sid)] = rec
+    merged["sources"] = out_sources
+    return merged
+
+
+def _load_or_migrate_manifest_unlocked(
+    cdir: Path,
+    *,
+    corpus_key: str,
+    project_name: str,
+    seed_manifest: dict[str, Any] | None,
+    seed_blobs: dict[str, str] | None,
+) -> dict[str, Any] | None:
+    """Load CAS manifest, or cleanly migrate pre-CAS disk/checkpoint state into CAS v1."""
+    manifest = _load_manifest_unlocked(cdir)
+    if manifest is None:
+        return _seed_corpus_unlocked(
+            cdir,
+            corpus_key=corpus_key,
+            project_name=project_name,
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        )
+    if _is_legacy_unmigrated_manifest(manifest):
+        # Legacy pre-CAS manifests lacked `cas_version` and were only flushed on set_source_text,
+        # save_corpus, and verifier file ingest. When a resumed legacy root session supplies its
+        # durable checkpoint (`seed_manifest`), promote it cleanly so unsaved spans/notes/edits
+        # are never overwritten by a stale pre-CAS manifest.json.
+        if isinstance(seed_manifest, dict) and (
+            seed_manifest.get("sources") or seed_manifest.get("spans") or seed_manifest.get("notes")
+        ):
+            combined = _merge_legacy_blob_refs(seed_manifest, manifest)
+            return _seed_corpus_unlocked(
+                cdir,
+                corpus_key=corpus_key,
+                project_name=project_name,
+                seed_manifest=combined,
+                seed_blobs=seed_blobs,
+            )
+        upgraded = dict(manifest)
+        upgraded["schema"] = "azo.science-corpus"
+        upgraded["version"] = 2
+        upgraded["cas_version"] = 1
+        upgraded["corpus_key"] = corpus_key
+        upgraded["project_name"] = project_name
+        upgraded["updated_at"] = utc_now_iso()
+        atomic_write_json(cdir / "manifest.json", upgraded, indent=2)
+        return upgraded
+    return manifest
+
+
 def _collect_delta_blobs_unlocked(
     cdir: Path,
     manifest: dict[str, Any],
@@ -802,15 +908,13 @@ def _run_cas_sync(req: CorpusCasSyncRequest) -> dict[str, Any]:
 
     cdir.mkdir(parents=True, exist_ok=True)
     with file_lock(cdir / ".corpus.lock"):
-        manifest = _load_manifest_unlocked(cdir)
-        if manifest is None:
-            manifest = _seed_corpus_unlocked(
-                cdir,
-                corpus_key=req.corpus_key,
-                project_name=req.project_name,
-                seed_manifest=req.seed_manifest,
-                seed_blobs=req.seed_blobs,
-            )
+        manifest = _load_or_migrate_manifest_unlocked(
+            cdir,
+            corpus_key=req.corpus_key,
+            project_name=req.project_name,
+            seed_manifest=req.seed_manifest,
+            seed_blobs=req.seed_blobs,
+        )
         if manifest is None:
             return {
                 "status": "complete",
@@ -913,15 +1017,13 @@ def _run_cas_mutate(req: CorpusCasMutateRequest) -> dict[str, Any]:
     cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
     cdir.mkdir(parents=True, exist_ok=True)
     with file_lock(cdir / ".corpus.lock"):
-        manifest = _load_manifest_unlocked(cdir)
-        if manifest is None:
-            manifest = _seed_corpus_unlocked(
-                cdir,
-                corpus_key=req.corpus_key,
-                project_name=req.project_name,
-                seed_manifest=req.seed_manifest,
-                seed_blobs=req.seed_blobs,
-            )
+        manifest = _load_or_migrate_manifest_unlocked(
+            cdir,
+            corpus_key=req.corpus_key,
+            project_name=req.project_name,
+            seed_manifest=req.seed_manifest,
+            seed_blobs=req.seed_blobs,
+        )
         cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
         if req.expected_version is not None and cur_ver != int(req.expected_version):
             return {
@@ -1046,15 +1148,13 @@ def _mark_source_verifying_in_corpus(
     """Mark ``source_id`` as ``verifying`` inside the CAS corpus manifest under ``.corpus.lock``."""
     cdir.mkdir(parents=True, exist_ok=True)
     with file_lock(cdir / ".corpus.lock"):
-        manifest = _load_manifest_unlocked(cdir)
-        if manifest is None:
-            manifest = _seed_corpus_unlocked(
-                cdir,
-                corpus_key=corpus_key,
-                project_name=project_name,
-                seed_manifest=seed_manifest,
-                seed_blobs=seed_blobs,
-            )
+        manifest = _load_or_migrate_manifest_unlocked(
+            cdir,
+            corpus_key=corpus_key,
+            project_name=project_name,
+            seed_manifest=seed_manifest,
+            seed_blobs=seed_blobs,
+        )
         cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
         existing_blobs = _hydrate_all_blobs_unlocked(cdir, manifest) if manifest is not None else {}
         durable, _, _ = durable_from_manifest(manifest, corpus_key=corpus_key, blobs_by_buf=existing_blobs)
@@ -1215,15 +1315,13 @@ def _run_verifier_pool(req: VerifierPoolRequest) -> dict[str, Any]:
             # At capacity -> check source exists (read-only under corpus lock) and enqueue.
             cdir.mkdir(parents=True, exist_ok=True)
             with file_lock(cdir / ".corpus.lock"):
-                manifest = _load_manifest_unlocked(cdir)
-                if manifest is None:
-                    manifest = _seed_corpus_unlocked(
-                        cdir,
-                        corpus_key=req.corpus_key,
-                        project_name=req.project_name,
-                        seed_manifest=req.seed_manifest,
-                        seed_blobs=req.seed_blobs,
-                    )
+                manifest = _load_or_migrate_manifest_unlocked(
+                    cdir,
+                    corpus_key=req.corpus_key,
+                    project_name=req.project_name,
+                    seed_manifest=req.seed_manifest,
+                    seed_blobs=req.seed_blobs,
+                )
                 cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
                 sources = manifest.get("sources") if isinstance(manifest, dict) and isinstance(manifest.get("sources"), dict) else {}
                 raw_src = sources.get(req.source_id)
