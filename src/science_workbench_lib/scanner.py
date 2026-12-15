@@ -61,6 +61,7 @@ from science_workbench_lib.corpus_driver import (
 )
 from science_workbench_lib.databases import _coerce_str_list, _safe_int
 from science_workbench_lib.panels import publish_active_panels
+from science_workbench_lib.query_expr import compile_where_expr
 from science_workbench_lib.state import (
     ScienceWorkbenchRuntime,
     ScienceWorkbenchState,
@@ -326,12 +327,15 @@ def filter_sources_for_scan(
     access_tier: str | None = None,
     pinned_only: bool = False,
     query: str = "",
+    where: str = "",
     limit: int | None = None,
     max_scan_sources: int = 200,
 ) -> dict[str, Any]:
     """Deterministically select corpus sources for ``scan_abstracts``."""
     vstatus_filter = validate_verification_status(verification_status) if verification_status else None
     tier_filter = validate_access_tier(access_tier) if access_tier else None
+    where_raw = str(where or "").strip()
+    where_pred = compile_where_expr(where_raw) if where_raw else None
 
     inc_tags = {t.lower() for t in normalize_tags(_coerce_str_list(tags))} if tags else set()
     exc_tags = {t.lower() for t in normalize_tags(_coerce_str_list(exclude_tags))} if exclude_tags else set()
@@ -391,6 +395,8 @@ def filter_sources_for_scan(
 
         cite_val = src.get("citations")
         if min_cites is not None and (cite_val is None or int(cite_val) < min_cites):
+            continue
+        if where_pred is not None and not where_pred(src, durable, rt):
             continue
 
         abs_text = _abstract_text_for_source(durable, rt, sid)
@@ -536,6 +542,8 @@ def _make_plan_id(
     tag_matches: str,
     sort_by: str = "",
     group_by: str = "",
+    save_fields: bool = True,
+    field_prefix: str = "",
 ) -> str:
     blob = json.dumps(
         {
@@ -546,6 +554,8 @@ def _make_plan_id(
             "tag_matches": tag_matches,
             "sort_by": sort_by,
             "group_by": group_by,
+            "save_fields": bool(save_fields),
+            "field_prefix": field_prefix,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -2036,11 +2046,14 @@ class ScanAbstracts(Tool):
         access_tier: str | None = None,
         pinned_only: bool = False,
         query: str = "",
+        where: str = "",
         limit: int | None = None,
         filter_field: str = "",
         tag_matches: str = "",
         sort_by: str = "",
         group_by: str = "",
+        save_fields: bool = True,
+        field_prefix: str = "",
     ) -> str:
         """Plan, execute, or cancel a single-abstract-per-call structured scan over corpus abstracts.
 
@@ -2059,11 +2072,14 @@ class ScanAbstracts(Tool):
             access_tier: Optional access tier filter (e.g. ``"abstract_only"``).
             pinned_only: If True, only consider pinned sources.
             query: Optional case-insensitive regex/substring pre-filter over title, authors, venue, and abstract.
+            where: Optional filter expression over source metadata and previously saved scan ``fields`` (e.g. ``"relevant == true and citations >= 10"``) to cascade multi-stage scans.
             limit: Optional cap on number of abstracts to include (also bounded by ``limits.max_scan_sources``).
             filter_field: Optional boolean field name in ``schema`` (e.g. ``"relevant"``) used to count matches, rank matches first, and select items for ``tag_matches``.
             tag_matches: Optional tag applied automatically to sources where ``filter_field`` is truthy.
             sort_by: Optional ranking field (e.g. ``"-relevance_score"``, ``"-citations"``, ``"-year"``, or any scalar schema field; prefix ``"-"`` for descending, ``"+"`` for ascending). Defaults to descending ``relevance_score``/``score`` when present, otherwise descending ``citations``.
             group_by: Optional scalar schema field (e.g. ``"category"``) or ``"year"`` used to group the results buffer into ranked subsections.
+            save_fields: If True (default), persist extracted structured fields onto each source's ``fields`` dict on completion so they can be queried via ``where=...`` in ``list_sources``, ``update_source``, ``remove_source``, ``scan_abstracts``, and ``search_corpus``.
+            field_prefix: Optional prefix prepended to persisted field keys (e.g. ``"pass2_"``) to avoid colliding with earlier scan fields.
         """
         raise NotImplementedError("ScanAbstracts runs via handle()")
 
@@ -2570,6 +2586,12 @@ class ScanAbstracts(Tool):
             _finish(f"ERROR: Invalid organization parameter: {exc}", error=True)
             return
 
+        save_fields = bool(args.get("save_fields", True))
+        field_prefix = str(args.get("field_prefix") or "").strip()
+        if field_prefix.startswith("_"):
+            _finish("ERROR: field_prefix must not start with '_'.", error=True)
+            return
+
         try:
             selection = filter_sources_for_scan(
                 durable,
@@ -2584,6 +2606,7 @@ class ScanAbstracts(Tool):
                 access_tier=args.get("access_tier"),
                 pinned_only=bool(args.get("pinned_only", False)),
                 query=str(args.get("query") or ""),
+                where=str(args.get("where") or ""),
                 limit=args.get("limit"),
                 max_scan_sources=cfg.limits.max_scan_sources,
             )
@@ -2616,6 +2639,8 @@ class ScanAbstracts(Tool):
             tag_matches=tag_matches,
             sort_by=sort_by,
             group_by=group_by,
+            save_fields=save_fields,
+            field_prefix=field_prefix,
         )
         scanner_profile = str(cfg.profiles.scanner or "").strip()
 
@@ -2644,6 +2669,8 @@ class ScanAbstracts(Tool):
             "tag_matches": tag_matches,
             "sort_by": sort_by,
             "group_by": group_by,
+            "save_fields": save_fields,
+            "field_prefix": field_prefix,
             "plan_buffer_id": buf_id,
             "est_input_tokens": cost["est_input_tokens"],
             "est_output_tokens": cost["est_output_tokens"],
@@ -2729,17 +2756,21 @@ class ScanAbstracts(Tool):
             "access_tier",
             "pinned_only",
             "query",
+            "where",
             "limit",
             "filter_field",
             "tag_matches",
             "sort_by",
             "group_by",
+            "field_prefix",
         )
         conflicting = [
             k
             for k in plan_only_keys
             if k in args and args[k] not in (None, "", False, [], {})
         ]
+        if "save_fields" in args and args["save_fields"] is not None:
+            conflicting.append("save_fields")
         if conflicting:
             _finish(
                 f"ERROR: Do not pass plan-phase parameter(s) ({', '.join(conflicting)}) alongside plan_id={plan_id!r}. "
@@ -2796,6 +2827,8 @@ class ScanAbstracts(Tool):
             "tag_matches": str(plan.get("tag_matches") or ""),
             "sort_by": str(plan.get("sort_by") or _normalize_sort_by("", plan["json_schema"])),
             "group_by": str(plan.get("group_by") or ""),
+            "save_fields": bool(plan.get("save_fields", True)),
+            "field_prefix": str(plan.get("field_prefix") or ""),
             "scanner_profile": str(cfg.profiles.scanner or "").strip(),
             "max_concurrency": max(1, int(cfg.limits.max_concurrent_scanners)),
             "queue": queue,
@@ -2957,7 +2990,19 @@ class ScanAbstracts(Tool):
         )
 
         tag_matches = str(run.get("tag_matches") or "").strip()
-        if tag_matches and matched_ids and not rt.rlm_readonly:
+        save_fields = bool(run.get("save_fields", True))
+        field_prefix = str(run.get("field_prefix") or "").strip()
+        fields_by_source = (
+            {
+                str(it["source_id"]): dict(it["data"])
+                for it in ordered_results
+                if isinstance(it.get("data"), Mapping)
+            }
+            if save_fields
+            else {}
+        )
+        needs_cas_write = bool((tag_matches and matched_ids) or fields_by_source)
+        if needs_cas_write and not rt.rlm_readonly:
             ckey = effective_corpus_key(state, durable)
             seed_manifest, seed_blobs = (None, {}) if rt.corpus_cas_version > 0 else build_corpus_seed(state)
             op = state.io.submit(
@@ -2966,7 +3011,12 @@ class ScanAbstracts(Tool):
                     project_name=_project_name(state),
                     corpus_key=ckey,
                     op="batch_tag_sources",
-                    payload={"source_ids": matched_ids, "add_tags": [tag_matches]},
+                    payload={
+                        "source_ids": matched_ids if tag_matches else [],
+                        "add_tags": [tag_matches] if (tag_matches and matched_ids) else [],
+                        "fields_by_source": fields_by_source,
+                        "field_prefix": field_prefix,
+                    },
                     max_span_chars=cfg.limits.max_span_chars,
                     known_blob_shas=known_blob_shas(state),
                     seed_manifest=seed_manifest,
@@ -2999,6 +3049,7 @@ class ScanAbstracts(Tool):
             ordered_errors=ordered_errors,
             matched_ids=matched_ids,
             tagged_ids=[],
+            fields_saved_ids=[],
             tag_error="",
             ts=ts,
             emit=emit,
@@ -3013,6 +3064,7 @@ class ScanAbstracts(Tool):
         ordered_errors: list[dict[str, Any]],
         matched_ids: list[str],
         tagged_ids: list[str],
+        fields_saved_ids: Sequence[str] = (),
         tag_error: str,
         ts: float,
         emit: EmitFn,
@@ -3070,8 +3122,14 @@ class ScanAbstracts(Tool):
             lines.extend(_format_breakdown_lines(breakdowns, prefix="  * "))
         if tag_matches and tagged_ids:
             lines.append(f"- Auto-tagged {len(tagged_ids)} matched source(s) with '{tag_matches}'.")
+        if fields_saved_ids:
+            pref_note = f" (prefix={run.get('field_prefix')!r})" if run.get("field_prefix") else ""
+            lines.append(
+                f"- Saved structured fields on {len(fields_saved_ids)} source(s){pref_note} "
+                "(queryable via where=... in list_sources, update_source, remove_source, scan_abstracts, search_corpus)."
+            )
         if tag_error:
-            lines.append(f"WARNING: Failed to apply tag_matches={tag_matches!r}: {tag_error}")
+            lines.append(f"WARNING: Failed to persist scan annotations: {tag_error}")
         if buf_id:
             lines.append(f"- Complete structured JSON + organized Markdown table saved in scratch buffer {buf_id}.")
 
@@ -3190,13 +3248,14 @@ class ScanAbstracts(Tool):
                 rt.corpus_ops.pop(event.op_id, None)
                 event.stop()
                 tagged_ids: list[str] = []
+                fields_saved_ids: list[str] = []
                 tag_error = ""
                 if isinstance(event, IoFailed):
                     tag_error = str(event.error)
                 elif isinstance(event, IoCompleted) and isinstance(event.value, Mapping):
                     val = event.value
                     if val.get("is_error"):
-                        tag_error = str(val.get("result_text") or "CAS batch tagging failed.")
+                        tag_error = str(val.get("result_text") or "CAS scan annotation save failed.")
                     else:
                         if val.get("manifest") is not None:
                             apply_cas_snapshot(
@@ -3211,6 +3270,7 @@ class ScanAbstracts(Tool):
                             emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
                         extra = val.get("extra") if isinstance(val.get("extra"), Mapping) else {}
                         tagged_ids = list(extra.get("tagged_ids") or ())
+                        fields_saved_ids = list(extra.get("fields_saved_ids") or ())
                 else:
                     tag_error = "Unexpected batch_tag_sources response."
                 self._complete_scan_output(
@@ -3220,6 +3280,7 @@ class ScanAbstracts(Tool):
                     ordered_errors=pending["ordered_errors"],
                     matched_ids=pending["matched_ids"],
                     tagged_ids=tagged_ids,
+                    fields_saved_ids=fields_saved_ids,
                     tag_error=tag_error,
                     ts=event.ts,
                     emit=emit,

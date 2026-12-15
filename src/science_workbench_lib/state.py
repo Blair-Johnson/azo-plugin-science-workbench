@@ -897,6 +897,9 @@ def normalize_source_record_inplace(src: dict[str, Any]) -> dict[str, Any]:
     src.setdefault("last_reader_session_id", "")
     src.setdefault("last_reader_text_sha256", "")
     src.setdefault("last_reader_buffer", "")
+    raw_fields = src.get("fields")
+    if not isinstance(raw_fields, dict):
+        src["fields"] = dict(raw_fields) if isinstance(raw_fields, Mapping) else {}
 
     if str(src.get("abstract") or "").strip() and not src.get("abstract_sha256"):
         abs_text = str(src["abstract"])

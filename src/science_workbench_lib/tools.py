@@ -15,6 +15,7 @@ Design principles:
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 from pathlib import PurePath
 import re
 from typing import Any
@@ -48,6 +49,12 @@ from science_workbench_lib.corpus_driver import (
     validate_corpus_segment,
 )
 from science_workbench_lib.panels import publish_active_panels
+from science_workbench_lib.query_expr import (
+    compile_where_expr,
+    compute_sources_breakdown,
+    group_source_records,
+    sort_source_records,
+)
 from science_workbench_lib.span_driver import (
     MAX_ANCHOR_BYTES,
     ClipScienceSpanRequest,
@@ -587,7 +594,7 @@ class RegisterSource(_CasMutateTool):
 
 
 class UpdateSource(_CasMutateTool):
-    """Correct or enrich metadata, findings, tags, or notes on a registered source."""
+    """Correct or enrich metadata, findings, tags, scan fields, or notes on one or many registered sources."""
 
     name = "update_source"
     cas_op = "update_source"
@@ -595,7 +602,9 @@ class UpdateSource(_CasMutateTool):
     def call(
         self,
         state: State,
-        source_id: str,
+        source_id: str = "",
+        source_ids: list[str] | None = None,
+        where: str = "",
         verification_status: str | None = None,
         status_reason: str = "",
         pinned: bool | None = None,
@@ -605,6 +614,10 @@ class UpdateSource(_CasMutateTool):
         append_findings: str | None = None,
         tags: list[str] | None = None,
         add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        fields: dict[str, Any] | None = None,
+        clear_fields: list[str] | None = None,
+        dry_run: bool = False,
         citations: int | None = None,
         venue: str | None = None,
         doi: str | None = None,
@@ -615,35 +628,42 @@ class UpdateSource(_CasMutateTool):
         authors: str | None = None,
         year: int | None = None,
     ) -> str:
-        """Correct or incrementally enrich fields on an existing registered source.
+        """Correct or incrementally enrich fields on one source (``source_id``) or batch-annotate many sources (``source_ids`` or ``where``).
 
         Modifying any substantive field (``title``, ``authors``, ``year``, ``venue``, ``doi``,
-        ``url``, ``local_path``, ``abstract``) on a verified/partial source automatically
-        downgrades its ``verification_status`` to ``unverified``. Non-substantive annotations
-        (``tags``, ``findings``, ``notes``, ``pinned``, ``citations``) preserve verification status.
+        ``url``, ``local_path``, ``abstract``) is single-source only and automatically downgrades
+        ``verification_status`` to ``unverified``. Non-substantive annotations (``tags``, ``add_tags``,
+        ``remove_tags``, ``fields``, ``clear_fields``, ``findings``, ``notes``, ``pinned``, ``citations``)
+        preserve verification status and support atomic batch updates via ``source_ids`` or ``where``.
 
         Cannot set ``verification_status="verified"`` directly — use ``verify_source(source_id)``.
 
         Args:
-            source_id: Stable source ID (e.g. ``src_01``).
-            verification_status: Optional honest non-verified status (``unverified``, ``partial``, ``unverifiable``, ``conflict``).
+            source_id: Single stable source ID (e.g. ``src_01``). Mutually exclusive with ``source_ids`` and ``where``.
+            source_ids: Optional list of source IDs for atomic batch non-substantive annotation.
+            where: Optional filter expression over metadata and persisted scan ``fields`` for atomic batch annotation (e.g. ``"relevance_score >= 4 and verification_status == 'unverified'"``).
+            verification_status: Optional honest non-verified status (``unverified``, ``partial``, ``unverifiable``, ``conflict``; single-source only).
             status_reason: Optional explanation recorded in the verification audit log.
-            pinned: Pin or unpin the source.
-            notes: Replace notes text.
+            pinned: Pin or unpin the selected source(s).
+            notes: Replace notes text (single-source only).
             append_notes: Append a line/paragraph to existing notes without overwriting.
-            findings: Replace findings summary.
+            findings: Replace findings summary (single-source only).
             append_findings: Append a finding to existing findings without overwriting.
             tags: Replace full list of tags.
             add_tags: Add one or more tags while preserving existing tags.
-            citations: Updated citation count.
-            venue: Corrected publication venue (downgrades verification).
-            doi: Corrected DOI (downgrades verification).
-            url: Corrected canonical URL (downgrades verification).
-            abstract: Corrected verbatim abstract (downgrades verification & re-validates abstract spans).
-            local_path: Updated local file path (downgrades verification).
-            title: Corrected title (downgrades verification).
-            authors: Corrected author list (downgrades verification).
-            year: Corrected publication year (downgrades verification).
+            remove_tags: Remove one or more tags (case-insensitive) while preserving other tags.
+            fields: Optional JSON object of non-substantive structured key/value annotations to merge into ``src["fields"]``.
+            clear_fields: Optional list of keys to delete from ``src["fields"]``.
+            dry_run: If True, preview the matched sources without applying any mutation.
+            citations: Updated citation count (single-source only).
+            venue: Corrected publication venue (single-source; downgrades verification).
+            doi: Corrected DOI (single-source; downgrades verification).
+            url: Corrected canonical URL (single-source; downgrades verification).
+            abstract: Corrected verbatim abstract (single-source; downgrades verification & re-validates abstract spans).
+            local_path: Updated local file path (single-source; downgrades verification).
+            title: Corrected title (single-source; downgrades verification).
+            authors: Corrected author list (single-source; downgrades verification).
+            year: Corrected publication year (single-source; downgrades verification).
         """
         raise NotImplementedError("UpdateSource executes via _CasMutateTool.handle()")
 
@@ -774,7 +794,7 @@ class SetSourceText(_CasMutateTool):
 
 
 class ListSources(_CasReadTool):
-    """List registered sources in a compact 1-line-per-source index."""
+    """List, filter, rank, and group registered sources over metadata and persisted scan fields."""
 
     name = "list_sources"
 
@@ -786,10 +806,19 @@ class ListSources(_CasReadTool):
         pinned_only: bool = False,
         incomplete_only: bool = False,
         tag: str | None = None,
+        exclude_tags: list[str] | None = None,
         query: str | None = None,
+        where: str = "",
+        sort_by: str = "",
+        group_by: str = "",
         limit: int = 100,
     ) -> str:
         """List registered sources in a compact index (use ``get_source`` for full details).
+
+        Supports zero-cost querying, sorting, grouping, and value breakdowns over both canonical
+        metadata (``year``, ``citations``, ``verification_status``, ``access_tier``, ``pinned``,
+        ``tags``, ``has_abstract``, ``has_fulltext``, ``span_count``) and persisted structured
+        ``fields`` written by ``scan_abstracts`` or ``update_source``.
 
         Args:
             verification_status: Optional filter (``unverified``, ``verifying``, ``verified``, ``partial``, ``unverifiable``, ``conflict``, ``failed``).
@@ -797,10 +826,15 @@ class ListSources(_CasReadTool):
             pinned_only: If true, only return pinned sources.
             incomplete_only: If true, only return sources missing core metadata (authors, year, venue, doi, or abstract).
             tag: Optional exact tag filter (case-insensitive).
+            exclude_tags: Optional tag(s) to exclude (case-insensitive).
             query: Optional case-insensitive substring matched against title, authors, venue, findings, and notes.
+            where: Optional filter expression over metadata and persisted scan ``fields`` (e.g. ``"relevance_score >= 4 and focus_area == 'lit_search_and_retrieval'"``).
+            sort_by: Optional ranking field (e.g. ``"-relevance_score"``, ``"-citations"``, ``"-year"``, ``"title"``).
+            group_by: Optional scalar metadata or scan field (e.g. ``"focus_area"``, ``"year"``) to split output into subsections.
             limit: Maximum rows to return (default 100; pass 0 for all).
         """
         durable = workbench_state(state)
+        rt = workbench_runtime(state)
         v_filter = None
         if verification_status is not None and str(verification_status).strip():
             try:
@@ -814,10 +848,23 @@ class ListSources(_CasReadTool):
             except ValueError as exc:
                 return f"ERROR: {exc}"
 
+        where_pred = None
+        where_raw = str(where or "").strip()
+        if where_raw:
+            try:
+                where_pred = compile_where_expr(where_raw)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+
         tag_norm = str(tag or "").strip().lower()
+        exc_tags_set: set[str] = set()
+        if exclude_tags is not None:
+            raw_exc = [s.strip() for s in exclude_tags.split(",")] if isinstance(exclude_tags, str) else list(exclude_tags)
+            exc_tags_set = {str(t).strip().lower() for t in raw_exc if str(t or "").strip()}
         q_norm = str(query or "").strip().lower()
 
-        lines: list[str] = []
+        matched_records: list[dict[str, Any]] = []
+        missing_by_sid: dict[str, list[str]] = {}
         for src in durable.sources.values():
             if v_filter and src.get("verification_status") != v_filter:
                 continue
@@ -828,7 +875,10 @@ class ListSources(_CasReadTool):
             missing = _missing_core_fields(src)
             if incomplete_only and not missing:
                 continue
-            if tag_norm and tag_norm not in {str(t).lower() for t in (src.get("tags") or ())}:
+            src_tags = {str(t).lower() for t in (src.get("tags") or ())}
+            if tag_norm and tag_norm not in src_tags:
+                continue
+            if exc_tags_set and (src_tags & exc_tags_set):
                 continue
             if q_norm:
                 haystack = " ".join(
@@ -836,7 +886,38 @@ class ListSources(_CasReadTool):
                 ).lower()
                 if q_norm not in haystack:
                     continue
+            if where_pred is not None and not where_pred(src, durable, rt):
+                continue
+            matched_records.append(src)
+            if incomplete_only and missing:
+                missing_by_sid[str(src["id"])] = missing
 
+        total = len(durable.sources)
+        if not matched_records:
+            if total == 0:
+                return "No sources registered yet. Call register_source(...) or import_corpus(...) to populate."
+            return f"No sources matched filter ({total} total registered)."
+
+        sort_spec = ""
+        if str(sort_by or "").strip():
+            try:
+                matched_records, sort_spec = sort_source_records(
+                    matched_records, sort_by=sort_by, durable=durable, rt=rt
+                )
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+
+        group_field = str(group_by or "").strip()
+        grouped: list[tuple[str, list[Mapping[str, Any]]]] = []
+        if group_field:
+            try:
+                grouped = group_source_records(matched_records, group_by=group_field, durable=durable, rt=rt)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+
+        show_fields = bool(where_raw or sort_spec or group_field)
+
+        def _fmt_row(src: Mapping[str, Any]) -> str:
             sid = str(src["id"])
             pin_glyph = "★" if src.get("pinned") else " "
             yr = str(src["year"]) if src.get("year") is not None else "n.d."
@@ -849,41 +930,83 @@ class ListSources(_CasReadTool):
                 span_str += f" ({stale_n} stale)"
             vstat = str(src.get("verification_status") or "unverified")
             tier = str(src.get("access_tier") or "none")
-            parts = [f"- [{sid}] {pin_glyph} [{vstat} | {tier}] {yr} | {auth} | {src.get('title', '')}"]
+            cites = src.get("citations")
+            cites_bit = f" ({cites} cites)" if cites is not None else ""
+            parts = [f"- [{sid}] {pin_glyph} [{vstat} | {tier}] {yr}{cites_bit} | {auth} | {src.get('title', '')}"]
             if venue:
                 parts.append(venue)
             parts.append(span_str)
-            if incomplete_only and missing:
-                parts.append(f"missing: {', '.join(missing)}")
-            lines.append(" | ".join(parts))
+            if show_fields and isinstance(src.get("fields"), Mapping) and src["fields"]:
+                compact = json.dumps(src["fields"], ensure_ascii=False)
+                if len(compact) > 140:
+                    compact = compact[:137] + "..."
+                parts.append(f"fields={compact}")
+            if incomplete_only and sid in missing_by_sid:
+                parts.append(f"missing: {', '.join(missing_by_sid[sid])}")
+            return " | ".join(parts)
 
-        total = len(durable.sources)
-        if not lines:
-            if total == 0:
-                return "No sources registered yet. Call register_source(...) or import_corpus(...) to populate."
-            return f"No sources matched filter ({total} total registered)."
-
-        matched_total = len(lines)
+        matched_total = len(matched_records)
         capped = False
-        if limit and limit > 0 and len(lines) > limit:
-            lines = lines[:limit]
-            capped = True
+        shown_count = 0
+        body_lines: list[str] = []
+        if grouped:
+            remaining = limit if (limit and limit > 0) else matched_total
+            for gname, gitems in grouped:
+                if remaining <= 0:
+                    capped = True
+                    break
+                body_lines.append(f"### {gname} ({len(gitems)})")
+                take = gitems[:remaining]
+                if len(take) < len(gitems):
+                    capped = True
+                for item in take:
+                    body_lines.append(_fmt_row(item))
+                shown_count += len(take)
+                remaining -= len(take)
+        else:
+            shown = matched_records
+            if limit and limit > 0 and len(shown) > limit:
+                shown = shown[:limit]
+                capped = True
+            shown_count = len(shown)
+            body_lines = [_fmt_row(item) for item in shown]
 
         ckey = effective_corpus_key(state, durable)
         verified_n = sum(1 for s in durable.sources.values() if s.get("verification_status") == "verified")
         ft_n = sum(1 for s in durable.sources.values() if s.get("access_tier") == "full_text")
         stale_total = sum(1 for sp in durable.spans.values() if sp.get("verification_status") == "stale")
         stale_bit = f", {stale_total} stale spans" if stale_total else ""
+        org_bits: list[str] = []
+        if sort_spec:
+            org_bits.append(f"sort_by={sort_spec}")
+        if group_field:
+            org_bits.append(f"group_by={group_field}")
+        org_str = f" | {', '.join(org_bits)}" if org_bits else ""
         header = (
-            f"Sources ({len(lines)} shown / {matched_total} matched / {total} total | "
-            f"{verified_n} verified, {ft_n} full_text{stale_bit} | corpus={ckey}):"
+            f"Sources ({shown_count} shown / {matched_total} matched / {total} total | "
+            f"{verified_n} verified, {ft_n} full_text{stale_bit}{org_str} | corpus={ckey}):"
         )
+
+        breakdown_lines: list[str] = []
+        if show_fields:
+            breakdowns = compute_sources_breakdown(
+                matched_records, group_by=group_field, durable=durable, rt=rt
+            )
+            if breakdowns:
+                breakdown_lines.append("Breakdown:")
+                for field, pairs in breakdowns:
+                    shown_pairs = pairs[:10]
+                    body = ", ".join(f"{lbl} ({cnt})" for lbl, cnt in shown_pairs)
+                    if len(pairs) > len(shown_pairs):
+                        body += f", +{len(pairs) - len(shown_pairs)} more"
+                    breakdown_lines.append(f"  * {field}: {body}")
+
         footer = (
             f"Truncated to {limit} rows (pass limit=0 or add filters to see all {matched_total})."
             if capped
-            else "Use get_source(source_id) for tracked buffer IDs, provenance log, spans, and notes."
+            else "Use get_source(source_id) for tracked buffer IDs, provenance log, spans, fields, and notes."
         )
-        return "\n".join([header, *lines, footer])
+        return "\n".join([header, *breakdown_lines, *body_lines, footer])
 
 
 class GetSource(_CasReadTool):
@@ -928,6 +1051,9 @@ class GetSource(_CasReadTool):
         tags = src.get("tags") or []
         if tags:
             lines.append(f"tags: {', '.join(str(t) for t in tags)}")
+        fields_map = src.get("fields")
+        if isinstance(fields_map, Mapping) and fields_map:
+            lines.append(f"fields: {json.dumps(fields_map, ensure_ascii=False)}")
 
         # Tracked readonly buffers
         bufs: list[str] = []
@@ -1087,6 +1213,7 @@ class SearchCorpus(_CasReadTool):
         source_ids: list[str] | None = None,
         verification_status: str = "",
         access_tier: str = "",
+        where: str = "",
         case_sensitive: bool = False,
         literal: bool = False,
         context_lines: int = 1,
@@ -1106,6 +1233,7 @@ class SearchCorpus(_CasReadTool):
             source_ids: Optional list of source IDs (e.g. ``["src_01", "src_04"]``) to restrict search.
             verification_status: Optional source verification status filter (e.g. ``verified``).
             access_tier: Optional source access tier filter (``full_text``, ``abstract_only``, ``none``).
+            where: Optional filter expression over source metadata and persisted scan ``fields`` (e.g. ``"focus_area == 'lit_search_and_retrieval'"``).
             case_sensitive: Match case-sensitively (default False).
             literal: Treat ``pattern`` as literal substring instead of regex (default False).
             context_lines: Surrounding context lines for text matches (0-5, default 1).
@@ -1159,6 +1287,14 @@ class SearchCorpus(_CasReadTool):
         durable = workbench_state(state)
         rt = workbench_runtime(state)
 
+        where_pred = None
+        where_raw = str(where or "").strip()
+        if where_raw:
+            try:
+                where_pred = compile_where_expr(where_raw)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+
         explicit_sids: set[str] | None = None
         if source_ids is not None:
             explicit_sids = {str(s).strip() for s in source_ids if str(s).strip()}
@@ -1171,9 +1307,11 @@ class SearchCorpus(_CasReadTool):
                 continue
             if afilter and str(src.get("access_tier") or "none") != afilter:
                 continue
+            if where_pred is not None and not where_pred(src, durable, rt):
+                continue
             filtered_sources.append(src)
         allowed_sids = {str(s["id"]) for s in filtered_sources}
-        has_source_filter = bool(explicit_sids is not None or vfilter or afilter)
+        has_source_filter = bool(explicit_sids is not None or vfilter or afilter or where_raw)
 
         sections: list[str] = []
         total_matching_items = 0
@@ -1346,16 +1484,31 @@ class SearchCorpus(_CasReadTool):
 
 
 class RemoveSource(_CasMutateTool):
-    """Remove a registered source (and any spans attached solely to it) from the workbench."""
+    """Remove one source (``source_id``) or batch-remove sources (``source_ids`` or ``where``) from the workbench."""
 
     name = "remove_source"
     cas_op = "remove_source"
 
-    def call(self, state: State, source_id: str) -> str:
-        """Delete a registered source (e.g. a duplicate or irrelevant paper) and its attached spans.
+    def call(
+        self,
+        state: State,
+        source_id: str = "",
+        source_ids: list[str] | None = None,
+        where: str = "",
+        dry_run: bool = False,
+        force: bool = False,
+    ) -> str:
+        """Delete one or many registered sources and their attached spans atomically.
+
+        Batch removal (via ``source_ids`` or ``where``) protects ``verified``/``partial`` sources and
+        sources with attached spans or linked notes unless ``force=True`` is explicitly passed.
 
         Args:
-            source_id: Stable source ID (e.g. ``src_06``).
+            source_id: Single stable source ID (e.g. ``src_06``). Mutually exclusive with ``source_ids`` and ``where``.
+            source_ids: Optional list of source IDs for atomic batch removal.
+            where: Optional filter expression over metadata and persisted scan ``fields`` (e.g. ``"focus_area == 'exclude' and verification_status == 'unverified'"``).
+            dry_run: If True, preview matched sources and any protected sources without deleting anything.
+            force: Required in batch mode to remove ``verified``/``partial`` sources or sources with attached spans/notes.
         """
         raise NotImplementedError("RemoveSource executes via _CasMutateTool.handle()")
 
