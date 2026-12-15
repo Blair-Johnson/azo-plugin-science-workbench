@@ -1930,6 +1930,12 @@ def apply_batch_ingest_sources(
             elif isinstance(rv, int) and rv > 0:
                 retrieval_fields[rk] = rv
 
+        display_rank_fields: dict[str, Any] = {}
+        if raw.get("rrf_score") is not None:
+            display_rank_fields["rrf_score"] = raw["rrf_score"]
+        if isinstance(raw.get("rrf_parts"), Mapping) and raw["rrf_parts"]:
+            display_rank_fields["rrf_parts"] = dict(raw["rrf_parts"])
+
         dup = _find_duplicate_source_conservative(
             durable, title=title, doi=doi, arxiv_id=arxiv_id
         )
@@ -1977,6 +1983,7 @@ def apply_batch_ingest_sources(
                     "url": str(dup.get("url") or ""),
                     "providers": list(raw.get("providers") or ()),
                     **retrieval_fields,
+                    **display_rank_fields,
                 }
             )
             continue
@@ -1997,6 +2004,7 @@ def apply_batch_ingest_sources(
                     "url": str(raw.get("url") or ""),
                     "providers": list(raw.get("providers") or ()),
                     **retrieval_fields,
+                    **display_rank_fields,
                 }
             )
             continue
@@ -2040,6 +2048,7 @@ def apply_batch_ingest_sources(
                 "url": str(src.get("url") or ""),
                 "providers": list(raw.get("providers") or ()),
                 **retrieval_fields,
+                **display_rank_fields,
             }
         )
 

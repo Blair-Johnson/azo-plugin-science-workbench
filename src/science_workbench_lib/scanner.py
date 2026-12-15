@@ -940,6 +940,21 @@ def _format_plan_target_buffer(
     return "\n".join(lines) + "\n"
 
 
+def _format_rrf_score_compact(row: Mapping[str, Any]) -> str:
+    score = row.get("rrf_score")
+    if score is None:
+        return ""
+    parts = row.get("rrf_parts") if isinstance(row.get("rrf_parts"), Mapping) else {}
+    bits = [
+        f"{k}={float(parts[k]):.2f}"
+        for k in ("cit", "coup", "lex", "prov")
+        if k in parts and float(parts[k]) > 0.0
+    ]
+    if bits:
+        return f"score={float(score):.2f} ({'+'.join(bits)})"
+    return f"score={float(score):.2f}"
+
+
 def _format_database_results_buffer(
     *,
     header: str,
@@ -955,15 +970,15 @@ def _format_database_results_buffer(
         for w in warnings:
             lines.append(f"  - {w}")
     has_signals = any(
-        any(r.get(k) is not None for k in ("seed_overlap", "corpus_links", "shared_refs", "corpus_affinity"))
+        any(r.get(k) is not None for k in ("seed_overlap", "corpus_links", "shared_refs", "corpus_affinity", "rrf_score"))
         for r in rows
     )
     if has_signals:
         lines.extend(
             [
                 "",
-                "| Source | State | Year | Cites | Seeds | Links | Refs | Affinity | Abstract | Providers | Venue | Title |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- |",
+                "| Source | State | Year | Cites | Score | Seeds | Links | Refs | Affinity | Abstract | Providers | Venue | Title |",
+                "| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- | --- |",
             ]
         )
     else:
@@ -985,12 +1000,13 @@ def _format_database_results_buffer(
         venue = _md_cell(row.get("venue") or "—", max_len=45)
         title = _md_cell(row.get("title") or "")
         if has_signals:
+            sc_str = _md_cell(_format_rrf_score_compact(row) or "—", max_len=48)
             so = str(row["seed_overlap"]) if row.get("seed_overlap") is not None else "—"
             cl = str(row["corpus_links"]) if row.get("corpus_links") is not None else "—"
             sr = str(row["shared_refs"]) if row.get("shared_refs") is not None else "—"
             aff = f"{float(row['corpus_affinity']):.2f}" if row.get("corpus_affinity") is not None else "—"
             lines.append(
-                f"| {sid_disp} | {st} | {yr} | {ct} | {so} | {cl} | {sr} | {aff} | {has_abs} | {provs} | {venue} | {title} |"
+                f"| {sid_disp} | {st} | {yr} | {ct} | {sc_str} | {so} | {cl} | {sr} | {aff} | {has_abs} | {provs} | {venue} | {title} |"
             )
         else:
             lines.append(f"| {sid_disp} | {st} | {yr} | {ct} | {has_abs} | {provs} | {venue} | {title} |")
@@ -1743,6 +1759,14 @@ class _DatabaseSearchBaseTool(Tool):
                 f"{int(crank.get('negative_pool') or 0)} negative corpus paper(s), "
                 f"{int(crank.get('positive_citation_nodes') or 0)} OpenAlex citation node(s)."
             )
+            w_meta = crank.get("weights") if isinstance(crank.get("weights"), Mapping) else {}
+            if crank.get("rrf_used") and w_meta:
+                lines.append(
+                    f"Score(k={w_meta.get('rrf_k', 10):g}): "
+                    f"{w_meta.get('citation', 1.35):g}*cit + {w_meta.get('coupling', 0.45):g}*coup + "
+                    f"{w_meta.get('lexical', 1.0):g}*lex + {w_meta.get('provider', 0.45):g}*prov "
+                    f"(neg_beta={w_meta.get('neg_beta', 0.35):g}; tune via rerank_weights)"
+                )
 
         if buf_id:
             lines.append(f"Full results table saved in scratch buffer {buf_id}.")
@@ -1759,6 +1783,9 @@ class _DatabaseSearchBaseTool(Tool):
                 yr = r.get("year") if r.get("year") is not None else "n.d."
                 cites = f", {r['citations']} cites" if r.get("citations") is not None else ""
                 sig_bits = ["abs" if r.get("has_abstract") else "no-abs"]
+                sc_str = _format_rrf_score_compact(r)
+                if sc_str:
+                    sig_bits.append(sc_str)
                 if r.get("seed_overlap"):
                     sig_bits.append(f"seeds={r['seed_overlap']}")
                 if r.get("corpus_links"):
@@ -1974,6 +2001,7 @@ class SearchDatabases(_DatabaseSearchBaseTool):
         year_from: int | None = None,
         year_to: int | None = None,
         sort: str = "relevance",
+        rerank_weights: str | None = None,
         snowball_from: list[str] | None = None,
         snowball_direction: str = "both",
         snowball_max_per_seed: int = 25,
@@ -1990,6 +2018,7 @@ class SearchDatabases(_DatabaseSearchBaseTool):
             year_from: Optional earliest publication year filter (inclusive).
             year_to: Optional latest publication year filter (inclusive).
             sort: Ranking order: ``"relevance"`` (default), ``"corpus"`` (RRF rerank using verified/pinned corpus citation overlap + abstract lexical affinity), ``"date"``, or ``"citations"``. Snowball queries rank by seed overlap + corpus signals automatically under ``"relevance"`` or ``"corpus"``.
+            rerank_weights: Optional JSON-encoded object overriding RRF weights when ``sort="corpus"`` (keys: ``citation``, ``coupling``, ``lexical``, ``provider``, ``neg_beta``, ``rrf_k``; e.g. ``'{"coupling": 0, "lexical": 2.0}'`` to favor fresh arXiv preprints over older OpenAlex surveys).
             snowball_from: Optional list of existing ``src_XX`` IDs to expand via OpenAlex citation graph.
             snowball_direction: ``"both"`` (default), ``"backward"`` (references), or ``"forward"`` (citing works).
             snowball_max_per_seed: Max papers per direction per seed during snowballing (1-100, default 25).

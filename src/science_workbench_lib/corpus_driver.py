@@ -1132,6 +1132,7 @@ def _run_cas_mutate(
                 snowball_max_per_seed=sb_max if sb_max is not None else 25,
                 corpus_positives=corpus_positives,
                 corpus_negatives=corpus_negatives,
+                rerank_weights=payload.get("rerank_weights"),
                 contact_email=str(payload.get("contact_email") or ""),
                 http_get=http_get,
                 arxiv_delay_s=arxiv_delay_s,

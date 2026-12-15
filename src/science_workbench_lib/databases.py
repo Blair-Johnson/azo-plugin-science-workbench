@@ -1249,6 +1249,12 @@ def _merge_candidate(base: dict[str, Any], incoming: Mapping[str, Any]) -> None:
                 seen_refs.add(str(rw))
         base["referenced_works"] = existing_refs
 
+    inc_pr = incoming.get("_provider_rank")
+    base_pr = base.get("_provider_rank")
+    if isinstance(inc_pr, int) and inc_pr > 0:
+        if not isinstance(base_pr, int) or base_pr <= 0 or inc_pr < base_pr:
+            base["_provider_rank"] = inc_pr
+
 
 def dedupe_and_merge_candidates(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Conservatively deduplicate candidate records across providers.
@@ -1581,6 +1587,55 @@ def _competition_ranks(ordered_indices: Sequence[int], key_fn: Callable[[int], A
     return ranks
 
 
+DEFAULT_RERANK_WEIGHTS: dict[str, float] = {
+    "citation": 1.35,
+    "coupling": 0.45,
+    "lexical": 1.0,
+    "provider": 0.45,
+    "neg_beta": 0.35,
+    "rrf_k": 10.0,
+}
+
+
+def parse_rerank_weights(raw: Any) -> dict[str, float]:
+    """Validate and merge optional ``rerank_weights`` (dict or JSON object string) with calibrated defaults."""
+    weights = dict(DEFAULT_RERANK_WEIGHTS)
+    if raw is None or raw == "" or raw == {}:
+        return weights
+    parsed = raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return weights
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in rerank_weights: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError("rerank_weights must be a JSON object (e.g. '{\"coupling\": 0, \"lexical\": 2.0}').")
+    unknown = [str(k) for k in parsed if str(k) not in DEFAULT_RERANK_WEIGHTS]
+    if unknown:
+        raise ValueError(
+            f"Unknown rerank_weights key(s): {', '.join(sorted(unknown))}. "
+            f"Allowed keys: {', '.join(DEFAULT_RERANK_WEIGHTS.keys())}."
+        )
+    for k, v in parsed.items():
+        key = str(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise ValueError(f"rerank_weights[{key!r}] must be a finite number (got {v!r}).")
+        val = float(v)
+        if val < 0.0:
+            raise ValueError(f"rerank_weights[{key!r}] must be >= 0 (got {val}).")
+        if key == "neg_beta":
+            if val > 0.95:
+                raise ValueError("rerank_weights['neg_beta'] must be in [0.0, 0.95].")
+        elif key == "rrf_k":
+            if val < 1.0 or val > 200.0:
+                raise ValueError("rerank_weights['rrf_k'] must be in [1.0, 200.0].")
+        weights[key] = val
+    return weights
+
+
 def score_and_rerank_candidates(
     candidates: list[dict[str, Any]],
     *,
@@ -1590,16 +1645,19 @@ def score_and_rerank_candidates(
     has_snowball: bool = False,
     has_queries: bool = True,
     fetch_citation_graph: bool = False,
+    rerank_weights: Mapping[str, Any] | str | None = None,
     contact_email: str = "",
     http_get: HttpGetFn = default_http_get,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute deterministic citation-graph overlap and abstract-rich lexical corpus affinity on candidates."""
+    weights = parse_rerank_weights(rerank_weights)
     if not candidates:
         return candidates, {
             "reranked": False,
             "positive_pool": len(corpus_positives),
             "negative_pool": len(corpus_negatives),
+            "weights": weights,
             "warnings": [],
         }
 
@@ -1679,11 +1737,12 @@ def score_and_rerank_candidates(
         ]
         all_uni = [f[0] for f in pos_feats] + [f[0] for f in neg_feats] + [f[0] for f in cand_feats]
         all_bi = [f[1] for f in pos_feats] + [f[1] for f in neg_feats] + [f[1] for f in cand_feats]
+        neg_beta = weights["neg_beta"]
         uni_centroid, uni_vec_fn = _build_rocchio_centroid(
-            [f[0] for f in pos_feats], [f[0] for f in neg_feats], all_uni
+            [f[0] for f in pos_feats], [f[0] for f in neg_feats], all_uni, beta=neg_beta
         )
         bi_centroid, bi_vec_fn = _build_rocchio_centroid(
-            [f[1] for f in pos_feats], [f[1] for f in neg_feats], all_bi
+            [f[1] for f in pos_feats], [f[1] for f in neg_feats], all_bi, beta=neg_beta
         )
         has_lexical_model = bool(uni_centroid or bi_centroid)
         if has_lexical_model:
@@ -1709,51 +1768,78 @@ def score_and_rerank_candidates(
     if use_rrf:
         n = len(candidates)
         idx_list = list(range(n))
-        rrf_scores: dict[int, float] = {i: 0.45 / (60.0 + i + 1.0) for i in idx_list}
+        rrf_k = float(weights["rrf_k"])
+        w_cit = float(weights["citation"])
+        w_coup = float(weights["coupling"])
+        w_lex = float(weights["lexical"])
+        w_prov = float(weights["provider"])
+
+        # Per-provider rank (OpenAlex #1 ties arXiv #1) using competition ranks; normalized to 1.0 at rank 1.
+        prov_key = lambda i: (
+            int(candidates[i]["_provider_rank"])
+            if isinstance(candidates[i].get("_provider_rank"), int) and candidates[i]["_provider_rank"] > 0
+            else i + 1
+        )
+        prov_ordered = sorted(idx_list, key=lambda i: (prov_key(i), i))
+        prov_ranks = _competition_ranks(prov_ordered, prov_key)
+
+        cit_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
+        coup_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
+        lex_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
+        prov_contrib: dict[int, float] = {
+            i: (w_prov * (rrf_k / (rrf_k + max(0, prov_ranks[i] - 1)))) if w_prov > 0.0 else 0.0
+            for i in idx_list
+        }
 
         if any_citation_signal:
-            # Separate strong direct citation edges (seed_overlap / corpus_links) from passive bibliographic coupling
-            # (shared_refs normalized by sqrt(ref_list_len)) so 200-reference off-topic OpenAlex surveys do not swamp
-            # high-affinity brand-new arXiv preprints that have no OpenAlex reference list yet.
-            has_direct_cit = any(
-                (candidates[i].get("seed_overlap") or 0) > 0 or (candidates[i].get("corpus_links") or 0) > 0
+            raw_direct = [
+                2 * int(candidates[i].get("seed_overlap") or 0) + int(candidates[i].get("corpus_links") or 0)
                 for i in idx_list
-            )
-            if has_direct_cit:
-                direct_key = lambda i: (
-                    -int(candidates[i].get("seed_overlap") or 0),
-                    -int(candidates[i].get("corpus_links") or 0),
-                )
-                direct_ordered = sorted(idx_list, key=lambda i: (*direct_key(i), i))
-                direct_ranks = _competition_ranks(direct_ordered, direct_key)
-                for idx in idx_list:
-                    c = candidates[idx]
-                    if (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0:
-                        rrf_scores[idx] += 1.35 / (60.0 + direct_ranks[idx])
+            ]
+            max_direct = max(raw_direct, default=0)
+            if w_cit > 0.0 and max_direct > 0:
+                denom_d = math.log1p(float(max_direct))
+                for idx, val in zip(idx_list, raw_direct):
+                    if val > 0:
+                        cit_contrib[idx] = w_cit * (math.log1p(float(val)) / denom_d)
 
-            has_coupling = any((candidates[i].get("shared_refs") or 0) >= 2 for i in idx_list)
-            if has_coupling:
-                def _coupling_score(i: int) -> float:
-                    sr = int(candidates[i].get("shared_refs") or 0)
-                    if sr < 2:
-                        return 0.0
+            raw_coup: list[float] = []
+            for i in idx_list:
+                sr = int(candidates[i].get("shared_refs") or 0)
+                if sr < 2:
+                    raw_coup.append(0.0)
+                else:
                     ref_len = max(1, len(candidates[i].get("referenced_works") or ()))
-                    return sr / math.sqrt(float(ref_len))
+                    raw_coup.append(sr / math.sqrt(float(ref_len)))
+            max_coup = max(raw_coup, default=0.0)
+            if w_coup > 0.0 and max_coup > 0.0:
+                for idx, val in zip(idx_list, raw_coup):
+                    if val > 0.0:
+                        coup_contrib[idx] = w_coup * (val / max_coup)
 
-                coup_key = lambda i: -round(_coupling_score(i), 6)
-                coup_ordered = sorted(idx_list, key=lambda i: (coup_key(i), i))
-                coup_ranks = _competition_ranks(coup_ordered, coup_key)
-                for idx in idx_list:
-                    if (candidates[idx].get("shared_refs") or 0) >= 2:
-                        rrf_scores[idx] += 0.45 / (60.0 + coup_ranks[idx])
+        if has_lexical_model and w_lex > 0.0:
+            raw_aff = [float(candidates[i].get("corpus_affinity") or 0.0) for i in idx_list]
+            max_aff = max(raw_aff, default=0.0)
+            if max_aff > 0.0:
+                for idx, val in zip(idx_list, raw_aff):
+                    if val > 0.0:
+                        lex_contrib[idx] = w_lex * (val / max_aff)
 
-        if has_lexical_model:
-            lex_key = lambda i: -float(candidates[i].get("corpus_affinity") or 0.0)
-            lex_ordered = sorted(idx_list, key=lambda i: (lex_key(i), i))
-            lex_ranks = _competition_ranks(lex_ordered, lex_key)
-            for idx in idx_list:
-                if float(candidates[idx].get("corpus_affinity") or 0.0) > 0.0:
-                    rrf_scores[idx] += 1.0 / (60.0 + lex_ranks[idx])
+        rrf_scores: dict[int, float] = {}
+        for idx in idx_list:
+            total = cit_contrib[idx] + coup_contrib[idx] + lex_contrib[idx] + prov_contrib[idx]
+            rrf_scores[idx] = total
+            parts: dict[str, float] = {}
+            for pname, pval in (
+                ("cit", cit_contrib[idx]),
+                ("coup", coup_contrib[idx]),
+                ("lex", lex_contrib[idx]),
+                ("prov", prov_contrib[idx]),
+            ):
+                if pval >= 0.005:
+                    parts[pname] = round(pval, 2)
+            candidates[idx]["rrf_score"] = round(total, 2)
+            candidates[idx]["rrf_parts"] = parts
 
         order = sorted(
             idx_list,
@@ -1782,7 +1868,9 @@ def score_and_rerank_candidates(
 
     return candidates, {
         "reranked": reranked,
+        "rrf_used": bool(use_rrf),
         "sort": clean_sort,
+        "weights": weights,
         "positive_pool": len(pos_feats),
         "negative_pool": len(neg_feats),
         "positive_citation_nodes": len(pos_wids),
@@ -1804,6 +1892,7 @@ def run_database_search(
     snowball_max_per_seed: int = 25,
     corpus_positives: Sequence[Mapping[str, Any]] = (),
     corpus_negatives: Sequence[Mapping[str, Any]] = (),
+    rerank_weights: Mapping[str, Any] | str | None = None,
     contact_email: str = "",
     http_get: HttpGetFn = default_http_get,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
@@ -1813,6 +1902,8 @@ def run_database_search(
     clean_sort = str(sort or "relevance").strip().lower()
     if clean_sort not in {"relevance", "date", "citations", "corpus"}:
         raise ValueError(f"Unsupported sort {sort!r}; expected one of 'relevance', 'date', 'citations', 'corpus'.")
+    # Validate rerank_weights up front before making network calls!
+    parsed_weights = parse_rerank_weights(rerank_weights)
     provider_sort = "relevance" if clean_sort == "corpus" else clean_sort
     raw_sources = _coerce_str_list(sources) if sources else ["openalex", "arxiv"]
     clean_sources: list[str] = []
@@ -1881,6 +1972,8 @@ def run_database_search(
                 )
             else:
                 continue
+            for rank_in_prov, rec in enumerate(recs, 1):
+                rec["_provider_rank"] = rank_in_prov
             raw_hits.extend(recs)
             provider_stats.append({"query": clean_q, **meta})
             warnings.extend(meta.get("warnings") or ())
@@ -1896,6 +1989,8 @@ def run_database_search(
             http_get=http_get,
             timeout=timeout,
         )
+        for rank_in_sb, rec in enumerate(sb_recs, 1):
+            rec["_provider_rank"] = rank_in_sb
         raw_hits.extend(sb_recs)
         provider_stats.append(sb_meta)
         warnings.extend(sb_meta.get("warnings") or ())
@@ -1912,6 +2007,7 @@ def run_database_search(
         has_snowball=bool(seeds_list),
         has_queries=bool(clean_queries),
         fetch_citation_graph=fetch_cit_graph,
+        rerank_weights=parsed_weights,
         contact_email=contact_email,
         http_get=http_get,
         timeout=timeout,
@@ -1934,6 +2030,7 @@ def run_database_search(
 
 __all__ = [
     "DEFAULT_HTTP_TIMEOUT_S",
+    "DEFAULT_RERANK_WEIGHTS",
     "HttpGetFn",
     "classify_corpus_polarity",
     "dedupe_and_merge_candidates",
@@ -1943,6 +2040,7 @@ __all__ = [
     "lookup_doi",
     "normalize_doi",
     "normalize_title_key",
+    "parse_rerank_weights",
     "reconstruct_openalex_abstract",
     "run_database_search",
     "score_and_rerank_candidates",

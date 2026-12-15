@@ -1957,3 +1957,129 @@ def test_review_d8bab5b_duplicate_non_regression_calibration_pilot_and_reload_ba
         (getattr(sess2.state, "features", None) or {}).get("core.startup_interrupts") or ()
     )
     assert any("[Backend reloaded] continue testing" in str(m) for m in saved_ints)
+
+
+def test_rerank_weights_validation_per_provider_rank_and_compact_score_breakdown(tmp_path: Path) -> None:
+    from science_workbench_lib.databases import parse_rerank_weights, score_and_rerank_candidates
+
+    # 1. parse_rerank_weights accepts JSON string and dict, rejects unknown keys / invalid ranges.
+    w = parse_rerank_weights('{"coupling": 0, "lexical": 2.0, "rrf_k": 5}')
+    assert w["coupling"] == 0.0 and w["lexical"] == 2.0 and w["rrf_k"] == 5.0
+    for bad in ('{"bogus": 1}', '{"lexical": -1}', '{"rrf_k": 0}', '{"neg_beta": 1.0}', "{bad json", "[1,2]"):
+        with pytest.raises(ValueError):
+            parse_rerank_weights(bad)
+
+    # 2. Custom rerank_weights cleanly flips an OpenAlex coupling-heavy survey vs a high-lexical arXiv preprint!
+    pos = [
+        {
+            "id": "src_p1",
+            "title": "Evidence-Grounded Literature Review Agents",
+            "abstract": "Multi-agent literature review generation with PRISMA screening and citation verification.",
+            "openalex_id": "W10",
+        }
+    ]
+    cands = [
+        {
+            "title": "Generic Recommender Survey",
+            "abstract": "Systematic literature review of recommender systems and collaborative filtering.",
+            "openalex_id": "W501",
+            "referenced_works": ["W1", "W2", "W3"],
+            "_provider_rank": 1,
+        },
+        {
+            "title": "PRISMA Literature Review Agent",
+            "abstract": "Multi-agent literature review generation with PRISMA screening and citation verification.",
+            "openalex_id": "",
+            "referenced_works": [],
+            "_provider_rank": 1,  # arXiv #1 ties OpenAlex #1!
+        },
+    ]
+
+    def _oa(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        return (
+            200,
+            json.dumps(
+                {"results": [{"id": "https://openalex.org/W10", "referenced_works": ["https://openalex.org/W1", "https://openalex.org/W2", "https://openalex.org/W3"]}]}
+            ).encode("utf-8"),
+            {},
+        )
+
+    # Default (rrf_k=10, lexical=1.0, coupling=0.45) puts high-lexical arXiv preprint #1!
+    scored_def, meta_def = score_and_rerank_candidates(
+        [dict(c) for c in cands],
+        corpus_positives=pos,
+        sort="corpus",
+        fetch_citation_graph=True,
+        http_get=_oa,
+    )
+    assert meta_def["rrf_used"] is True
+    assert scored_def[0]["title"] == "PRISMA Literature Review Agent"
+    assert "rrf_score" in scored_def[0] and "lex" in scored_def[0]["rrf_parts"]
+
+    # Overriding rerank_weights to emphasize coupling=3.0, lexical=0.2 flips the survey to #1!
+    scored_coup, _ = score_and_rerank_candidates(
+        [dict(c) for c in cands],
+        corpus_positives=pos,
+        sort="corpus",
+        fetch_citation_graph=True,
+        rerank_weights='{"coupling": 3.0, "lexical": 0.2}',
+        http_get=_oa,
+    )
+    assert scored_coup[0]["title"] == "Generic Recommender Survey"
+    assert "coup" in scored_coup[0]["rrf_parts"]
+
+    # 3. Tool output prints the 1-line RRF formula legend and compact per-row score breakdown!
+    def _tool_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        if "filter=openalex" in url or "filter=doi" in url:
+            return _oa(url, headers, timeout)
+        if "api.openalex.org/works" in url:
+            return (
+                200,
+                json.dumps(
+                    {
+                        "meta": {"count": 1},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W501",
+                                "display_name": "Generic Recommender Survey",
+                                "publication_year": 2026,
+                                "cited_by_count": 10,
+                                "authorships": [],
+                                "abstract_inverted_index": {"Systematic": [0], "literature": [1], "review": [2], "recommender": [3]},
+                                "referenced_works": ["https://openalex.org/W1", "https://openalex.org/W2", "https://openalex.org/W3"],
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        return 404, b"{}", {}
+
+    sess, sim, _ = _build_test_session(tmp_path, http_get=_tool_http)
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Evidence-Grounded Literature Review Agents",
+            "year": 2026,
+            "abstract": "Multi-agent literature review generation with PRISMA screening and citation verification.",
+            "doi": "10.1234/p1",
+            "pinned": True,
+        },
+        call_id="rp_w",
+    )
+    tc = _run_tool(
+        sim,
+        "search_databases",
+        {
+            "query": "literature review",
+            "sources": ["openalex"],
+            "sort": "corpus",
+            "rerank_weights": '{"coupling": 0.8, "lexical": 1.5, "rrf_k": 10}',
+        },
+        call_id="db_w",
+    )
+    assert not tc.error
+    out = tc.result or ""
+    assert "Score(k=10): 1.35*cit + 0.8*coup + 1.5*lex + 0.45*prov" in out
+    assert "score=" in out and "coup=" in out and "lex=" in out
