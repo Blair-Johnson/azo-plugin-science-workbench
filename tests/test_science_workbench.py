@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -684,6 +685,7 @@ def test_verify_source_dispatch_ingestion_honest_failure_and_recovery(tmp_path: 
         # Restart recovery test: in-flight job on SessionRestored -> ObserveSession -> AdoptSession!
         _run_tool(sim, "register_source", {"title": "Recoverable Paper"}, "t6")
         _run_tool(sim, "verify_source", {"source_id": "src_03"}, "t7")
+        _, spawn_req_3 = _captured_of(captured, SpawnSession)[-1]
         rt = workbench_runtime(sess.state)
         rt.reconciled_key = None
         rt.job_ops.clear()
@@ -695,6 +697,7 @@ def test_verify_source_dispatch_ingestion_honest_failure_and_recovery(tmp_path: 
         assert len(observes) == 1
         obs_op, obs_req = observes[0]
         assert obs_req.include_result is True
+        assert obs_req.result_key == spawn_req_3.result_key
 
         sim.inject(
             IoCompleted(
@@ -716,6 +719,7 @@ def test_verify_source_dispatch_ingestion_honest_failure_and_recovery(tmp_path: 
         adopts = _captured_of(captured, AdoptSession)
         assert len(adopts) == 1
         assert adopts[0][1].instance_id == "inst-live-99"
+        assert adopts[0][1].result_key == spawn_req_3.result_key
     finally:
         drv.close()
         fs_drv.close()
@@ -1239,16 +1243,25 @@ def test_short_source_label_handles_anonymous_parenthetical_and_distinct_worker_
         == "src_02 Smith et al. (2024)"
     )
 
-    # Worker session IDs use distinct short hex suffixes (no colliding "rlm_sciv" prefix).
+    # Worker session IDs use distinct short hex suffixes (no colliding "rlm_sciv" prefix),
+    # and remain distinct even for identical inputs within the same second.
     id1 = _worker_session_id("rlm", parent_sid="sess1", job_id="sciver_001", source_id="src_01")
     id2 = _worker_session_id("rlm", parent_sid="sess1", job_id="sciver_002", source_id="src_02")
+    id1_dup = _worker_session_id("rlm", parent_sid="sess1", job_id="sciver_001", source_id="src_01")
     assert id1.startswith("rlm_") and len(id1) == 12
     assert id1[:8] != id2[:8]
+    assert id1 != id1_dup
 
 
 # ---------------------------------------------------------------------------
 # 11. Job IDs, Buffer-Backed Reader Delivery, reader_log, rlm_status/cancel_rlm, & Batch Bursts
 # ---------------------------------------------------------------------------
+
+
+def _extract_job_id(text: str) -> str:
+    m = re.search(r"job_id=([A-Za-z0-9_]+)", str(text or ""))
+    assert m is not None, f"Expected job_id=... in {text!r}"
+    return m.group(1)
 
 
 def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp_path: Path) -> None:
@@ -1283,46 +1296,53 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
         tc_v = _run_tool(sim, "verify_source", {"source_id": "src_01"}, "v1")
         assert not tc_v.error
         assert "Dispatched verifier for [src_01]" in tc_v.result
-        assert "job_id=sciver_001" in tc_v.result
+        jid_v1 = _extract_job_id(tc_v.result)
+        assert re.fullmatch(r"sciver_001_[0-9a-f]{12}", jid_v1)
         v_op, v_req = _captured_of(captured, SpawnSession)[-1]
+        assert v_req.result_key == jid_v1
 
         tc_a = _run_tool(sim, "ask_source", {"source_id": "src_02", "questions": ["Q1?", "Q2?"]}, "a1")
         assert not tc_a.error
         assert "Dispatched reader for [src_02]" in tc_a.result
-        assert "job_id=sciask_002" in tc_a.result
+        jid_a2 = _extract_job_id(tc_a.result)
+        assert re.fullmatch(r"sciask_002_[0-9a-f]{12}", jid_a2)
         a_op, a_req = _captured_of(captured, SpawnSession)[-1]
+        assert a_req.result_key == jid_a2
 
         assert has_active_child_jobs(sess.state) is True
 
         # rlm_status sees both science workers (by listing AND by job_id OR child_session_id!).
         tc_st = _run_tool(sim, "rlm_status", {"include_completed": False, "refresh": False}, "st1")
         assert not tc_st.error
-        assert "sciver_001" in tc_st.result
-        assert "sciask_002" in tc_st.result
+        assert jid_v1 in tc_st.result
+        assert jid_a2 in tc_st.result
         assert "source=science-workbench" in tc_st.result
 
         tc_st_child = _run_tool(sim, "rlm_status", {"job_id": v_req.session_id, "refresh": False}, "st2")
         assert not tc_st_child.error
-        assert "sciver_001" in tc_st_child.result
+        assert jid_v1 in tc_st_child.result
 
         # 2. cancel_rlm cancels an active science worker cleanly.
         tc_v3 = _run_tool(sim, "verify_source", {"source_id": "src_03"}, "v3")
-        assert "job_id=sciver_003" in tc_v3.result
-        tc_cancel = _run_tool(sim, "cancel_rlm", {"job_id": "sciver_003", "reason": "no longer needed"}, "c3")
+        jid_v3 = _extract_job_id(tc_v3.result)
+        assert jid_v3.startswith("sciver_003_")
+        _, v3_req = _captured_of(captured, SpawnSession)[-1]
+        tc_cancel = _run_tool(sim, "cancel_rlm", {"job_id": jid_v3, "reason": "no longer needed"}, "c3")
         assert not tc_cancel.error
-        assert "sciver_003" in tc_cancel.result
+        assert jid_v3 in tc_cancel.result
         assert len(stop_ops) == 1
         stop_op_id, stop_req = stop_ops[-1]
-        assert stop_req.result_key == "sciver_003"
+        assert stop_req.result_key == v3_req.result_key == jid_v3
         sim.inject(IoCompleted(op_id=stop_op_id, value=SessionStopResult(status="stopped")))
         sim.run_until_idle()
-        assert workbench_state(sess.state).active_jobs["sciver_003"]["status"] == "cancelled"
+        assert workbench_state(sess.state).active_jobs[jid_v3]["status"] == "cancelled"
         assert workbench_state(sess.state).sources["src_03"]["verification_status"] == "unverified"
 
         # 3. Complete verifier (with 1,200-char single-line Evidence) + large reader (12,000 chars)
         #    + short reader (120 chars) ALL in a single batch while active_llm is busy!
         tc_a4 = _run_tool(sim, "ask_source", {"source_id": "src_04", "questions": ["Short Q?"]}, "a4")
-        assert "job_id=sciask_004" in tc_a4.result
+        jid_a4 = _extract_job_id(tc_a4.result)
+        assert jid_a4.startswith("sciask_004_")
         a4_op, _ = _captured_of(captured, SpawnSession)[-1]
 
         # Seed an assistant entry and hold delivery with active_llm so all 3 batch together.
@@ -1385,9 +1405,9 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
 
         delivered = sess.state.entries[-1].messages[0]["content"]
         # All 3 completion headers + job IDs survived intact!
-        assert "job=sciver_001" in delivered
-        assert "job=sciask_002" in delivered
-        assert "job=sciask_004" in delivered
+        assert f"job={jid_v1}" in delivered
+        assert f"job={jid_a2}" in delivered
+        assert f"job={jid_a4}" in delivered
         # 1,200-char single-line Evidence was NOT cut in the middle!
         assert long_evidence in delivered
         # Medium-large reader spilled cleanly to a buffer with NO redundant Preview and NO truncation!
@@ -1396,8 +1416,8 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
         # Short reader BOTH stored in a buffer AND shown inline!
         assert "42 Hz (Section 2)" in delivered
 
-        buf2 = workbench_state(sess.state).active_jobs["sciask_002"].get("answer_buffer_id", "")
-        buf4 = workbench_state(sess.state).active_jobs["sciask_004"].get("answer_buffer_id", "")
+        buf2 = workbench_state(sess.state).active_jobs[jid_a2].get("answer_buffer_id", "")
+        buf4 = workbench_state(sess.state).active_jobs[jid_a4].get("answer_buffer_id", "")
         assert buf2 and buf2 in delivered
         assert buf4 and buf4 in delivered
         assert _read_buf(sess, buf2) == medium_huge_answers
@@ -1407,7 +1427,7 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
         tc_gs = _run_tool(sim, "get_source", {"source_id": "src_02"}, "gs2")
         assert not tc_gs.error
         assert "recent_reader_log:" in tc_gs.result
-        assert "sciask_002" in tc_gs.result
+        assert jid_a2 in tc_gs.result
         assert f"buffer={buf2}" in tc_gs.result
 
         # 5. All science workers terminal -> idle_policy reports False.
@@ -1444,8 +1464,9 @@ def test_science_cancel_edge_cases_and_large_corpus_chunked_ws_delivery(tmp_path
             )
 
         # Case A (Finding #1): StopSession returns status="result_ready" with completed result -> MUST complete!
-        _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q?"]}, "ea1")
-        _run_tool(sim, "cancel_rlm", {"job_id": "sciask_001", "reason": "stop"}, "ec1")
+        tc_ea1 = _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q?"]}, "ea1")
+        jid_ea1 = _extract_job_id(tc_ea1.result)
+        _run_tool(sim, "cancel_rlm", {"job_id": jid_ea1, "reason": "stop"}, "ec1")
         stop_op1, _ = stop_ops[-1]
         sim.inject(
             IoCompleted(
@@ -1457,27 +1478,29 @@ def test_science_cancel_edge_cases_and_large_corpus_chunked_ws_delivery(tmp_path
             )
         )
         sim.run_until_idle()
-        assert workbench_state(sess.state).active_jobs["sciask_001"]["status"] == "completed"
+        assert workbench_state(sess.state).active_jobs[jid_ea1]["status"] == "completed"
         assert any("Finished just in time." in m for m in _all_interrupt_texts(sess))
 
         # Case B (Finding #1 + #5): StopSession returns not_cancelled / IoFailed -> reverts to running!
-        _run_tool(sim, "verify_source", {"source_id": "src_02"}, "ev2")
-        _run_tool(sim, "cancel_rlm", {"job_id": "sciver_002", "reason": "try stop"}, "ec2")
+        tc_ev2 = _run_tool(sim, "verify_source", {"source_id": "src_02"}, "ev2")
+        jid_ev2 = _extract_job_id(tc_ev2.result)
+        _run_tool(sim, "cancel_rlm", {"job_id": jid_ev2, "reason": "try stop"}, "ec2")
         # While cancelling, duplicate verify_source MUST be rejected (Finding #5).
         tc_dup = _run_tool(sim, "verify_source", {"source_id": "src_02"}, "ev2_dup")
         assert "ERROR:" in tc_dup.result
         stop_op2, _ = stop_ops[-1]
         sim.inject(IoCompleted(op_id=stop_op2, value=SessionStopResult(status="not_cancelled", note="busy")))
         sim.run_until_idle()
-        assert workbench_state(sess.state).active_jobs["sciver_002"]["status"] == "running"
+        assert workbench_state(sess.state).active_jobs[jid_ev2]["status"] == "running"
 
         # Case C (Finding #3): Watched spawn op fails while status=="cancelling" -> cancels cleanly (restores prior_status)!
-        _run_tool(sim, "verify_source", {"source_id": "src_03"}, "ev3")
+        tc_ev3 = _run_tool(sim, "verify_source", {"source_id": "src_03"}, "ev3")
+        jid_ev3 = _extract_job_id(tc_ev3.result)
         v3_op, _ = _captured_of(captured, SpawnSession)[-1]
-        _run_tool(sim, "cancel_rlm", {"job_id": "sciver_003", "reason": "user abort"}, "ec3")
+        _run_tool(sim, "cancel_rlm", {"job_id": jid_ev3, "reason": "user abort"}, "ec3")
         sim.inject(IoFailed(op_id=v3_op, error="terminated by signal"))
         sim.run_until_idle()
-        assert workbench_state(sess.state).active_jobs["sciver_003"]["status"] == "cancelled"
+        assert workbench_state(sess.state).active_jobs[jid_ev3]["status"] == "cancelled"
         assert workbench_state(sess.state).sources["src_03"]["verification_status"] == "unverified"
 
         # Case D (Structural state-chunking-v1): Even a >1.5 MiB untruncated panel (120 verbose
@@ -2370,12 +2393,14 @@ def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path
         assert "Dispatched verifier" in tc_v2.result
         assert "Queued verifier" in tc_v3.result and "position #1" in tc_v3.result
         assert "Queued verifier" in tc_v4.result and "position #2" in tc_v4.result
+        jid_a3 = _extract_job_id(tc_v3.result)
+        jid_a4 = _extract_job_id(tc_v4.result)
         assert len(_captured_of(cap_a, SpawnSession)) == 2
 
         # Queued verifiers show up in rlm_status as waiting!
         tc_st = _run_tool(sim_a, "rlm_status", {"include_completed": False, "refresh": False}, "st_a")
         assert not tc_st.error
-        assert "sciver_003" in tc_st.result and "waiting" in tc_st.result
+        assert jid_a3 in tc_st.result and "waiting" in tc_st.result
 
         # Child RLM in Tree A shares the EXACT SAME cap & dedup pool!
         child_a, child_sim_a, child_drv, cap_child_a = _build_rlm_bridge_session(
@@ -2405,14 +2430,20 @@ def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path
         assert "Dispatched verifier" in tc_b1.result
         assert "Dispatched verifier" in tc_b2.result
         assert "Queued verifier" in tc_b3.result and "position #1" in tc_b3.result
+        jid_b3 = _extract_job_id(tc_b3.result)
         assert len(_captured_of(cap_b, SpawnSession)) == 2
 
-        # Cancel queued sciver_004 in Tree A before it spawns
-        tc_cancel_q = _run_tool(sim_a, "cancel_rlm", {"job_id": "sciver_004", "reason": "not needed"}, "can4")
-        assert not tc_cancel_q.error and "Cancelled queued" in tc_cancel_q.result
-        assert workbench_state(sess_a.state).active_jobs["sciver_004"]["status"] == "cancelled"
+        # Tree A and Tree B run in the same project -> their result_keys MUST NOT collide!
+        keys_a = {req.result_key for _, req in _captured_of(cap_a, SpawnSession)}
+        keys_b = {req.result_key for _, req in _captured_of(cap_b, SpawnSession)}
+        assert keys_a.isdisjoint(keys_b)
 
-        # Complete sciver_001 in Tree A -> queued sciver_003 automatically dequeues and spawns!
+        # Cancel queued verifier #4 in Tree A before it spawns
+        tc_cancel_q = _run_tool(sim_a, "cancel_rlm", {"job_id": jid_a4, "reason": "not needed"}, "can4")
+        assert not tc_cancel_q.error and "Cancelled queued" in tc_cancel_q.result
+        assert workbench_state(sess_a.state).active_jobs[jid_a4]["status"] == "cancelled"
+
+        # Complete verifier #1 in Tree A -> queued verifier #3 automatically dequeues and spawns!
         op_a1, _ = _captured_of(cap_a, SpawnSession)[0]
         sim_a.inject(
             IoCompleted(
@@ -2435,9 +2466,10 @@ def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path
         )
         sim_a.run_until_idle()
         assert len(_captured_of(cap_a, SpawnSession)) == 3
-        assert workbench_state(sess_a.state).active_jobs["sciver_003"]["status"] == "spawning"
+        assert _captured_of(cap_a, SpawnSession)[2][1].result_key == jid_a3
+        assert workbench_state(sess_a.state).active_jobs[jid_a3]["status"] == "spawning"
 
-        # Also complete sciver_002 in Tree A and fire child_a's drain timer -> child_a claims the freed slot for src_05!
+        # Also complete verifier #2 in Tree A and fire child_a's drain timer -> child_a claims the freed slot for src_05!
         op_a2, _ = _captured_of(cap_a, SpawnSession)[1]
         sim_a.inject(
             IoCompleted(
@@ -2500,7 +2532,7 @@ def test_tree_scoped_verifier_concurrency_cap_queue_and_isolation(tmp_path: Path
         # Tree B's queued src_03 automatically launched when cap increased 2 -> 4 via /config!
         assert workbench_config(sess_b.state).limits.max_concurrent_verifiers == 4
         assert len(_captured_of(cap_b, SpawnSession)) == 3
-        assert workbench_state(sess_b.state).active_jobs["sciver_003"]["status"] == "spawning"
+        assert workbench_state(sess_b.state).active_jobs[jid_b3]["status"] == "spawning"
     finally:
         drv_a.close()
         fs_a.close()
@@ -2741,3 +2773,186 @@ def test_legacy_pre_cas_corpus_and_session_migration(tmp_path: Path) -> None:
             fresh_drv.close()
         if fresh_fs is not None:
             fresh_fs.close()
+
+
+def test_worker_result_keys_never_collide_across_sessions_legacy_records_rewinds_or_resumes(tmp_path: Path) -> None:
+    """Verify verify_source and ask_source publish cleanly to a shared project RecordStoreSessionResultStore."""
+    from agent_zoo.drivers.sessions.result_store import RecordStoreSessionResultStore
+    from agent_zoo.events import (
+        ExternalSessionExited,
+        ObserveSession,
+        PublishSessionData,
+        SessionObservation,
+        SessionStopResult,
+        StopSession,
+    )
+    from science_workbench_lib.state import SCIENCE_WORKBENCH_DURABLE_SPEC
+
+    coord_root = tmp_path / "coordination"
+    result_store = RecordStoreSessionResultStore(coord_root)
+
+    # Pre-populate legacy bare keys (simulating an older science session in the same project, e.g. --project farscape)
+    for legacy_key, legacy_inst in (
+        ("sciver_001", "legacy-inst-ver-1"),
+        ("sciver_002", "legacy-inst-ver-2"),
+        ("sciask_001", "legacy-inst-ask-1"),
+        ("sciask_002", "legacy-inst-ask-2"),
+    ):
+        result_store.publish_data(
+            PublishSessionData(
+                session_id=f"rlm_{legacy_key}",
+                instance_id=legacy_inst,
+                result_key=legacy_key,
+                final=True,
+                summary=f"Legacy result for {legacy_key}",
+                outputs={"verification_report": "{}"},
+            )
+        )
+
+    state_root = tmp_path / "state"
+    sess1, sim1, _fe1, drv1, fs1, cap1 = _build_session(
+        tmp_path, session_id="farscape-sess-1", project_name="farscape", state_root=state_root
+    )
+    sess2, sim2, _fe2, drv2, fs2, cap2 = _build_session(
+        tmp_path, session_id="farscape-sess-2", project_name="farscape", state_root=state_root
+    )
+    obs_reqs: list[ObserveSession] = []
+    stop_reqs: list[StopSession] = []
+    sim1.register_handler(
+        ObserveSession,
+        lambda op_id, req, _sim: (
+            obs_reqs.append(req),
+            SessionObservation(session_id=req.session_id, instance_id=req.instance_id, result_key=req.result_key, alive=True),
+        )[1],
+    )
+    sim1.register_handler(StopSession, lambda op_id, req, _sim: (stop_reqs.append(req), SessionStopResult(status="stopped"))[1])
+
+    try:
+        sim1.inject(SessionReady(session_id="farscape-sess-1"))
+        sim1.run_until_idle()
+        sim2.inject(SessionReady(session_id="farscape-sess-2"))
+        sim2.run_until_idle()
+
+        for sim in (sim1, sim2):
+            _run_tool(sim, "register_source", {"title": "Deep Research Agents", "year": 2026}, "r1")
+            _run_tool(sim, "set_source_text", {"source_id": "src_01", "kind": "fulltext", "text": "Full text body.\n"}, "ft1")
+
+        # Both sessions run verify_source + ask_source in the SAME project -> zero result_key collisions!
+        tc_v1 = _run_tool(sim1, "verify_source", {"source_id": "src_01"}, "v1")
+        tc_a1 = _run_tool(sim1, "ask_source", {"source_id": "src_01", "questions": ["Q1?"]}, "a1")
+        tc_v2 = _run_tool(sim2, "verify_source", {"source_id": "src_01"}, "v2")
+        tc_a2 = _run_tool(sim2, "ask_source", {"source_id": "src_01", "questions": ["Q2?"]}, "a2")
+        assert not tc_v1.error and not tc_a1.error and not tc_v2.error and not tc_a2.error
+
+        spawns = [req for _, req in (*_captured_of(cap1, SpawnSession), *_captured_of(cap2, SpawnSession))]
+        assert len(spawns) == 4
+        rkeys = [req.result_key for req in spawns]
+        assert len(set(rkeys)) == 4
+        for rk in rkeys:
+            assert rk not in {"sciver_001", "sciver_002", "sciask_001", "sciask_002"}
+
+        # rlm_status(refresh=True) observes using the EXACT spawned result_key (never bare sciver_001!)
+        jid_v1 = _extract_job_id(tc_v1.result)
+        jid_a1 = _extract_job_id(tc_a1.result)
+        tc_stv = _run_tool(sim1, "rlm_status", {"job_id": jid_v1, "refresh": True}, "st_refresh_v")
+        tc_sta = _run_tool(sim1, "rlm_status", {"job_id": jid_a1, "refresh": True}, "st_refresh_a")
+        assert not tc_stv.error and not tc_sta.error
+        assert {r.result_key for r in obs_reqs} == {jid_v1, jid_a1}
+
+        # Concurrent ask_source(..., resume_last=True) while prior reader is still active MUST fall back to fresh!
+        durable1 = workbench_state(sess1.state)
+        durable1.sources["src_01"]["last_reader_session_id"] = spawns[1].session_id
+        durable1.sources["src_01"]["last_reader_text_sha256"] = durable1.active_jobs[jid_a1]["text_sha256"]
+        durable1.sources["src_01"]["last_reader_buffer"] = "fulltext"
+        tc_a_busy = _run_tool(
+            sim1,
+            "ask_source",
+            {"source_id": "src_01", "questions": ["Concurrent Q?"], "resume_last": True},
+            "a_busy",
+        )
+        assert not tc_a_busy.error
+        assert "currently busy; started fresh session" in tc_a_busy.result
+        _, busy_req = _captured_of(cap1, SpawnSession)[-1]
+        assert busy_req.session_id != spawns[1].session_id
+        assert busy_req.result_key not in set(rkeys)
+
+        # Simulate every spawned worker publishing its final result to the shared project result_store:
+        # none may raise "session result ... already published by instance ...".
+        for idx, req in enumerate(spawns, 1):
+            published = result_store.publish_data(
+                PublishSessionData(
+                    session_id=req.session_id,
+                    instance_id=f"new-inst-{idx}",
+                    result_key=req.result_key,
+                    final=True,
+                    summary=f"Completed {req.result_key}",
+                    outputs={"verification_report": "{}"} if "sciver" in req.result_key else {"answers": "ok"},
+                )
+            )
+            assert published["instance_id"] == f"new-inst-{idx}"
+            assert result_store.load_result(req.result_key)["instance_id"] == f"new-inst-{idx}"
+
+        # ExternalSessionExited completes a suffixed ask_source job cleanly via its result_key!
+        sim1.inject(
+            ExternalSessionExited(
+                session_id=spawns[1].session_id,
+                instance_id="new-inst-2",
+                result_key=jid_a1,
+                returncode=0,
+                result={"summary": "Reader finished via ExternalSessionExited", "outputs": {"answers": "External answer."}},
+            )
+        )
+        sim1.run_until_idle()
+        assert durable1.active_jobs[jid_a1]["status"] == "completed"
+
+        # Simulate checkpoint/revision rollback resetting durable.next_job_num back to 1 in sess1 +
+        # ask_source(resume_last=True) after prior reader completed: new result_key MUST still be unique!
+        durable1.next_job_num = 1
+        tc_a_resume = _run_tool(
+            sim1,
+            "ask_source",
+            {"source_id": "src_01", "questions": ["Follow-up Q?"], "resume_last": True},
+            "a_res",
+        )
+        assert not tc_a_resume.error
+        _, resume_req = _captured_of(cap1, SpawnSession)[-1]
+        assert resume_req.session_id == spawns[1].session_id
+        assert resume_req.result_key not in set(rkeys)
+        assert resume_req.result_key != "sciask_001"
+        res_pub = result_store.publish_data(
+            PublishSessionData(
+                session_id=resume_req.session_id,
+                instance_id="resume-inst-99",
+                result_key=resume_req.result_key,
+                final=True,
+                summary="Follow-up done",
+                outputs={"answers": "follow-up ok"},
+            )
+        )
+        assert res_pub["instance_id"] == "resume-inst-99"
+
+        # Forking science durable state MUST clear parent's active_jobs while preserving corpus sources!
+        assert callable(SCIENCE_WORKBENCH_DURABLE_SPEC.on_fork)
+        forked_durable = SCIENCE_WORKBENCH_DURABLE_SPEC.on_fork(durable1)
+        assert forked_durable.active_jobs == {}
+        assert "src_01" in forked_durable.sources
+        assert durable1.active_jobs  # original parent's active_jobs untouched
+
+        # Legacy checkpoint job with bare job_id="sciver_001" still cancels cleanly without migration errors.
+        durable1.active_jobs["sciver_001"] = {
+            "job_id": "sciver_001",
+            "job_type": "verify",
+            "source_id": "src_01",
+            "prior_status": "unverified",
+            "child_session_id": "rlm_legacy01",
+            "instance_id": "inst_legacy01",
+            "status": "running",
+        }
+        tc_legacy_cancel = _run_tool(sim1, "cancel_rlm", {"job_id": "sciver_001", "reason": "legacy stop"}, "c_leg")
+        assert not tc_legacy_cancel.error
+        assert any(r.result_key == "sciver_001" for r in stop_reqs)
+    finally:
+        drv1.close()
+        fs1.close()
+        drv2.close()
+        fs2.close()

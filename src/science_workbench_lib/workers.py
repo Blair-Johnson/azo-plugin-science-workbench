@@ -22,6 +22,7 @@ from collections.abc import Mapping, Sequence
 import json
 import re
 from typing import Any
+import uuid
 
 from agent_utils.core.events import (
     Event,
@@ -230,7 +231,7 @@ def _short_source_label(src: Mapping[str, Any]) -> str:
 
 def _worker_session_id(prefix: str, *, parent_sid: str, job_id: str, source_id: str) -> str:
     """Build a compact, globally distinct session ID (avoids truncated-prefix collisions in /attach)."""
-    digest = sha256_text(f"{parent_sid}:{job_id}:{source_id}:{utc_now_iso()}")[:8]
+    digest = sha256_text(f"{parent_sid}:{job_id}:{source_id}:{utc_now_iso()}:{uuid.uuid4().hex}")[:8]
     return f"{prefix}_{digest}"
 
 
@@ -562,14 +563,23 @@ def _complete_worker_tc(
 
 
 def _allocate_tree_job_id(state: State, prefix: str) -> str:
+    """Allocate a project-unique worker ``job_id`` (also used as ``SpawnSession.result_key``).
+
+    ``agent-zoo``'s ``RecordStoreSessionResultStore`` persists results per project
+    across all sessions, so bare sequential IDs (``sciver_001``, ``sciask_001``)
+    collide across sessions, forks, rewinds, and resumed readers in the same project.
+    """
     durable = workbench_state(state)
     base = allocate_job_id(durable, prefix)
-    parent_sid = str(session_state(state).session_id or "").strip()
-    root_sid = effective_root_session_id(state)
-    if parent_sid and root_sid and parent_sid != root_sid:
-        tag = sha256_text(parent_sid)[:4]
-        return f"{prefix}_{tag}_{base.split('_')[-1]}"
-    return base
+    smeta = session_state(state)
+    parent_sid = str(smeta.session_id or "").strip()
+    parent_inst = str(smeta.instance_id or "").strip()
+    while True:
+        nonce = uuid.uuid4().hex
+        suffix = sha256_text(f"{parent_sid}:{parent_inst}:{base}:{nonce}")[:12]
+        candidate = f"{base}_{suffix}"
+        if candidate not in durable.active_jobs:
+            return candidate
 
 
 def _arm_verifier_drain_timer(state: State, *, needed: bool) -> None:
@@ -906,7 +916,15 @@ def launch_ask_source(
         last_sha = str(src.get("last_reader_text_sha256") or "").strip()
         last_buf = str(src.get("last_reader_buffer") or "").strip()
         if last_sid and last_sha == text_sha and last_buf == buffer_kind:
-            resume_sid = last_sid
+            busy_resume = any(
+                j.get("child_session_id") == last_sid
+                and j.get("status") in {"queued", "spawning", "running", "cancelling"}
+                for j in durable.active_jobs.values()
+            )
+            if busy_resume:
+                resumed_note = " (prior reader session is currently busy; started fresh session)"
+            else:
+                resume_sid = last_sid
         elif last_sid and last_sha != text_sha:
             resumed_note = " (source text changed since last reader session; started fresh session)"
         else:
@@ -2374,8 +2392,8 @@ class ScienceJobHandler:
                 jid = str(item.get("job_id") or "")
                 sid = str(item.get("source_id") or "")
                 job = durable.active_jobs.get(jid)
-                if job is None:
-                    # Job was cancelled locally before claim returned; release slot immediately.
+                if job is None or job.get("status") != "queued":
+                    # Job was already cancelled or no longer queued locally; release slot immediately.
                     _release_verifier_slot(state, jid)
                     continue
                 if item.get("missing_source"):

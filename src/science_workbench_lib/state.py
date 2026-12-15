@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -199,11 +200,18 @@ class ScienceWorkbenchState:
     opened_seq: int = 0
 
 
+def _fork_science_workbench_state(durable: ScienceWorkbenchState) -> ScienceWorkbenchState:
+    """Copy durable corpus state on fork while clearing parent-owned live/queued worker jobs."""
+    copied = copy.deepcopy(durable)
+    copied.active_jobs = {}
+    return copied
+
+
 SCIENCE_WORKBENCH_DURABLE_SPEC = DurableSpec(
     name=DURABLE_KEY,
     cls=ScienceWorkbenchState,
     version=1,
-    on_fork="copy",
+    on_fork=_fork_science_workbench_state,
 )
 
 
