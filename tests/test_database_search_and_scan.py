@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agent_utils.core.events import IoCompleted, IoFailed, RunToolCall
+from agent_utils.core.events import IoCompleted, IoFailed, IoInterrupted, RunToolCall
 from agent_utils.core.session import Session
 from agent_utils.core.state import ToolCall
 from agent_utils.runtime.drivers.fs import FsDriver
@@ -19,7 +19,7 @@ from agent_utils.runtime.simulation import SimPending, SimulationRuntime
 
 from agent_zoo.config.loader import load_layered_config
 from agent_zoo.core.feature_state import session_state
-from agent_zoo.events import LLMChat, SessionReady
+from agent_zoo.events import LLMChat, SessionReady, ShutdownRequested
 from agent_zoo.pipelines import build_default_builder
 from agent_zoo.testing import assert_pipeline_sans_io
 from agent_zoo.testing.fakes import FakeFrontend
@@ -28,7 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from science_workbench import ScienceCorpusDriver, science_workbench_feature  # noqa: E402
+from science_workbench import ScienceCorpusDriver, ScienceHttpDriver, science_workbench_feature  # noqa: E402
 from science_workbench_lib.config import (  # noqa: E402
     ScienceDatabasesConfig,
     ScienceLimitsConfig,
@@ -37,10 +37,15 @@ from science_workbench_lib.config import (  # noqa: E402
     materialize_and_load_config,
     save_config,
 )
+from science_workbench_lib.corpus_driver import CorpusCasMutateRequest  # noqa: E402
 from science_workbench_lib.databases import (  # noqa: E402
+    _SafeRedirectHandler,
+    _build_arxiv_search_query,
+    _read_bounded,
     dedupe_and_merge_candidates,
     lookup_doi,
     reconstruct_openalex_abstract,
+    run_database_search,
     search_arxiv,
     search_openalex,
     snowball_openalex,
@@ -49,6 +54,8 @@ from science_workbench_lib.databases import (  # noqa: E402
 )
 from science_workbench_lib.scanner import (  # noqa: E402
     ScanAbstracts,
+    _resolve_scanner_model_key,
+    _validate_parsed_scan_output,
     normalize_scan_schema,
 )
 from science_workbench_lib.settings import science_settings  # noqa: E402
@@ -304,11 +311,13 @@ def _build_test_session(
     sim = SimulationRuntime(sess)
     FakeFrontend(session_id="sess-db-scan-test", validate_wire=True).register(sim)
 
-    corpus_driver = ScienceCorpusDriver(
+    corpus_driver = ScienceCorpusDriver()
+    http_driver = ScienceHttpDriver(
         http_get=http_get if http_get is not None else _make_fake_http([]),
         arxiv_delay_s=0.0,
     )
     corpus_driver.register_sim(sim)
+    http_driver.register_sim(sim)
     FsDriver().register_sim(sim)
 
     if llm_handler is not None:
@@ -462,8 +471,32 @@ def test_search_databases_ingests_unverified_and_supports_snowballing(
         assert "harvest_1" in src["tags"]
         assert rt.ref_texts[ref_abstract_buffer_id(sid)]
 
-    # Mark src_01 as verified and re-run search_databases: must NOT downgrade src_01!
-    durable.sources["src_01"]["verification_status"] = "verified"
+    # Commit src_01 as verified in CAS, re-run search_databases returning src_01, and assert verified is preserved!
+    sess.state.io.submit(
+        CorpusCasMutateRequest(
+            state_root=str(tmp_path / "state_root"),
+            project_name="proj-scan",
+            corpus_key=durable.corpus_key,
+            op="panel_mutation",
+            payload={"action": "cycle_status", "target_ids": ["src_01"]},
+        )
+    )
+    sim.run_until_idle()
+    tc_reingest = _run_tool(
+        sim,
+        "search_databases",
+        {
+            "query": "exhaustive agentic search",
+            "sources": ["openalex"],
+            "tags": ["second_pass"],
+        },
+        call_id="tc_reingest",
+    )
+    assert not tc_reingest.error
+    assert "+0 new unverified source(s)" in (tc_reingest.result or "")
+    assert durable.sources["src_01"]["verification_status"] == "verified"
+    assert "second_pass" in durable.sources["src_01"]["tags"]
+
     tc2 = _run_tool(
         sim,
         "search_databases",
@@ -477,6 +510,7 @@ def test_search_databases_ingests_unverified_and_supports_snowballing(
     assert not tc2.error
     assert "+2 new unverified source(s)" in (tc2.result or "")
     assert len(durable.sources) == 4
+    assert durable.sources["src_01"]["verification_status"] == "verified"
 
 
 def test_search_doi_tool_crossref_and_datacite(tmp_path: Path) -> None:
@@ -723,3 +757,235 @@ def test_config_and_settings_exclude_api_key_and_expose_scanner_profile(tmp_path
     assert "science_workbench.limits.max_concurrent_scanners" in setting_keys
     assert "science_workbench.limits.max_scan_sources" in setting_keys
     assert not any("api_key" in k for k in setting_keys)
+
+
+# ---------------------------------------------------------------------------
+# Hardening regression tests (C1, C2, M1, M4, M5, M6, M7, m1, m3, m5)
+# ---------------------------------------------------------------------------
+
+
+def test_c2_redirect_strips_authorization_and_read_bounded_and_xml_entity_guard() -> None:
+    import io
+    import urllib.request
+
+    handler = _SafeRedirectHandler()
+    orig_req = urllib.request.Request(
+        "https://api.openalex.org/works",
+        headers={"Authorization": "Bearer super-secret", "User-Agent": "test"},
+    )
+    # Cross-origin redirect MUST strip Authorization.
+    redir_cross = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://evil.example.com/steal")
+    assert redir_cross is not None
+    assert not any(k.lower() == "authorization" for k in redir_cross.headers)
+    assert not any(k.lower() == "authorization" for k in redir_cross.unredirected_hdrs)
+
+    # Same-origin redirect keeps Authorization.
+    redir_same = handler.redirect_request(orig_req, None, 302, "Found", {}, "https://api.openalex.org/works?page=2")
+    assert redir_same is not None
+    assert any(k.lower() == "authorization" for k in (*redir_same.headers, *redir_same.unredirected_hdrs))
+
+    # Oversized body rejected by _read_bounded.
+    with pytest.raises(ValueError, match="safety limit"):
+        _read_bounded(io.BytesIO(b"x" * 20), max_bytes=10)
+
+    # arXiv XML DOCTYPE / ENTITY rejected cleanly as warning.
+    def _evil_xml(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        return 200, b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe "boom">]><feed/>', {}
+
+    recs, meta = search_arxiv("test", http_get=_evil_xml)
+    assert recs == []
+    assert any("DOCTYPE/ENTITY" in w for w in meta["warnings"])
+
+
+def test_m1_partial_provider_transport_error_preserves_other_hits_and_datacite_fallback() -> None:
+    def _flaky_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        if "export.arxiv.org" in url:
+            raise TimeoutError("arXiv timed out")
+        if "api.crossref.org" in url:
+            raise TimeoutError("Crossref timed out")
+        return _make_fake_http([])(url, headers, timeout)
+
+    merged, meta = run_database_search(
+        queries=["exhaustive search"],
+        sources=["openalex", "arxiv"],
+        http_get=_flaky_http,
+        arxiv_delay_s=0.0,
+    )
+    # OpenAlex hits preserved despite arXiv timeout!
+    assert len(merged) == 2
+    assert any("arXiv request error" in w for w in meta["warnings"])
+
+    # Crossref timeout still falls back to DataCite!
+    rec, doi_meta = lookup_doi("10.48550/arXiv.2611.41869", http_get=_flaky_http)
+    assert rec is not None
+    assert doi_meta["provider"] == "datacite"
+
+
+def test_m7_non_ascii_titles_and_freeform_notes_arxiv_do_not_false_merge(tmp_path: Path) -> None:
+    assert not titles_match_conservatively("α-divergence in RL", "β-divergence in RL")
+    assert not titles_match_conservatively("λ-Calculus Semantics", "π-Calculus Semantics")
+    assert titles_match_conservatively("α-divergence in RL", "α—divergence in RL")
+
+    calls: list[tuple[str, dict[str, str]]] = []
+    sess, sim, _ = _build_test_session(tmp_path, http_get=_make_fake_http(calls))
+    # User registers an unrelated paper whose free-form notes mention MExAS's arXiv ID.
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "My Unrelated Paper",
+            "year": 2026,
+            "notes": "Compare against arXiv:2611.41869 in Section 5.",
+        },
+        call_id="r_note",
+    )
+    tc = _run_tool(sim, "search_doi", {"doi": "10.48550/arXiv.2611.41869"}, call_id="d_mexas")
+    assert not tc.error
+    assert "+1 new unverified source(s)" in (tc.result or "")
+    assert len(workbench_state(sess.state).sources) == 2
+
+
+def test_m4_strict_recursive_schema_and_rejects_string_false_match(tmp_path: Path) -> None:
+    schema = normalize_scan_schema(
+        {
+            "relevant": "bool",
+            "confidence": "int?",
+            "tier": [1, 2, 3],
+            "claims": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                },
+            },
+        }
+    )
+    assert schema["properties"]["claims"]["items"]["additionalProperties"] is False
+    assert schema["properties"]["claims"]["items"]["required"] == ["text"]
+    assert schema["properties"]["tier"] == {"type": "integer", "enum": [1, 2, 3]}
+    assert schema["properties"]["confidence"] == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+    # Validation rejects string "false" for boolean field (preventing bool("false") == True bug!).
+    ok_bad, err_bad = _validate_parsed_scan_output(
+        {"relevant": "false", "confidence": None, "tier": 1, "claims": []},
+        schema,
+    )
+    assert not ok_bad
+    assert "boolean" in err_bad
+
+    # Validation rejects unknown extra keys and bool-as-int.
+    ok_extra, _ = _validate_parsed_scan_output(
+        {"relevant": True, "confidence": True, "tier": 1, "claims": []},
+        schema,
+    )
+    assert not ok_extra
+
+    ok_good, _ = _validate_parsed_scan_output(
+        {"relevant": False, "confidence": None, "tier": 2, "claims": [{"text": "claim 1"}]},
+        schema,
+    )
+    assert ok_good
+
+
+def test_c1_m5_m6_scan_abstracts_interrupted_conflicting_args_and_circuit_breaker(tmp_path: Path) -> None:
+    pending_llm_ops: list[Any] = []
+
+    def _pend_llm(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        pending_llm_ops.append(op_id)
+        return SimPending
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_pend_llm)
+    for i in range(1, 5):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": f"Paper {i}", "year": 2026, "abstract": f"Abstract body {i}.", "tags": ["t"]},
+            call_id=f"reg_{i}",
+        )
+
+    tp = _run_tool(sim, "scan_abstracts", {"prompt": "Check", "tags": ["t"]}, call_id="plan_1")
+    assert not tp.error
+    plan_id = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp.result or "").group(1)
+
+    # M5: Passing conflicting plan-phase args alongside plan_id must error explicitly.
+    tc_conflict = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"plan_id": plan_id, "prompt": "Different prompt", "limit": 1},
+        call_id="exec_conflict",
+    )
+    assert tc_conflict.error
+    assert "Do not pass plan-phase parameter(s)" in (tc_conflict.result or "")
+
+    # C1: Interrupting a NON-last concurrent in-flight LLM op must complete tc cleanly (no deadlock!).
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=3),
+    )
+    tc_int = ToolCall(
+        id="exec_int",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc_int))
+    sim.run_until_idle()
+    assert len(pending_llm_ops) == 3
+    # Interrupt the SECOND op (not waiting_op which is the first!).
+    sim.inject(IoInterrupted(op_id=pending_llm_ops[1], reason="user_cancel"))
+    sim.run_until_idle()
+    assert tc_int.result is not None
+    assert tc_int.error is True
+    assert "interrupted" in tc_int.result
+    assert workbench_runtime(sess.state).scan_runs == {}
+
+    # m5: Circuit breaker stops remaining calls after 4 consecutive failures with 0 successes.
+    fail_calls = {"n": 0}
+
+    def _always_fail(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        fail_calls["n"] += 1
+        sim.inject(IoFailed(op_id=op_id, error="HTTP 400: unsupported response_format"))
+        return SimPending
+
+    sim.register_handler(LLMChat, _always_fail)
+    # Add 2 more papers (total 6) and build new plan.
+    for i in range(5, 7):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": f"Paper {i}", "year": 2026, "abstract": f"Abstract body {i}.", "tags": ["t"]},
+            call_id=f"reg_{i}",
+        )
+    tp2 = _run_tool(sim, "scan_abstracts", {"prompt": "Check all", "tags": ["t"]}, call_id="plan_2")
+    pid2 = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp2.result or "").group(1)
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=1),
+    )
+    tc_cb = _run_tool(sim, "scan_abstracts", {"plan_id": pid2}, call_id="exec_cb")
+    assert tc_cb.error is True
+    assert "circuit breaker" in (tc_cb.result or "").lower()
+    assert fail_calls["n"] == 4  # Stopped well before 6*2=12 calls!
+
+
+def test_m1_m3_empty_model_profile_and_arxiv_query_error_entry(tmp_path: Path) -> None:
+    assert _build_arxiv_search_query('(alpha OR beta) NOT gamma') == "( all:alpha OR all:beta ) ANDNOT all:gamma"
+    assert _build_arxiv_search_query("All: A Survey") == "all:All AND all:A AND all:Survey"
+
+    def _err_atom(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        return (
+            200,
+            b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">'
+            b"<entry><title>Error</title><summary>Malformed query syntax</summary></entry></feed>",
+            {},
+        )
+
+    recs, meta = search_arxiv("bad", http_get=_err_atom)
+    assert recs == []
+    assert any("Malformed query syntax" in w for w in meta["warnings"])
+
+    sess, _sim, _ = _build_test_session(tmp_path)
+    # Agent profile with empty llm resolves to default model or None (never the raw agent profile name).
+    sess.state.config["profiles"] = {"inherit-profile": {"llm": ""}}
+    resolved_key = _resolve_scanner_model_key(sess.state, "inherit-profile")
+    assert resolved_key in {None, "cheap-scanner"}

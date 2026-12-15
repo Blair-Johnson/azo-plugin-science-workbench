@@ -1386,6 +1386,17 @@ def apply_import_manifest_cas(
     }
 
 
+_STRUCTURED_NOTES_ARXIV_RE = re.compile(
+    r"(?:^|\|\s*)arXiv:\s*([a-z\-]+(?:\.[a-z\-]+)?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?(?:\s*\||$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_structured_notes_arxiv(notes: str) -> str:
+    m = _STRUCTURED_NOTES_ARXIV_RE.search(str(notes or "").strip())
+    return m.group(1).lower() if m else ""
+
+
 def _find_duplicate_source_conservative(
     durable: ScienceWorkbenchState,
     *,
@@ -1404,7 +1415,7 @@ def _find_duplicate_source_conservative(
             extract_arxiv_id(existing_doi)
             or extract_arxiv_id(str(src.get("url") or ""))
             or extract_arxiv_id(str(src.get("venue") or ""))
-            or extract_arxiv_id(str(src.get("notes") or ""))
+            or _extract_structured_notes_arxiv(str(src.get("notes") or ""))
         )
         if narxiv and existing_arxiv and narxiv == existing_arxiv:
             return src

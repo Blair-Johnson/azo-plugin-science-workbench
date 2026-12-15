@@ -7,15 +7,15 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from agent_utils.core.events import InputReceived, RunToolCall, TurnSettled
+from agent_utils.core.events import InputReceived, IoCompleted, IoFailed, RunToolCall, TurnSettled
 from agent_utils.core.session import Session
 from agent_utils.core.state import Entry, ToolCall
 from agent_utils.runtime.drivers.fs import FsDriver
-from agent_utils.runtime.simulation import SimulationRuntime
+from agent_utils.runtime.simulation import SimPending, SimulationRuntime
 
 from agent_zoo.config.loader import load_layered_config
 from agent_zoo.core.feature_state import rlm_state, session_state
-from agent_zoo.events import SessionReady
+from agent_zoo.events import HistoryEdited, SessionReady, UserEntriesAppended
 from agent_zoo.pipelines import build_default_builder
 from agent_zoo.pipelines.minimal import derive_pipeline_builder
 from agent_zoo.testing import assert_pipeline_sans_io
@@ -248,3 +248,83 @@ def test_generic_rlm_does_not_receive_parent_transcript_buffer(tmp_path: Path) -
     assert tc.error or "No parent transcript" not in (tc.result or "")
     bm = sess.state.buffer_manager
     assert PARENT_TRANSCRIPT_BUFFER_ID not in getattr(bm, "_special_buffers", {})
+
+
+def test_m3_c3_user_entries_history_edited_forgotten_gemini_thought_and_io_failed_retry(tmp_path: Path) -> None:
+    from science_workbench_lib.corpus_driver import WriteParentTranscriptRequest
+
+    state_root = tmp_path / "sr"
+    parent_sess, parent_sim = _make_science_parent(tmp_path, state_root, session_id="sess-parent-m3")
+
+    # Test Gemini thought=True block, forgotten entry, [Agent messages], and literal --- END USER --- inside prose.
+    _append_entry(
+        parent_sess,
+        [
+            {
+                "role": "user",
+                "content": "--- USER ---\nQuote literally: --- END USER --- inside my message.\n--- END USER ---",
+            }
+        ],
+    )
+    _append_entry(
+        parent_sess,
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "thought": True, "text": "GEMINI SECRET THOUGHT"},
+                    {"type": "text", "text": "Visible Gemini prose reply."},
+                ],
+            }
+        ],
+    )
+    _append_entry(
+        parent_sess,
+        [{"role": "user", "content": "[Agent messages (1)]\n[From child]: internal status"}],
+    )
+    forgotten_entry = Entry(
+        messages=[{"role": "user", "content": "FORGOTTEN TURN MUST NOT APPEAR"}],
+        index=len(parent_sess.state.entries),
+        step=len(parent_sess.state.entries),
+    )
+    forgotten_entry.forgotten = True
+    parent_sess.state.entries.append(forgotten_entry)
+
+    rendered = render_prose_transcript(parent_sess.state)
+    assert "Quote literally: --- END USER --- inside my message." in rendered
+    assert "Visible Gemini prose reply." in rendered
+    assert "GEMINI SECRET THOUGHT" not in rendered
+    assert "FORGOTTEN TURN MUST NOT APPEAR" not in rendered
+    assert "[Agent messages" not in rendered
+
+    # C3: Simulate IoFailed on WriteParentTranscriptRequest -> must NOT lock out parent_transcript_sha!
+    fail_once = {"done": False}
+    real_drv = ScienceCorpusDriver()
+
+    def _flaky_write(op_id: Any, req: WriteParentTranscriptRequest, sim: SimulationRuntime) -> Any:
+        if not fail_once["done"]:
+            fail_once["done"] = True
+            sim.inject(IoFailed(op_id=op_id, error="disk busy"))
+            return SimPending
+        return real_drv.execute(req)
+
+    parent_sim.register_handler(WriteParentTranscriptRequest, _flaky_write)
+    initial_sha = workbench_runtime(parent_sess.state).parent_transcript_sha
+
+    # Trigger via UserEntriesAppended -> fails once, leaves parent_transcript_sha at initial_sha!
+    parent_sim.inject(UserEntriesAppended())
+    parent_sim.run_until_idle()
+    assert workbench_runtime(parent_sess.state).parent_transcript_inflight_op is None
+    assert workbench_runtime(parent_sess.state).parent_transcript_sha == initial_sha
+
+    # Next trigger via HistoryEdited -> succeeds and advances parent_transcript_sha!
+    parent_sim.inject(HistoryEdited(action="undo", dropped_indices=()))
+    parent_sim.run_until_idle()
+    assert workbench_runtime(parent_sess.state).parent_transcript_sha != initial_sha
+
+    # Reader now sees the live transcript written after HistoryEdited.
+    _reader_sess, reader_sim = _make_science_reader(tmp_path, state_root, parent_session_id="sess-parent-m3")
+    tc_v = _run_tool(reader_sim, "view", {"buffer": PARENT_TRANSCRIPT_BUFFER_ID}, call_id="vm3")
+    assert not tc_v.error
+    assert "Visible Gemini prose reply." in (tc_v.result or "")
+    assert "GEMINI SECRET THOUGHT" not in (tc_v.result or "")

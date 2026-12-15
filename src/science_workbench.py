@@ -30,6 +30,7 @@ from science_workbench_lib.components import (
 )
 from science_workbench_lib.corpus_driver import (
     ScienceCorpusDriver,
+    ScienceHttpDriver,
 )
 from science_workbench_lib.scanner import (
     ScanAbstracts,
@@ -114,7 +115,7 @@ def science_workbench_feature() -> Feature:
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
         ],
-        drivers=[ScienceCorpusDriver],
+        drivers=[ScienceCorpusDriver, ScienceHttpDriver],
         durable_state=SCIENCE_WORKBENCH_DURABLE_SPEC,
     )
 
@@ -130,6 +131,7 @@ def register_features(builder: Any, *, config: Any) -> None:
 __all__ = [
     "ClipScienceSpanRequest",
     "ScienceCorpusDriver",
+    "ScienceHttpDriver",
     "ScienceSpanDriver",
     "register_features",
     "science_workbench_feature",

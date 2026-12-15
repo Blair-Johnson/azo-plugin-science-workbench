@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import html
+import http.client
 import json
 import os
 import re
@@ -29,6 +30,10 @@ from typing import Any
 HttpGetFn = Callable[[str, dict[str, str], float], tuple[int, bytes, dict[str, str]]]
 
 DEFAULT_HTTP_TIMEOUT_S = 20.0
+MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap for scholarly API payloads
+MAX_QUERIES_PER_SEARCH = 10
+MAX_SNOWBALL_SEEDS = 10
+MAX_BACKWARD_SNOWBALL_BATCHES = 4
 OPENALEX_BASE = "https://api.openalex.org"
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 CROSSREF_BASE = "https://api.crossref.org"
@@ -39,43 +44,123 @@ _ARXIV_ID_RE = re.compile(
     r"([a-z\-]+(?:\.[a-z\-]+)?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?",
     re.IGNORECASE,
 )
-_BARE_ARXIV_RE = re.compile(r"^(\d{4}\.\d{4,5})(?:v\d+)?$")
+_BARE_ARXIV_RE = re.compile(r"^([a-z\-]+(?:\.[a-z\-]+)?/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?$", re.IGNORECASE)
+_OPENALEX_WORK_ID_RE = re.compile(r"^W\d+$")
 _ROMAN_TOKEN_RE = re.compile(r"^(?:i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii|xiii|xiv|xv)$")
 _DASH_RE = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
 _JATS_TAG_RE = re.compile(r"<[^>]+>")
-_ARXIV_OPERATOR_RE = re.compile(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all):", re.IGNORECASE)
+_ARXIV_OPERATOR_RE = re.compile(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all):\S", re.IGNORECASE)
+_XML_DANGEROUS_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def _origin_key(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler enforcing http(s) schemes and stripping Authorization cross-origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        target_scheme = (urllib.parse.urlsplit(newurl).scheme or "").lower()
+        if target_scheme not in {"http", "https"}:
+            raise urllib.error.URLError(f"Blocked redirect to unsupported scheme: {target_scheme!r}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _origin_key(req.full_url) != _origin_key(newurl):
+            # Strip Authorization headers across origin/scheme/port changes.
+            for key in list(new_req.headers.keys()):
+                if key.lower() == "authorization":
+                    new_req.headers.pop(key, None)
+            for key in list(new_req.unredirected_hdrs.keys()):
+                if key.lower() == "authorization":
+                    new_req.unredirected_hdrs.pop(key, None)
+        return new_req
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _read_bounded(stream: Any, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
+    data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"HTTP response exceeded {max_bytes:,}-byte safety limit.")
+    return data
 
 
 def default_http_get(
     url: str, headers: dict[str, str], timeout: float = DEFAULT_HTTP_TIMEOUT_S
 ) -> tuple[int, bytes, dict[str, str]]:
-    """Perform a simple stdlib HTTP GET returning ``(status_code, body_bytes, headers_lower)``."""
+    """Perform a bounded stdlib HTTP GET stripping Authorization on cross-origin redirects."""
+    scheme = (urllib.parse.urlsplit(url).scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme: {scheme!r}")
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _SAFE_OPENER.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            return int(resp.status), resp.read(), hdrs
+            return int(resp.status), _read_bounded(resp), hdrs
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
         try:
-            body = exc.read()
+            body = _read_bounded(exc, max_bytes=256 * 1024)
         except Exception:
             body = b""
         return int(exc.code), body, hdrs
 
 
+def _safe_http_get(
+    http_get: HttpGetFn,
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[int, bytes, dict[str, str], str]:
+    """Invoke ``http_get`` catching network/transport exceptions cleanly."""
+    try:
+        status, body, hdrs = http_get(url, headers, timeout)
+        return int(status), body, hdrs, ""
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError, RuntimeError) as exc:
+        return 0, b"", {}, str(exc)
+
+
+def _coerce_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        val = raw.strip()
+        return [val] if val else []
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes, bytearray)):
+        return [str(x).strip() for x in raw if str(x or "").strip()]
+    return []
+
+
+def _is_non_str_sequence(value: Any) -> bool:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+
+
 def _polite_email(contact_email: str = "", *, env_var: str = "") -> str:
-    clean = str(contact_email or "").strip()
-    if clean:
-        return clean
+    candidates: list[str] = [str(contact_email or "")]
     if env_var:
-        val = str(os.environ.get(env_var) or "").strip()
-        if val:
-            return val
-    for fallback in ("OPENALEX_EMAIL", "CROSSREF_MAILTO"):
-        val = str(os.environ.get(fallback) or "").strip()
-        if val:
-            return val
+        candidates.append(str(os.environ.get(env_var) or ""))
+    candidates.extend([str(os.environ.get("OPENALEX_EMAIL") or ""), str(os.environ.get("CROSSREF_MAILTO") or "")])
+    for raw in candidates:
+        clean = raw.replace("\r", "").replace("\n", "").strip()
+        if clean:
+            return clean
     return ""
 
 
@@ -88,12 +173,16 @@ def _user_agent(contact_email: str = "", *, env_var: str = "") -> str:
 
 def normalize_doi(raw: str) -> str:
     clean = str(raw or "").strip()
-    lower = clean.lower()
-    for prefix in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"):
-        if lower.startswith(prefix):
-            clean = clean[len(prefix) :].strip()
-            lower = clean.lower()
-            break
+    prefixes = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:")
+    changed = True
+    while changed:
+        changed = False
+        lower = clean.lower()
+        for prefix in prefixes:
+            if lower.startswith(prefix):
+                clean = clean[len(prefix) :].strip()
+                changed = True
+                break
     return clean.lower()
 
 
@@ -112,11 +201,12 @@ def extract_arxiv_id(raw: str) -> str:
 
 
 def normalize_title_key(title: str) -> str:
-    """Unicode-folded, punctuation-stripped lowercase title key for deduplication."""
+    """Unicode-aware, diacritic-folded, punctuation-stripped lowercase title key."""
     raw = unicodedata.normalize("NFKD", str(title or ""))
     raw = "".join(ch for ch in raw if not unicodedata.combining(ch))
     raw = _DASH_RE.sub(" ", raw)
-    raw = re.sub(r"[^a-zA-Z0-9\s]", " ", raw.lower())
+    # Preserve non-ASCII letters (e.g. Greek α/β/λ/π, CJK, Cyrillic) while stripping punctuation.
+    raw = re.sub(r"[^\w\s]", " ", raw.lower()).replace("_", " ")
     return re.sub(r"\s+", " ", raw).strip()
 
 
@@ -192,6 +282,8 @@ def _format_authors(names: Sequence[str], *, max_names: int = 25) -> str:
 def _safe_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, str) and not value.strip():
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -209,7 +301,7 @@ def _parse_openalex_work(work: Mapping[str, Any]) -> dict[str, Any] | None:
     if not doi and ids_map.get("doi"):
         doi = normalize_doi(str(ids_map.get("doi") or ""))
 
-    authorships = work.get("authorships") if isinstance(work.get("authorships"), Sequence) else ()
+    authorships = work.get("authorships") if _is_non_str_sequence(work.get("authorships")) else ()
     author_names: list[str] = []
     for entry in authorships:
         if not isinstance(entry, Mapping):
@@ -235,8 +327,12 @@ def _parse_openalex_work(work: Mapping[str, Any]) -> dict[str, Any] | None:
     arxiv_id = extract_arxiv_id(doi) or extract_arxiv_id(landing_url) or extract_arxiv_id(oa_url) or extract_arxiv_id(pdf_url)
     url = landing_url or oa_url or pdf_url or (f"https://doi.org/{doi}" if doi else oa_id_raw)
 
-    refs = work.get("referenced_works") if isinstance(work.get("referenced_works"), Sequence) else ()
-    ref_ids = [str(r).rsplit("/", 1)[-1] for r in refs if str(r or "").strip()]
+    refs = work.get("referenced_works") if _is_non_str_sequence(work.get("referenced_works")) else ()
+    ref_ids = [
+        wid
+        for r in refs
+        if (wid := str(r or "").rsplit("/", 1)[-1].strip()) and _OPENALEX_WORK_ID_RE.match(wid)
+    ]
 
     note_bits: list[str] = []
     if oa_id:
@@ -283,17 +379,20 @@ def search_openalex(
     if not q:
         return [], {"provider": "openalex", "total_hits": 0, "warnings": ["Empty OpenAlex query."]}
 
-    limit = max(1, min(200, int(max_results)))
+    limit_parsed = _safe_int(max_results)
+    limit = max(1, min(200, limit_parsed if limit_parsed is not None else 50))
+    yf = _safe_int(year_from)
+    yt = _safe_int(year_to)
     api_key = str(os.environ.get("OPENALEX_API_KEY") or "").strip()
     headers = {"User-Agent": _user_agent(contact_email, env_var="OPENALEX_EMAIL")}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
     filters: list[str] = []
-    if year_from is not None:
-        filters.append(f"from_publication_date:{int(year_from)}-01-01")
-    if year_to is not None:
-        filters.append(f"to_publication_date:{int(year_to)}-12-31")
+    if yf is not None:
+        filters.append(f"from_publication_date:{yf}-01-01")
+    if yt is not None:
+        filters.append(f"to_publication_date:{yt}-12-31")
 
     sort_key = str(sort or "relevance").strip().lower()
     sort_param = ""
@@ -310,11 +409,9 @@ def search_openalex(
     records: list[dict[str, Any]] = []
     total_hits = 0
 
-    # Keyless OpenAlex only supports page 1 (up to 100-200 items); cursor paging requires a free key.
+    # OpenAlex official per_page maximum is 100; cursor paging past page 1 requires a free key.
     per_page = min(100, limit)
     cursor: str | None = "*" if (api_key and limit > 100) else None
-    if not api_key and limit > 100:
-        per_page = min(200, limit)
 
     pages_fetched = 0
     while len(records) < limit and pages_fetched < 3:
@@ -331,9 +428,12 @@ def search_openalex(
             params["cursor"] = cursor
 
         url = f"{OPENALEX_BASE}/works?{urllib.parse.urlencode(params)}"
-        status, body, _hdrs = http_get(url, headers, timeout)
+        status, body, _hdrs, err_msg = _safe_http_get(http_get, url, headers, timeout)
         pages_fetched += 1
 
+        if err_msg:
+            warnings.append(f"OpenAlex request error: {err_msg}")
+            break
         if status == 429:
             msg = "OpenAlex returned HTTP 429 (rate limit or daily budget exhausted)."
             if not api_key:
@@ -350,11 +450,14 @@ def search_openalex(
         except Exception as exc:
             warnings.append(f"OpenAlex JSON parse error: {exc}")
             break
+        if not isinstance(data, Mapping):
+            warnings.append("OpenAlex returned non-object JSON payload.")
+            break
 
         meta = data.get("meta") if isinstance(data.get("meta"), Mapping) else {}
         if pages_fetched == 1:
-            total_hits = int(meta.get("count") or 0)
-        results = data.get("results") if isinstance(data.get("results"), Sequence) else ()
+            total_hits = _safe_int(meta.get("count")) or 0
+        results = data.get("results") if _is_non_str_sequence(data.get("results")) else ()
         if not results:
             break
         for raw_work in results:
@@ -369,9 +472,10 @@ def search_openalex(
             break
         cursor = str(next_cursor)
 
-    if not api_key and total_hits > len(records) and limit > 100:
+    if not api_key and limit > 100:
         warnings.append(
-            "OpenAlex cursor paging past page 1 requires a free OPENALEX_API_KEY environment variable."
+            "OpenAlex keyless search is capped at 100 results (page 1); "
+            "set OPENALEX_API_KEY in your environment for cursor paging past page 1."
         )
 
     return records, {
@@ -383,64 +487,102 @@ def search_openalex(
     }
 
 
+def _extract_valid_oa_refs(raw_refs: Any) -> list[str]:
+    if not _is_non_str_sequence(raw_refs):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in raw_refs:
+        wid = str(r or "").rsplit("/", 1)[-1].strip()
+        if wid and _OPENALEX_WORK_ID_RE.match(wid) and wid not in seen:
+            seen.add(wid)
+            out.append(wid)
+    return out
+
+
 def _resolve_openalex_seed(
     seed: Mapping[str, Any],
     *,
     headers: dict[str, str],
     http_get: HttpGetFn,
     timeout: float,
+    api_key_used: bool = False,
 ) -> tuple[str, list[str], str | None]:
     """Resolve a corpus source dict into ``(openalex_id, referenced_works, warning)``."""
     select_fields = "id,doi,display_name,title,publication_year,referenced_works"
+    seed_label = str(seed.get("id") or seed.get("title") or "")
 
-    # 1. Explicit OpenAlex ID in notes (e.g. "OpenAlex: W123456")
+    def _rate_limit_msg() -> str:
+        msg = f"OpenAlex returned HTTP 429 while resolving seed {seed_label!r}."
+        if not api_key_used:
+            msg += " Set OPENALEX_API_KEY in your environment for a free $1/day personal budget."
+        return msg
+
+    # 1. Explicit OpenAlex ID in structured notes metadata (e.g. "OpenAlex: W123456")
     notes = str(seed.get("notes") or "")
-    m = re.search(r"\bOpenAlex:\s*(W\d+)\b", notes)
+    m = re.search(r"(?:^|\|\s*)OpenAlex:\s*(W\d+)\b", notes)
     if m:
         wid = m.group(1)
         url = f"{OPENALEX_BASE}/works/{wid}?select={select_fields}"
-        st, body, _ = http_get(url, headers, timeout)
-        if st == 200:
-            data = json.loads(body.decode("utf-8"))
-            refs = [str(r).rsplit("/", 1)[-1] for r in (data.get("referenced_works") or []) if str(r or "").strip()]
-            return wid, refs, None
+        st, body, _, err = _safe_http_get(http_get, url, headers, timeout)
+        if st == 429:
+            return "", [], _rate_limit_msg()
+        if st == 200 and not err:
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if isinstance(data, Mapping):
+                    return wid, _extract_valid_oa_refs(data.get("referenced_works")), None
+            except Exception as exc:
+                return "", [], f"OpenAlex JSON parse error for seed {seed_label!r}: {exc}"
 
     # 2. DOI lookup
     doi = normalize_doi(str(seed.get("doi") or ""))
     if doi:
         doi_url = urllib.parse.quote(f"https://doi.org/{doi}", safe="")
         url = f"{OPENALEX_BASE}/works/{doi_url}?select={select_fields}"
-        st, body, _ = http_get(url, headers, timeout)
-        if st == 200:
-            data = json.loads(body.decode("utf-8"))
-            found_title = str(data.get("display_name") or data.get("title") or "")
-            seed_title = str(seed.get("title") or "")
-            # Guard against OpenAlex mis-mapped arXiv DOIs by checking title consistency when both exist.
-            if not seed_title or not found_title or titles_match_conservatively(seed_title, found_title):
-                wid = str(data.get("id") or "").rsplit("/", 1)[-1]
-                refs = [str(r).rsplit("/", 1)[-1] for r in (data.get("referenced_works") or []) if str(r or "").strip()]
-                if wid:
-                    return wid, refs, None
+        st, body, _, err = _safe_http_get(http_get, url, headers, timeout)
+        if st == 429:
+            return "", [], _rate_limit_msg()
+        if st == 200 and not err:
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                return "", [], f"OpenAlex JSON parse error for DOI {doi!r}: {exc}"
+            if isinstance(data, Mapping):
+                found_title = str(data.get("display_name") or data.get("title") or "")
+                seed_title = str(seed.get("title") or "")
+                # Guard against OpenAlex mis-mapped arXiv DOIs by checking title consistency when both exist.
+                if not seed_title or not found_title or titles_match_conservatively(seed_title, found_title):
+                    wid = str(data.get("id") or "").rsplit("/", 1)[-1].strip()
+                    if _OPENALEX_WORK_ID_RE.match(wid):
+                        return wid, _extract_valid_oa_refs(data.get("referenced_works")), None
 
     # 3. Title search fallback (verified against title)
     seed_title = str(seed.get("title") or "").strip()
     if seed_title:
         params = urllib.parse.urlencode({"search": seed_title, "per-page": "5", "select": select_fields})
         url = f"{OPENALEX_BASE}/works?{params}"
-        st, body, _ = http_get(url, headers, timeout)
+        st, body, _, err = _safe_http_get(http_get, url, headers, timeout)
+        if st == 429:
+            return "", [], _rate_limit_msg()
+        if err:
+            return "", [], f"OpenAlex transport error resolving {seed_label!r}: {err}"
         if st == 200:
-            data = json.loads(body.decode("utf-8"))
-            for item in data.get("results") or ():
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                return "", [], f"OpenAlex JSON parse error searching {seed_label!r}: {exc}"
+            results = data.get("results") if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")) else ()
+            for item in results:
                 if not isinstance(item, Mapping):
                     continue
                 cand_title = str(item.get("display_name") or item.get("title") or "")
                 if titles_match_conservatively(seed_title, cand_title):
-                    wid = str(item.get("id") or "").rsplit("/", 1)[-1]
-                    refs = [str(r).rsplit("/", 1)[-1] for r in (item.get("referenced_works") or []) if str(r or "").strip()]
-                    if wid:
-                        return wid, refs, None
+                    wid = str(item.get("id") or "").rsplit("/", 1)[-1].strip()
+                    if _OPENALEX_WORK_ID_RE.match(wid):
+                        return wid, _extract_valid_oa_refs(item.get("referenced_works")), None
 
-    return "", [], f"Could not resolve OpenAlex record for {seed.get('id') or seed_title!r}."
+    return "", [], f"Could not resolve OpenAlex record for {seed_label!r}."
 
 
 def snowball_openalex(
@@ -459,7 +601,10 @@ def snowball_openalex(
     if clean_dir not in {"both", "backward", "forward"}:
         raise ValueError("snowball_direction must be one of 'both', 'backward', or 'forward'.")
 
-    per_seed = max(1, min(100, int(max_per_seed)))
+    per_seed_parsed = _safe_int(max_per_seed)
+    per_seed = max(1, min(100, per_seed_parsed if per_seed_parsed is not None else 25))
+    yf = _safe_int(year_from)
+    yt = _safe_int(year_to)
     api_key = str(os.environ.get("OPENALEX_API_KEY") or "").strip()
     headers = {"User-Agent": _user_agent(contact_email, env_var="OPENALEX_EMAIL")}
     if api_key:
@@ -474,7 +619,13 @@ def snowball_openalex(
     resolved_seeds = 0
 
     for seed in seeds:
-        wid, ref_ids, warn = _resolve_openalex_seed(seed, headers=headers, http_get=http_get, timeout=timeout)
+        wid, ref_ids, warn = _resolve_openalex_seed(
+            seed,
+            headers=headers,
+            http_get=http_get,
+            timeout=timeout,
+            api_key_used=bool(api_key),
+        )
         if warn or not wid:
             if warn:
                 warnings.append(warn)
@@ -484,10 +635,10 @@ def snowball_openalex(
 
         if clean_dir in {"forward", "both"}:
             filters = [f"cites:{wid}"]
-            if year_from is not None:
-                filters.append(f"from_publication_date:{int(year_from)}-01-01")
-            if year_to is not None:
-                filters.append(f"to_publication_date:{int(year_to)}-12-31")
+            if yf is not None:
+                filters.append(f"from_publication_date:{yf}-01-01")
+            if yt is not None:
+                filters.append(f"to_publication_date:{yt}-12-31")
             params = urllib.parse.urlencode(
                 {
                     "filter": ",".join(filters),
@@ -496,10 +647,17 @@ def snowball_openalex(
                     "select": select_fields,
                 }
             )
-            st, body, _ = http_get(f"{OPENALEX_BASE}/works?{params}", headers, timeout)
-            if st == 200:
-                data = json.loads(body.decode("utf-8"))
-                for raw_work in data.get("results") or ():
+            st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, timeout)
+            if err:
+                warnings.append(f"OpenAlex forward snowball error for {seed_label}: {err}")
+            elif st == 200:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                except Exception as exc:
+                    warnings.append(f"OpenAlex forward snowball JSON error for {seed_label}: {exc}")
+                    data = {}
+                results = data.get("results") if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")) else ()
+                for raw_work in results:
                     if isinstance(raw_work, Mapping):
                         parsed = _parse_openalex_work(raw_work)
                         if parsed is not None:
@@ -514,35 +672,56 @@ def snowball_openalex(
                 warnings.append(f"OpenAlex forward snowball failed for {seed_label} (HTTP {st}).")
 
         if clean_dir in {"backward", "both"} and ref_ids:
-            batch_ids = ref_ids[: min(50, per_seed)]
-            filters = [f"openalex:{'|'.join(batch_ids)}"]
-            if year_from is not None:
-                filters.append(f"from_publication_date:{int(year_from)}-01-01")
-            if year_to is not None:
-                filters.append(f"to_publication_date:{int(year_to)}-12-31")
-            params = urllib.parse.urlencode(
-                {
-                    "filter": ",".join(filters),
-                    "per-page": str(len(batch_ids)),
-                    "select": select_fields,
-                }
-            )
-            st, body, _ = http_get(f"{OPENALEX_BASE}/works?{params}", headers, timeout)
-            if st == 200:
-                data = json.loads(body.decode("utf-8"))
-                for raw_work in data.get("results") or ():
-                    if isinstance(raw_work, Mapping):
-                        parsed = _parse_openalex_work(raw_work)
-                        if parsed is not None:
-                            parsed["tags"] = list(parsed.get("tags") or []) + ["snowball:backward", f"cited_by:{seed_label}"]
-                            records.append(parsed)
-            elif st == 429:
-                warnings.append(
-                    f"OpenAlex backward snowball hit HTTP 429 for {seed_label}. "
-                    + ("" if api_key else "Set OPENALEX_API_KEY for a free $1/day personal budget.")
+            collected_back = 0
+            batches_run = 0
+            for offset in range(0, len(ref_ids), 50):
+                if collected_back >= per_seed or batches_run >= MAX_BACKWARD_SNOWBALL_BATCHES:
+                    break
+                batch_ids = [rid for rid in ref_ids[offset : offset + 50] if _OPENALEX_WORK_ID_RE.match(rid)]
+                if not batch_ids:
+                    continue
+                batches_run += 1
+                filters = [f"openalex:{'|'.join(batch_ids)}"]
+                if yf is not None:
+                    filters.append(f"from_publication_date:{yf}-01-01")
+                if yt is not None:
+                    filters.append(f"to_publication_date:{yt}-12-31")
+                params = urllib.parse.urlencode(
+                    {
+                        "filter": ",".join(filters),
+                        "per-page": str(len(batch_ids)),
+                        "select": select_fields,
+                    }
                 )
-            else:
-                warnings.append(f"OpenAlex backward snowball failed for {seed_label} (HTTP {st}).")
+                st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, timeout)
+                if err:
+                    warnings.append(f"OpenAlex backward snowball error for {seed_label}: {err}")
+                    break
+                if st == 200:
+                    try:
+                        data = json.loads(body.decode("utf-8"))
+                    except Exception as exc:
+                        warnings.append(f"OpenAlex backward snowball JSON error for {seed_label}: {exc}")
+                        break
+                    results = data.get("results") if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")) else ()
+                    for raw_work in results:
+                        if isinstance(raw_work, Mapping):
+                            parsed = _parse_openalex_work(raw_work)
+                            if parsed is not None:
+                                parsed["tags"] = list(parsed.get("tags") or []) + ["snowball:backward", f"cited_by:{seed_label}"]
+                                records.append(parsed)
+                                collected_back += 1
+                                if collected_back >= per_seed:
+                                    break
+                elif st == 429:
+                    warnings.append(
+                        f"OpenAlex backward snowball hit HTTP 429 for {seed_label}. "
+                        + ("" if api_key else "Set OPENALEX_API_KEY for a free $1/day personal budget.")
+                    )
+                    break
+                else:
+                    warnings.append(f"OpenAlex backward snowball failed for {seed_label} (HTTP {st}).")
+                    break
 
     return records, {
         "provider": "openalex_snowball",
@@ -558,28 +737,54 @@ def _build_arxiv_search_query(query: str) -> str:
         return ""
     if _ARXIV_OPERATOR_RE.search(raw):
         return raw
-    # Split quoted phrases and bare terms into an all: query without fragile punctuation.
+    # Tokenize quoted phrases, balanced parentheses, and words while mapping NOT -> ANDNOT.
     parts: list[str] = []
-    for m in re.finditer(r'"([^"]+)"|(\S+)', raw):
-        phrase, word = m.group(1), m.group(2)
+    for m in re.finditer(r'"([^"]+)"|([()])|([^\s()]+)', raw):
+        phrase, paren, word = m.group(1), m.group(2), m.group(3)
         if phrase:
             clean = re.sub(r"\s+", " ", phrase).strip()
             if clean:
                 parts.append(f'all:"{clean}"')
+        elif paren:
+            parts.append(paren)
         elif word:
             upper = word.upper()
             if upper in {"AND", "OR", "ANDNOT"}:
                 parts.append(upper)
+            elif upper == "NOT":
+                parts.append("ANDNOT")
             else:
-                clean = word.strip("(),;:")
+                clean = word.strip(",;:")
                 if clean:
                     parts.append(f"all:{clean}")
     if not parts:
         return f"all:{raw}"
-    # Insert implicit AND between adjacent non-operator clauses.
+    # Drop unmatched parentheses if unbalanced.
+    depth = 0
+    balanced = True
+    for p in parts:
+        if p == "(":
+            depth += 1
+        elif p == ")":
+            depth -= 1
+            if depth < 0:
+                balanced = False
+                break
+    if not balanced or depth != 0:
+        parts = [p for p in parts if p not in {"(", ")"}]
+    if not parts:
+        return f"all:{raw}"
+    # Insert implicit AND between adjacent term/group clauses.
+    ops = {"AND", "OR", "ANDNOT"}
     out: list[str] = []
     for part in parts:
-        if out and part not in {"AND", "OR", "ANDNOT"} and out[-1] not in {"AND", "OR", "ANDNOT"}:
+        if (
+            out
+            and part not in ops
+            and part != ")"
+            and out[-1] not in ops
+            and out[-1] != "("
+        ):
             out.append("AND")
         out.append(part)
     return " ".join(out)
@@ -601,9 +806,15 @@ def search_arxiv(
     if not q:
         return [], {"provider": "arxiv", "total_hits": 0, "warnings": ["Empty arXiv query."]}
 
-    limit = max(1, min(100, int(max_results)))
-    fetch_limit = min(150, limit * 2) if (year_from is not None or year_to is not None) else limit
+    limit_parsed = _safe_int(max_results)
+    limit = max(1, min(100, limit_parsed if limit_parsed is not None else 50))
+    yf = _safe_int(year_from)
+    yt = _safe_int(year_to)
+    fetch_limit = min(150, limit * 2) if (yf is not None or yt is not None) else limit
     sort_key = str(sort or "relevance").strip().lower()
+    warnings: list[str] = []
+    if sort_key == "citations":
+        warnings.append("arXiv does not support sorting by citations; falling back to relevance order.")
     sort_by = "submittedDate" if sort_key == "date" else "relevance"
 
     params = urllib.parse.urlencode(
@@ -616,11 +827,16 @@ def search_arxiv(
         }
     )
     headers = {"User-Agent": _user_agent(contact_email)}
-    status, body, _hdrs = http_get(f"{ARXIV_API_URL}?{params}", headers, timeout)
-    warnings: list[str] = []
+    status, body, _hdrs, err_msg = _safe_http_get(http_get, f"{ARXIV_API_URL}?{params}", headers, timeout)
+    if err_msg:
+        warnings.append(f"arXiv request error: {err_msg}")
+        return [], {"provider": "arxiv", "total_hits": 0, "returned": 0, "warnings": warnings}
     if status != 200:
         snippet = body.decode("utf-8", errors="replace")[:200]
         warnings.append(f"arXiv returned HTTP {status}: {snippet}")
+        return [], {"provider": "arxiv", "total_hits": 0, "returned": 0, "warnings": warnings}
+    if _XML_DANGEROUS_DECL_RE.search(body[:4096]):
+        warnings.append("arXiv returned XML containing disallowed DOCTYPE/ENTITY declaration; ignored.")
         return [], {"provider": "arxiv", "total_hits": 0, "returned": 0, "warnings": warnings}
 
     try:
@@ -638,15 +854,19 @@ def search_arxiv(
     records: list[dict[str, Any]] = []
     for entry in root.findall("a:entry", ns):
         raw_title = re.sub(r"\s+", " ", entry.findtext("a:title", "", ns) or "").strip()
-        if not raw_title or raw_title.lower() == "error":
+        if not raw_title:
+            continue
+        if raw_title.lower() == "error":
+            err_detail = re.sub(r"\s+", " ", entry.findtext("a:summary", "", ns) or "").strip()
+            warnings.append(f"arXiv API error entry: {err_detail or 'unspecified query error'}")
             continue
         raw_id = (entry.findtext("a:id", "", ns) or "").strip()
         arxiv_id = extract_arxiv_id(raw_id)
         published = (entry.findtext("a:published", "", ns) or "").strip()
         year = _safe_int(published[:4]) if len(published) >= 4 else None
-        if year_from is not None and (year is None or year < int(year_from)):
+        if yf is not None and (year is None or year < yf):
             continue
-        if year_to is not None and (year is None or year > int(year_to)):
+        if yt is not None and (year is None or year > yt):
             continue
 
         authors = [
@@ -710,14 +930,20 @@ def search_arxiv(
 
 
 def _parse_crossref_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
-    titles = item.get("title") if isinstance(item.get("title"), Sequence) else ()
-    title = re.sub(r"\s+", " ", str(titles[0] if titles else "")).strip()
+    raw_titles = item.get("title")
+    if isinstance(raw_titles, str):
+        title = re.sub(r"\s+", " ", raw_titles).strip()
+    elif _is_non_str_sequence(raw_titles) and raw_titles:
+        title = re.sub(r"\s+", " ", str(raw_titles[0] or "")).strip()
+    else:
+        title = ""
     if not title:
         return None
     doi = normalize_doi(str(item.get("DOI") or ""))
 
+    raw_authors = item.get("author") if _is_non_str_sequence(item.get("author")) else ()
     author_names: list[str] = []
-    for a in item.get("author") or ():
+    for a in raw_authors:
         if not isinstance(a, Mapping):
             continue
         given = str(a.get("given") or "").strip()
@@ -730,18 +956,23 @@ def _parse_crossref_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
     year: int | None = None
     for date_key in ("published-print", "published-online", "issued", "created"):
         dp = (item.get(date_key) or {}).get("date-parts") if isinstance(item.get(date_key), Mapping) else None
-        if isinstance(dp, Sequence) and dp and isinstance(dp[0], Sequence) and dp[0]:
+        if _is_non_str_sequence(dp) and dp and _is_non_str_sequence(dp[0]) and dp[0]:
             year = _safe_int(dp[0][0])
             if year is not None:
                 break
 
-    containers = item.get("container-title") if isinstance(item.get("container-title"), Sequence) else ()
-    venue = re.sub(r"\s+", " ", str(containers[0] if containers else item.get("publisher") or "")).strip()
+    raw_containers = item.get("container-title")
+    if isinstance(raw_containers, str):
+        venue = re.sub(r"\s+", " ", raw_containers).strip()
+    elif _is_non_str_sequence(raw_containers) and raw_containers:
+        venue = re.sub(r"\s+", " ", str(raw_containers[0] or "")).strip()
+    else:
+        venue = re.sub(r"\s+", " ", str(item.get("publisher") or "")).strip()
     url = str(item.get("URL") or (f"https://doi.org/{doi}" if doi else "")).strip()
     citations = _safe_int(item.get("is-referenced-by-count"))
     abstract = strip_jats_xml(str(item.get("abstract") or ""))
 
-    refs = item.get("reference") if isinstance(item.get("reference"), Sequence) else ()
+    refs = item.get("reference") if _is_non_str_sequence(item.get("reference")) else ()
     ref_dois = [
         normalize_doi(str(r.get("DOI") or ""))
         for r in refs
@@ -777,7 +1008,7 @@ def _parse_crossref_item(item: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def _parse_datacite_payload(data: Mapping[str, Any]) -> dict[str, Any] | None:
     attrs = data.get("attributes") if isinstance(data.get("attributes"), Mapping) else {}
-    titles = attrs.get("titles") if isinstance(attrs.get("titles"), Sequence) else ()
+    titles = attrs.get("titles") if _is_non_str_sequence(attrs.get("titles")) else ()
     title = ""
     for t in titles:
         if isinstance(t, Mapping) and str(t.get("title") or "").strip():
@@ -853,23 +1084,29 @@ def lookup_doi(
     encoded = urllib.parse.quote(clean, safe="")
     warnings: list[str] = []
 
-    st, body, _ = http_get(f"{CROSSREF_BASE}/works/{encoded}", headers, timeout)
-    if st == 200:
+    st, body, _, cr_err = _safe_http_get(http_get, f"{CROSSREF_BASE}/works/{encoded}", headers, timeout)
+    if cr_err:
+        warnings.append(f"Crossref transport error for {clean}: {cr_err}; trying DataCite fallback.")
+    elif st == 200:
         try:
-            msg = json.loads(body.decode("utf-8")).get("message")
+            raw_json = json.loads(body.decode("utf-8"))
+            msg = raw_json.get("message") if isinstance(raw_json, Mapping) else None
             rec = _parse_crossref_item(msg) if isinstance(msg, Mapping) else None
             if rec is not None:
                 return rec, {"provider": "crossref", "resolved": True, "warnings": warnings}
         except Exception as exc:
-            warnings.append(f"Crossref JSON parse error: {exc}")
+            warnings.append(f"Crossref JSON parse error: {exc}; trying DataCite fallback.")
     elif st != 404:
-        warnings.append(f"Crossref returned HTTP {st} for {clean}.")
+        warnings.append(f"Crossref returned HTTP {st} for {clean}; trying DataCite fallback.")
 
-    # Fallback to DataCite (covers arXiv 10.48550/arXiv.*, Zenodo, OSF, datasets).
-    dc_st, dc_body, _ = http_get(f"{DATACITE_BASE}/dois/{encoded}", headers, timeout)
-    if dc_st == 200:
+    # Fallback to DataCite (covers arXiv 10.48550/arXiv.*, Zenodo, OSF, datasets, or Crossref outages).
+    dc_st, dc_body, _, dc_err = _safe_http_get(http_get, f"{DATACITE_BASE}/dois/{encoded}", headers, timeout)
+    if dc_err:
+        warnings.append(f"DataCite transport error for {clean}: {dc_err}")
+    elif dc_st == 200:
         try:
-            payload = json.loads(dc_body.decode("utf-8")).get("data")
+            raw_dc = json.loads(dc_body.decode("utf-8"))
+            payload = raw_dc.get("data") if isinstance(raw_dc, Mapping) else None
             rec = _parse_datacite_payload(payload) if isinstance(payload, Mapping) else None
             if rec is not None:
                 return rec, {"provider": "datacite", "resolved": True, "warnings": warnings}
@@ -896,26 +1133,33 @@ def search_crossref(
     if not q:
         return [], {"provider": "crossref", "total_hits": 0, "warnings": ["Empty Crossref query."]}
 
-    rows = max(1, min(100, int(max_results)))
+    rows_parsed = _safe_int(max_results)
+    rows = max(1, min(100, rows_parsed if rows_parsed is not None else 10))
+    yf = _safe_int(year_from)
+    yt = _safe_int(year_to)
     params: dict[str, str] = {"query": q, "rows": str(rows)}
     filters: list[str] = []
-    if year_from is not None:
-        filters.append(f"from-pub-date:{int(year_from)}-01-01")
-    if year_to is not None:
-        filters.append(f"until-pub-date:{int(year_to)}-12-31")
+    if yf is not None:
+        filters.append(f"from-pub-date:{yf}-01-01")
+    if yt is not None:
+        filters.append(f"until-pub-date:{yt}-12-31")
     if filters:
         params["filter"] = ",".join(filters)
 
     headers = {"User-Agent": _user_agent(contact_email, env_var="CROSSREF_MAILTO")}
-    st, body, _ = http_get(f"{CROSSREF_BASE}/works?{urllib.parse.urlencode(params)}", headers, timeout)
+    st, body, _, err = _safe_http_get(http_get, f"{CROSSREF_BASE}/works?{urllib.parse.urlencode(params)}", headers, timeout)
     warnings: list[str] = []
+    if err:
+        warnings.append(f"Crossref request error: {err}")
+        return [], {"provider": "crossref", "total_hits": 0, "returned": 0, "warnings": warnings}
     if st != 200:
         snippet = body.decode("utf-8", errors="replace")[:200]
         warnings.append(f"Crossref returned HTTP {st}: {snippet}")
         return [], {"provider": "crossref", "total_hits": 0, "returned": 0, "warnings": warnings}
 
     try:
-        msg = json.loads(body.decode("utf-8")).get("message") or {}
+        raw_json = json.loads(body.decode("utf-8"))
+        msg = raw_json.get("message") if isinstance(raw_json, Mapping) and isinstance(raw_json.get("message"), Mapping) else {}
     except Exception as exc:
         warnings.append(f"Crossref JSON parse error: {exc}")
         return [], {"provider": "crossref", "total_hits": 0, "returned": 0, "warnings": warnings}
@@ -1038,8 +1282,8 @@ def dedupe_and_merge_candidates(candidates: Sequence[Mapping[str, Any]]) -> list
 
 def run_database_search(
     *,
-    queries: Sequence[str] = (),
-    sources: Sequence[str] = ("openalex", "arxiv"),
+    queries: Sequence[str] | str = (),
+    sources: Sequence[str] | str = ("openalex", "arxiv"),
     max_results_per_source: int = 50,
     year_from: int | None = None,
     year_to: int | None = None,
@@ -1053,23 +1297,35 @@ def run_database_search(
     arxiv_delay_s: float = 3.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run deterministic queries across keyless scholarly databases and merge results."""
+    raw_sources = _coerce_str_list(sources) if sources else ["openalex", "arxiv"]
     clean_sources: list[str] = []
-    for s in sources or ("openalex", "arxiv"):
-        low = str(s or "").strip().lower()
+    for s in raw_sources:
+        low = s.lower()
         if low in {"openalex", "arxiv", "crossref"} and low not in clean_sources:
             clean_sources.append(low)
     if not clean_sources and not snowball_seeds:
         raise ValueError("Provide at least one supported source ('openalex', 'arxiv', 'crossref') or snowball_from.")
 
+    warnings: list[str] = []
+    clean_queries = _coerce_str_list(queries)
+    if len(clean_queries) > MAX_QUERIES_PER_SEARCH:
+        warnings.append(
+            f"Capped queries from {len(clean_queries)} to {MAX_QUERIES_PER_SEARCH} per search_databases call."
+        )
+        clean_queries = clean_queries[:MAX_QUERIES_PER_SEARCH]
+
+    seeds_list = list(snowball_seeds or ())
+    if len(seeds_list) > MAX_SNOWBALL_SEEDS:
+        warnings.append(
+            f"Capped snowball_from seeds from {len(seeds_list)} to {MAX_SNOWBALL_SEEDS} per search_databases call."
+        )
+        seeds_list = seeds_list[:MAX_SNOWBALL_SEEDS]
+
     raw_hits: list[dict[str, Any]] = []
     provider_stats: list[dict[str, Any]] = []
-    warnings: list[str] = []
     arxiv_calls = 0
 
-    for q in queries:
-        clean_q = str(q or "").strip()
-        if not clean_q:
-            continue
+    for clean_q in clean_queries:
         for prov in clean_sources:
             if prov == "openalex":
                 recs, meta = search_openalex(
@@ -1112,9 +1368,9 @@ def run_database_search(
             provider_stats.append({"query": clean_q, **meta})
             warnings.extend(meta.get("warnings") or ())
 
-    if snowball_seeds:
+    if seeds_list:
         sb_recs, sb_meta = snowball_openalex(
-            snowball_seeds,
+            seeds_list,
             direction=snowball_direction,
             max_per_seed=snowball_max_per_seed,
             year_from=year_from,

@@ -244,7 +244,7 @@ def _submit_bg_blob_save(
 def _complete_tc_text(
     tc: ToolCall,
     text: str,
-    ts: float,
+    ts: float | None,
     emit: EmitFn,
     *,
     error: bool = False,
@@ -253,7 +253,8 @@ def _complete_tc_text(
     tc._owner = None
     tc.result = text
     tc.error = error
-    tc.finished_at = ts
+    if ts is not None:
+        tc.finished_at = ts
     emit(ToolCallFinished(tc))
 
 

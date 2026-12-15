@@ -252,6 +252,10 @@ class ScienceWorkbenchRuntime:
     scan_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
     scan_llm_ops: dict[OpId, tuple[str, str]] = field(default_factory=dict)
     parent_transcript_sha: str = ""
+    parent_transcript_inflight_op: OpId | None = None
+    parent_transcript_inflight_sha: str = ""
+    parent_transcript_dirty: bool = False
+    parent_transcript_seq: int = 0
 
 
 def workbench_state(state: State) -> ScienceWorkbenchState:

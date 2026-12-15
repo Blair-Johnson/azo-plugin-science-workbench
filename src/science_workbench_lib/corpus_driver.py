@@ -44,6 +44,8 @@ from science_workbench_lib.cas_ops import (
 )
 from science_workbench_lib.databases import (
     HttpGetFn,
+    _coerce_str_list,
+    _safe_int,
     default_http_get,
     lookup_doi,
     run_database_search,
@@ -169,6 +171,7 @@ class WriteParentTranscriptRequest(IoRequest):
     project_name: str
     session_id: str
     text: str
+    seq: int = 0
 
 
 @dataclass
@@ -279,6 +282,8 @@ class CorpusCasSyncRequest(IoRequest):
     known_blob_shas: dict[str, str] = field(default_factory=dict)
     seed_manifest: dict[str, Any] | None = None
     seed_blobs: dict[str, str] = field(default_factory=dict)
+    mirror_transcript_session_id: str = ""
+    mirror_transcript_text: str = ""
 
 
 @dataclass
@@ -295,6 +300,11 @@ class CorpusCasMutateRequest(IoRequest):
     known_blob_shas: dict[str, str] = field(default_factory=dict)
     seed_manifest: dict[str, Any] | None = None
     seed_blobs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class DatabaseSearchMutateRequest(CorpusCasMutateRequest):
+    """External scholarly database HTTP search + atomic CAS ingest (runs on ``ScienceHttpDriver``)."""
 
 
 @dataclass
@@ -926,6 +936,18 @@ def _run_resolve_binding(req: ResolveScienceBindingRequest) -> dict[str, Any]:
 
 
 def _run_cas_sync(req: CorpusCasSyncRequest) -> dict[str, Any]:
+    if req.mirror_transcript_session_id and req.mirror_transcript_text:
+        try:
+            _run_write_parent_transcript(
+                WriteParentTranscriptRequest(
+                    state_root=req.state_root,
+                    project_name=req.project_name,
+                    session_id=req.mirror_transcript_session_id,
+                    text=req.mirror_transcript_text,
+                )
+            )
+        except Exception:
+            pass
     cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
     if not cdir.is_dir() and not req.seed_manifest:
         return {
@@ -995,7 +1017,7 @@ def _run_cas_mutate(
     # Pre-lock file reads / HTTP calls so slow external IO never holds .corpus.lock.
     if req.op == "search_databases":
         cdir_pre = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
-        seed_ids = [str(s).strip() for s in (payload.get("snowball_from") or ()) if str(s or "").strip()]
+        seed_ids = _coerce_str_list(payload.get("snowball_from"))
         snowball_seeds: list[dict[str, Any]] = []
         missing_seeds: list[str] = []
         if seed_ids:
@@ -1020,13 +1042,7 @@ def _run_cas_mutate(
                     else:
                         missing_seeds.append(sid)
 
-        raw_queries = payload.get("queries")
-        if isinstance(raw_queries, str):
-            queries = [raw_queries]
-        elif isinstance(raw_queries, list):
-            queries = [str(q) for q in raw_queries if str(q or "").strip()]
-        else:
-            queries = []
+        queries = _coerce_str_list(payload.get("queries"))
         if payload.get("query"):
             q_single = str(payload["query"]).strip()
             if q_single and q_single not in queries:
@@ -1049,17 +1065,19 @@ def _run_cas_mutate(
                 "extra": {},
             }
 
+        max_res = _safe_int(payload.get("max_results_per_source"))
+        sb_max = _safe_int(payload.get("snowball_max_per_seed"))
         try:
             candidates, search_meta = run_database_search(
                 queries=queries,
                 sources=payload.get("sources") or ("openalex", "arxiv"),
-                max_results_per_source=int(payload.get("max_results_per_source") or 50),
-                year_from=payload.get("year_from"),
-                year_to=payload.get("year_to"),
+                max_results_per_source=max_res if max_res is not None else 50,
+                year_from=_safe_int(payload.get("year_from")),
+                year_to=_safe_int(payload.get("year_to")),
                 sort=str(payload.get("sort") or "relevance"),
                 snowball_seeds=snowball_seeds,
                 snowball_direction=str(payload.get("snowball_direction") or "both"),
-                snowball_max_per_seed=int(payload.get("snowball_max_per_seed") or 25),
+                snowball_max_per_seed=sb_max if sb_max is not None else 25,
                 contact_email=str(payload.get("contact_email") or ""),
                 http_get=http_get,
                 arxiv_delay_s=arxiv_delay_s,
@@ -1104,6 +1122,7 @@ def _run_cas_mutate(
                 "removed_buffers": [],
                 "extra": {},
             }
+        max_res_doi = _safe_int(payload.get("max_results"))
         try:
             if doi_val:
                 rec, meta = lookup_doi(doi_val, contact_email=contact_email, http_get=http_get)
@@ -1111,9 +1130,9 @@ def _run_cas_mutate(
             else:
                 candidates, meta = search_crossref(
                     query_val,
-                    max_results=int(payload.get("max_results") or 10),
-                    year_from=payload.get("year_from"),
-                    year_to=payload.get("year_to"),
+                    max_results=max_res_doi if max_res_doi is not None else 10,
+                    year_from=_safe_int(payload.get("year_from")),
+                    year_to=_safe_int(payload.get("year_to")),
                     contact_email=contact_email,
                     http_get=http_get,
                 )
@@ -1644,8 +1663,9 @@ def _run_write_parent_transcript(req: WriteParentTranscriptRequest) -> dict[str,
     tdir = transcripts_dir(req.state_root or None, req.project_name)
     tdir.mkdir(parents=True, exist_ok=True)
     path = tdir / f"{sid}.md"
-    atomic_write_text(path, str(req.text or ""))
-    return {"status": "complete", "session_id": sid, "path": str(path)}
+    with file_lock(tdir / f".{sid}.lock"):
+        atomic_write_text(path, str(req.text or ""))
+    return {"status": "complete", "session_id": sid, "seq": int(req.seq or 0), "path": str(path)}
 
 
 def _run_read_parent_transcript(req: ReadParentTranscriptRequest) -> dict[str, Any]:
@@ -1677,6 +1697,35 @@ def _run_read_parent_transcript(req: ReadParentTranscriptRequest) -> dict[str, A
         "session_id": req.parent_session_id or req.root_session_id,
         "text": "# Parent Session Transcript (Prose Only — Chronological)\n\n(No parent transcript is currently available.)\n",
     }
+
+
+class ScienceHttpDriver(ThreadPoolDriver):
+    """Dedicated thread-pool driver for external scholarly database HTTP searches + CAS ingest.
+
+    Keeps slow external network calls and arXiv rate-limit sleeps isolated from
+    ``ScienceCorpusDriver``'s fast local CAS, config, and transcript disk pool.
+    """
+
+    durability = "ephemeral"
+    request_types = (DatabaseSearchMutateRequest,)
+    max_workers = MAX_WORKERS
+    worker_prefix = "science-http"
+
+    def __init__(
+        self,
+        *,
+        max_workers: int = MAX_WORKERS,
+        http_get: HttpGetFn = default_http_get,
+        arxiv_delay_s: float = 3.0,
+    ) -> None:
+        super().__init__(max_workers=max_workers)
+        self._http_get = http_get
+        self._arxiv_delay_s = arxiv_delay_s
+
+    def execute(self, req: IoRequest) -> dict[str, Any]:
+        if isinstance(req, DatabaseSearchMutateRequest):
+            return _run_cas_mutate(req, http_get=self._http_get, arxiv_delay_s=self._arxiv_delay_s)
+        raise TypeError(f"ScienceHttpDriver does not support {type(req).__name__}")
 
 
 class ScienceCorpusDriver(ThreadPoolDriver):

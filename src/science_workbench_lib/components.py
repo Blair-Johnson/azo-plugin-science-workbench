@@ -11,6 +11,7 @@ from agent_utils.core.events import (
     InputReceived,
     IoCompleted,
     IoFailed,
+    IoInterrupted,
     RenderRequested,
     RunToolCall,
     SessionRestored,
@@ -23,7 +24,13 @@ from agent_zoo.core.feature_state import session_state
 from agent_zoo.core.models import InspectorDocument
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 from agent_zoo.durability import session_cwd
-from agent_zoo.events import EmitNotice, PublishInspector, SessionReady
+from agent_zoo.events import (
+    EmitNotice,
+    HistoryEdited,
+    PublishInspector,
+    SessionReady,
+    UserEntriesAppended,
+)
 from agent_zoo.features.commands import Arg, Command, CommandContext, CommandResult
 from agent_zoo.features.ui_panels import (
     UiActionEvent,
@@ -50,7 +57,10 @@ from science_workbench_lib.panels import (
     hide_all_panels,
     publish_active_panels,
 )
-from science_workbench_lib.parent_transcript import submit_parent_transcript_mirror
+from science_workbench_lib.parent_transcript import (
+    handle_parent_transcript_write_event,
+    submit_parent_transcript_mirror,
+)
 from science_workbench_lib.state import (
     PANEL_CATALOG_ID,
     PANEL_SOURCES_ID,
@@ -283,7 +293,7 @@ def _submit_root_binding_write(state: State, corpus_key: str, *, root_session_id
 class ScienceSetup:
     """Keep durable state registered, namespaces bound, and TUI synced with CAS corpus updates."""
 
-    handles = (InputReceived, RunToolCall, TurnSettled)
+    handles = (InputReceived, UserEntriesAppended, HistoryEdited, RunToolCall, TurnSettled)
     optional_reads = {"buffer_manager"}
     writes: set[str] = set()
     init: dict[str, Any] = {}
@@ -340,11 +350,13 @@ class ScienceStartup:
 class ScienceIoObserver:
     """Observe async BibTeX export, config load, buffer hydration, CAS sync, and corpus command IO."""
 
-    handles = (IoCompleted, IoFailed)
+    handles = (IoCompleted, IoFailed, IoInterrupted)
     reads: set[str] = set()
     writes: set[str] = set()
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        if handle_parent_transcript_write_event(event, state):
+            return
         if not isinstance(event, (IoCompleted, IoFailed)):
             return
         rt = workbench_runtime(state)

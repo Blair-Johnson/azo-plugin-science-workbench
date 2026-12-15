@@ -40,7 +40,7 @@ from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider
 from agent_utils.features.core import IoFence, ToolRunner
 from agent_zoo.core.feature_state import rlm_state, session_contract, session_state
-from agent_zoo.events import SessionDataReceived, SessionReady, UserEntriesAppended
+from agent_zoo.events import SessionDataReceived, SessionReady, ShutdownRequested, UserEntriesAppended
 
 from science_workbench_lib.corpus_driver import (
     ReadParentTranscriptRequest,
@@ -186,10 +186,26 @@ class ScienceReaderParentTranscriptSync:
         IoFailed,
         IoInterrupted,
         InterruptRequested,
+        ShutdownRequested,
     )
     reads: set[str] = set()
     optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
+
+    def on_deadline(self, tc: Any, state: State, emit: EmitFn) -> bool:
+        box = _parent_transcript_box(state)
+        pending: dict[Any, Any] = box.get("pending") or {}
+        op = getattr(tc, "waiting_op", None)
+        if op is not None and op in pending:
+            pending.pop(op, None)
+            state.io.cancel(op)
+            tc.waiting_op = None
+            tc._owner = None
+            tc.result = "ERROR: Timed out refreshing parent_transcript."
+            tc.error = True
+            emit(ToolCallFinished(tc))
+            return True
+        return False
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, (SessionReady, SessionRestored, UserEntriesAppended)):
@@ -270,6 +286,12 @@ class ScienceReaderParentTranscriptSync:
         if isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
+            for op in list(pending):
+                pending.pop(op, None)
+                state.io.cancel(op)
+            return
+
+        if isinstance(event, ShutdownRequested):
             for op in list(pending):
                 pending.pop(op, None)
                 state.io.cancel(op)

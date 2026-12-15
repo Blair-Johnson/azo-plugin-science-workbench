@@ -88,7 +88,11 @@ from science_workbench_lib.corpus_driver import (
     VerifierPoolRequest,
 )
 from science_workbench_lib.panels import publish_active_panels
-from science_workbench_lib.parent_transcript import submit_parent_transcript_mirror
+from science_workbench_lib.parent_transcript import (
+    can_mirror_parent_transcript,
+    render_prose_transcript,
+    submit_parent_transcript_mirror,
+)
 from science_workbench_lib.state import (
     PANEL_SOURCES_ID,
     allocate_job_id,
@@ -1592,6 +1596,11 @@ class AskSource(Tool):
             rt = workbench_runtime(state)
             ckey = effective_corpus_key(state, durable)
             seed_manifest, seed_blobs = _cas_seed_if_needed(state)
+            mirror_sid = ""
+            mirror_text = ""
+            if can_mirror_parent_transcript(state):
+                mirror_sid = str(session_state(state).session_id or "").strip()
+                mirror_text = render_prose_transcript(state)
             op = state.io.submit(
                 CorpusCasSyncRequest(
                     state_root=_state_root_str(state),
@@ -1601,11 +1610,17 @@ class AskSource(Tool):
                     known_blob_shas=known_blob_shas(state),
                     seed_manifest=seed_manifest,
                     seed_blobs=seed_blobs,
+                    mirror_transcript_session_id=mirror_sid,
+                    mirror_transcript_text=mirror_text,
                 ),
                 tag=TAG_ASK_CAS_SYNC,
-                meta={"corpus_key": ckey},
+                meta={"corpus_key": ckey, "mirror_transcript_sha": sha256_text(mirror_text) if mirror_text else ""},
             )
-            rt.corpus_ops[op] = {"op_type": "ask_cas_sync", "tc": tc}
+            rt.corpus_ops[op] = {
+                "op_type": "ask_cas_sync",
+                "tc": tc,
+                "mirror_transcript_sha": sha256_text(mirror_text) if mirror_text else "",
+            }
             tc._owner = self
             tc.waiting_op = op
         elif isinstance(event, (IoCompleted, IoFailed)):

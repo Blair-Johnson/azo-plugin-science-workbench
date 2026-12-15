@@ -29,11 +29,14 @@ if _SRC_DIR not in sys.path:
 
 from agent_utils.core.events import (
     Event,
+    InputReceived,
     IoCompleted,
     IoFailed,
     IoInterrupted,
     RenderRequested,
+    RunToolCall,
     SessionRestored,
+    TurnSettled,
 )
 from agent_utils.core.pipeline import EmitFn, Feature
 from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
@@ -42,12 +45,17 @@ from agent_utils.features.buffers import BufferManagerProvider
 from agent_utils.features.core import IoFence, RenderTransformRegistrar, ToolRunner
 from agent_zoo.core.feature_state import rlm_state, session_contract, session_state
 from agent_zoo.durability import acquire_turn_blocker, release_turn_blocker
-from agent_zoo.events import PacingCheck, SessionReady
+from agent_zoo.events import HistoryEdited, PacingCheck, SessionReady, UserEntriesAppended
 
 from science_workbench_lib.config import ScienceWorkbenchConfig, format_local_tools_guidance
 from science_workbench_lib.corpus_driver import (
     ResolveScienceBindingRequest,
     ScienceCorpusDriver,
+    ScienceHttpDriver,
+)
+from science_workbench_lib.parent_transcript import (
+    handle_parent_transcript_write_event,
+    submit_parent_transcript_mirror,
 )
 from science_workbench_lib.scanner import (
     ScanAbstracts,
@@ -301,6 +309,32 @@ class ScienceRlmPromptAddendum(RenderTransformRegistrar):
         return [first, *messages[1:]]
 
 
+class ScienceRlmTranscriptMirror:
+    """Keep a science-descended RLM parent's prose transcript mirrored for any ``science-reader`` it spawns."""
+
+    handles = (
+        InputReceived,
+        UserEntriesAppended,
+        HistoryEdited,
+        RunToolCall,
+        TurnSettled,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+    )
+    reads: set[str] = set()
+    writes: set[str] = set()
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        del emit
+        if handle_parent_transcript_write_event(event, state):
+            return
+        if isinstance(event, (IoCompleted, IoFailed, IoInterrupted)):
+            return
+        if science_tools_available(state, write=True, bridge_only=True):
+            submit_parent_transcript_mirror(state)
+
+
 def _bridge_tool(tool: Any) -> Any:
     tool._bridge_only = True
     return tool
@@ -313,6 +347,7 @@ def science_rlm_bridge_feature() -> Feature:
         depends_on={"core"},
         components=[
             ScienceRlmBridgeStartup(),
+            ScienceRlmTranscriptMirror(),
             ScienceRlmPromptAddendum(),
             ScienceJobHandler(),
             ScienceBufferSync(),
@@ -339,12 +374,12 @@ def science_rlm_bridge_feature() -> Feature:
         order=[
             IoFence,
             BufferManagerProvider,
-            {ScienceRlmBridgeStartup, ScienceJobHandler},
+            {ScienceRlmBridgeStartup, ScienceRlmTranscriptMirror, ScienceJobHandler},
             ToolRunner,
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
         ],
-        drivers=[ScienceCorpusDriver],
+        drivers=[ScienceCorpusDriver, ScienceHttpDriver],
         durable_state=SCIENCE_WORKBENCH_DURABLE_SPEC,
     )
 
