@@ -532,6 +532,8 @@ def _make_plan_id(
     json_schema: Mapping[str, Any],
     filter_field: str,
     tag_matches: str,
+    sort_by: str = "",
+    group_by: str = "",
 ) -> str:
     blob = json.dumps(
         {
@@ -540,12 +542,270 @@ def _make_plan_id(
             "schema": json_schema,
             "filter_field": filter_field,
             "tag_matches": tag_matches,
+            "sort_by": sort_by,
+            "group_by": group_by,
         },
         sort_keys=True,
         ensure_ascii=False,
     )
     digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:10]
     return f"scanplan_{digest}"
+
+
+_METADATA_SORT_FIELDS: dict[str, str] = {
+    "year": "number",
+    "citations": "number",
+    "title": "string",
+    "source_id": "string",
+}
+_METADATA_GROUP_FIELDS: set[str] = {"year"}
+
+
+class _RevOrd:
+    """Invert comparison order for strings/tuples in multi-key sort tuples."""
+
+    __slots__ = ("val",)
+
+    def __init__(self, val: Any) -> None:
+        self.val = val
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, _RevOrd):
+            return NotImplemented
+        return self.val > other.val
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _RevOrd):
+            return NotImplemented
+        return self.val == other.val
+
+
+def _schema_scalar_kind(field_schema: Any) -> str:
+    """Return 'number', 'boolean', 'string', or '' (non-scalar / complex)."""
+    if not isinstance(field_schema, Mapping):
+        return ""
+    if "anyOf" in field_schema and isinstance(field_schema["anyOf"], list):
+        non_null = [
+            sub
+            for sub in field_schema["anyOf"]
+            if isinstance(sub, Mapping) and sub.get("type") != "null"
+        ]
+        if len(non_null) == 1:
+            return _schema_scalar_kind(non_null[0])
+        return ""
+    t = field_schema.get("type")
+    if isinstance(t, list):
+        non_null_t = [x for x in t if x != "null"]
+        t = non_null_t[0] if len(non_null_t) == 1 else None
+    if t in ("integer", "number"):
+        return "number"
+    if t == "boolean":
+        return "boolean"
+    if t == "string":
+        return "string"
+    if "enum" in field_schema and isinstance(field_schema["enum"], list) and field_schema["enum"]:
+        first = field_schema["enum"][0]
+        if isinstance(first, bool):
+            return "boolean"
+        if isinstance(first, (int, float)):
+            return "number"
+        if isinstance(first, str):
+            return "string"
+    return ""
+
+
+def _normalize_sort_by(raw_sort_by: Any, json_schema: Mapping[str, Any]) -> str:
+    """Validate and normalize ``sort_by`` (prefix '-' desc, '+' asc; smart default when omitted)."""
+    props = json_schema.get("properties") if isinstance(json_schema.get("properties"), Mapping) else {}
+    raw = str(raw_sort_by or "").strip()
+    if not raw:
+        for candidate in ("relevance_score", "score"):
+            if candidate in props and _schema_scalar_kind(props[candidate]) == "number":
+                return f"-{candidate}"
+        return "-citations"
+
+    direction = ""
+    field = raw
+    if raw[0] in ("+", "-"):
+        direction = raw[0]
+        field = raw[1:].strip()
+    if not field:
+        raise ValueError("sort_by must specify a field name (e.g. '-relevance_score', '-citations', 'year').")
+
+    if field in props:
+        kind = _schema_scalar_kind(props[field])
+        if not kind:
+            raise ValueError(
+                f"sort_by field {field!r} has a non-scalar schema type ({props[field]!r}) and cannot be sorted."
+            )
+    elif field in _METADATA_SORT_FIELDS:
+        kind = _METADATA_SORT_FIELDS[field]
+    else:
+        allowed = sorted(set(props.keys()) | set(_METADATA_SORT_FIELDS.keys()))
+        raise ValueError(
+            f"Unknown sort_by field {field!r}. Allowed fields: {', '.join(allowed)}."
+        )
+
+    if not direction:
+        direction = "-" if kind in ("number", "boolean") else "+"
+    return f"{direction}{field}"
+
+
+def _normalize_group_by(raw_group_by: Any, json_schema: Mapping[str, Any]) -> str:
+    """Validate and normalize ``group_by`` to a scalar schema field or 'year'."""
+    props = json_schema.get("properties") if isinstance(json_schema.get("properties"), Mapping) else {}
+    field = str(raw_group_by or "").strip()
+    if not field:
+        return ""
+    if field in props:
+        kind = _schema_scalar_kind(props[field])
+        if not kind:
+            raise ValueError(
+                f"group_by field {field!r} has a non-scalar schema type ({props[field]!r}) and cannot be grouped."
+            )
+        return field
+    if field in _METADATA_GROUP_FIELDS:
+        return field
+    allowed = sorted(
+        [k for k, v in props.items() if _schema_scalar_kind(v)]
+        + list(_METADATA_GROUP_FIELDS)
+    )
+    raise ValueError(f"Unknown group_by field {field!r}. Allowed fields: {', '.join(allowed)}.")
+
+
+def _extract_item_field(item: Mapping[str, Any], field: str, json_schema: Mapping[str, Any]) -> Any:
+    props = json_schema.get("properties") if isinstance(json_schema.get("properties"), Mapping) else {}
+    if field in props:
+        data = item.get("data")
+        return data.get(field) if isinstance(data, Mapping) else None
+    return item.get(field)
+
+
+def _sort_scan_results(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    filter_field: str,
+    sort_by: str,
+    json_schema: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Deterministically rank scan results by filter_field (matches first), sort_by, citations, and source_id."""
+    normalized_sort = sort_by.strip() if sort_by else ""
+    descending = normalized_sort.startswith("-")
+    field = normalized_sort[1:] if normalized_sort[:1] in ("+", "-") else normalized_sort
+    props = json_schema.get("properties") if isinstance(json_schema.get("properties"), Mapping) else {}
+    kind = (
+        _schema_scalar_kind(props[field])
+        if field in props
+        else _METADATA_SORT_FIELDS.get(field, "string")
+    )
+
+    def _key(it: Mapping[str, Any]) -> tuple[Any, ...]:
+        match_rank = 0
+        if filter_field:
+            match_rank = 0 if _is_truthy_match(it.get("data"), filter_field) else 1
+
+        if field == "source_id":
+            sk = _source_sort_key(str(it.get("source_id") or ""))
+            primary: tuple[Any, ...] = (0, _RevOrd(sk) if descending else sk)
+        elif field:
+            val = _extract_item_field(it, field, json_schema)
+            if val is None or val == "":
+                primary = (1, 0)
+            elif kind == "boolean":
+                num = 1 if bool(val) else 0
+                primary = (0, -num if descending else num)
+            elif kind == "number":
+                try:
+                    num_f = float(val) if not isinstance(val, bool) else (1.0 if val else 0.0)
+                    primary = (0, -num_f if descending else num_f)
+                except (TypeError, ValueError):
+                    primary = (1, 0)
+            else:
+                sval = str(val).strip().casefold()
+                primary = (0, _RevOrd(sval) if descending else sval)
+        else:
+            primary = (0, 0)
+
+        cites = it.get("citations")
+        cites_key = (0, -int(cites)) if isinstance(cites, int) and not isinstance(cites, bool) else (1, 0)
+        return (match_rank, primary, cites_key, _source_sort_key(str(it.get("source_id") or "")))
+
+    return [dict(r) for r in sorted(results, key=_key)]
+
+
+def _compute_scan_breakdown(
+    results: Sequence[Mapping[str, Any]],
+    *,
+    json_schema: Mapping[str, Any],
+    group_by: str = "",
+    filter_field: str = "",
+) -> list[tuple[str, list[tuple[str, int]]]]:
+    """Compute concise value histograms for summary-worthy fields (enums, scores, booleans, group_by)."""
+    if not results:
+        return []
+    props = json_schema.get("properties") if isinstance(json_schema.get("properties"), Mapping) else {}
+    candidate_fields: list[str] = []
+    if group_by:
+        candidate_fields.append(group_by)
+    for k in props:
+        if k not in candidate_fields:
+            candidate_fields.append(k)
+
+    breakdowns: list[tuple[str, list[tuple[str, int]]]] = []
+    for field in candidate_fields:
+        if field == filter_field and field != group_by:
+            continue
+        fschema = props.get(field) if field in props else None
+        kind = _schema_scalar_kind(fschema) if fschema is not None else _METADATA_SORT_FIELDS.get(field, "")
+        if not kind:
+            continue
+        is_enum = isinstance(fschema, Mapping) and isinstance(fschema.get("enum"), list)
+        counts: dict[Any, int] = {}
+        max_str_len = 0
+        for item in results:
+            val = _extract_item_field(item, field, json_schema)
+            if val is None or val == "":
+                key: Any = "(unset)"
+            elif isinstance(val, bool):
+                key = "true" if val else "false"
+            else:
+                key = val
+                if isinstance(val, str):
+                    max_str_len = max(max_str_len, len(val))
+            counts[key] = counts.get(key, 0) + 1
+
+        # Skip high-cardinality or free-text fields unless explicitly requested via group_by.
+        if field != group_by:
+            if len(counts) > 12:
+                continue
+            if kind == "string" and not is_enum and (max_str_len > 48 or len(counts) >= max(4, len(results) // 2)):
+                continue
+
+        if kind == "number":
+            def _num_order(kv: tuple[Any, int]) -> tuple[int, float, str]:
+                k, _c = kv
+                if isinstance(k, (int, float)) and not isinstance(k, bool):
+                    return (0, -float(k), "")
+                return (1, 0.0, str(k))
+
+            ordered = [(str(k), c) for k, c in sorted(counts.items(), key=_num_order)]
+        else:
+            ordered = [(str(k), c) for k, c in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]).casefold()))]
+        breakdowns.append((field, ordered))
+        if len(breakdowns) >= 5:
+            break
+    return breakdowns
+
+
+def _format_breakdown_lines(breakdowns: Sequence[tuple[str, Sequence[tuple[str, int]]]], *, prefix: str = "  * ") -> list[str]:
+    out: list[str] = []
+    for field, pairs in breakdowns:
+        shown = pairs[:10]
+        body = ", ".join(f"{label} ({cnt})" for label, cnt in shown)
+        if len(pairs) > len(shown):
+            body += f", +{len(pairs) - len(shown)} more"
+        out.append(f"{prefix}{field}: {body}")
+    return out
 
 
 def _md_cell(raw: Any, *, max_len: int | None = None) -> str:
@@ -643,6 +903,38 @@ def _format_database_results_buffer(
     return "\n".join(lines) + "\n"
 
 
+def _render_scan_markdown_table(
+    items: Sequence[Mapping[str, Any]],
+    props: Sequence[str],
+    *,
+    omit_col: str = "",
+) -> list[str]:
+    shown_props = [p for p in props if p != omit_col]
+    cols = ["Source", "Year", "Cites", "Title", *shown_props]
+    out = [
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join("---" for _ in cols) + " |",
+    ]
+    for item in items:
+        sid = str(item.get("source_id") or "")
+        yr = str(item.get("year") if item.get("year") is not None else "—")
+        cites = str(item.get("citations") if item.get("citations") is not None else "—")
+        title = _md_cell(item.get("title") or "", max_len=70)
+        data = item.get("data") if isinstance(item.get("data"), Mapping) else {}
+        vals = [f"[{sid}]", yr, cites, title]
+        for p in shown_props:
+            v = data.get(p)
+            if isinstance(v, list):
+                s = ", ".join(str(x) for x in v)
+            elif v is None:
+                s = "—"
+            else:
+                s = str(v)
+            vals.append(_md_cell(s))
+        out.append("| " + " | ".join(vals) + " |")
+    return out
+
+
 def _format_scan_results_buffer(
     *,
     plan_id: str,
@@ -657,14 +949,26 @@ def _format_scan_results_buffer(
     tagged_ids: Sequence[str],
     tag_matches: str,
     tag_error: str = "",
+    sort_by: str = "",
+    group_by: str = "",
 ) -> str:
     props = list((json_schema.get("properties") or {}).keys())
+    breakdowns = _compute_scan_breakdown(
+        results,
+        json_schema=json_schema,
+        group_by=group_by,
+        filter_field=filter_field,
+    )
     lines = [
         f"# Abstract Scan Results ({plan_id})",
         f"- Scanner profile: `{scanner_profile or '(session default model)'}`",
         f"- Scanned: {len(results)} succeeded, {len(errors)} failed, "
         f"{len(skipped_no_abstract)} skipped (no abstract), {len(removed_ids)} removed",
     ]
+    if sort_by:
+        lines.append(f"- Ranked by: `{sort_by}`" + (f" (within `{filter_field}` matches first)" if filter_field else ""))
+    if group_by:
+        lines.append(f"- Grouped by: `{group_by}`")
     if filter_field:
         matched_cnt = sum(1 for r in results if _is_truthy_match(r.get("data"), filter_field))
         lines.append(f"- Matches (`{filter_field}` == true): {matched_cnt} / {len(results)}")
@@ -672,27 +976,51 @@ def _format_scan_results_buffer(
         lines.append(f"- Tagged `{tag_matches}`: {', '.join(f'[{sid}]' for sid in tagged_ids)}")
     if tag_error:
         lines.append(f"- Tagging warning: {tag_error}")
-    lines.extend(["", "## Prompt", prompt.strip(), "", "## Results Table"])
 
-    cols = ["Source", "Year", "Title", *props]
-    lines.append("| " + " | ".join(cols) + " |")
-    lines.append("| " + " | ".join("---" for _ in cols) + " |")
-    for item in results:
-        sid = str(item.get("source_id") or "")
-        yr = str(item.get("year") if item.get("year") is not None else "—")
-        title = _md_cell(item.get("title") or "", max_len=70)
-        data = item.get("data") if isinstance(item.get("data"), Mapping) else {}
-        vals = [f"[{sid}]", yr, title]
-        for p in props:
-            v = data.get(p)
-            if isinstance(v, list):
-                s = ", ".join(str(x) for x in v)
-            elif v is None:
-                s = "—"
+    if breakdowns:
+        lines.extend(["", "## Summary Breakdown"])
+        lines.extend(_format_breakdown_lines(breakdowns, prefix="- "))
+
+    lines.extend(["", "## Prompt", prompt.strip()])
+
+    if group_by and results:
+        grouped: dict[Any, list[Mapping[str, Any]]] = {}
+        for item in results:
+            gval = _extract_item_field(item, group_by, json_schema)
+            gkey: Any = "(unset)" if (gval is None or gval == "") else (
+                ("true" if gval else "false") if isinstance(gval, bool) else gval
+            )
+            grouped.setdefault(gkey, []).append(item)
+
+        fschema = (json_schema.get("properties") or {}).get(group_by)
+        gkind = _schema_scalar_kind(fschema) if fschema is not None else _METADATA_SORT_FIELDS.get(group_by, "")
+
+        def _group_order(kv: tuple[Any, list[Mapping[str, Any]]]) -> tuple[Any, ...]:
+            gk, gitems = kv
+            if gkind == "number":
+                if isinstance(gk, (int, float)) and not isinstance(gk, bool):
+                    return (0, -float(gk), "")
+                return (1, 0.0, str(gk))
+            match_cnt = (
+                sum(1 for it in gitems if _is_truthy_match(it.get("data"), filter_field))
+                if filter_field
+                else 0
+            )
+            return (0 if match_cnt > 0 else 1, -match_cnt, -len(gitems), str(gk).casefold())
+
+        lines.extend(["", f"## Results by {group_by}"])
+        for gkey, gitems in sorted(grouped.items(), key=_group_order):
+            if filter_field:
+                mc = sum(1 for it in gitems if _is_truthy_match(it.get("data"), filter_field))
+                sub_hdr = f"### {gkey} ({len(gitems)}; {mc} matched)"
             else:
-                s = str(v)
-            vals.append(_md_cell(s))
-        lines.append("| " + " | ".join(vals) + " |")
+                sub_hdr = f"### {gkey} ({len(gitems)})"
+            lines.extend(["", sub_hdr])
+            lines.extend(_render_scan_markdown_table(gitems, props, omit_col=group_by if group_by in props else ""))
+    else:
+        hdr = f"## Results Table (sorted by {sort_by})" if sort_by else "## Results Table"
+        lines.extend(["", hdr])
+        lines.extend(_render_scan_markdown_table(results, props))
 
     if errors:
         lines.extend(["", "## Failed Sources"])
@@ -711,6 +1039,8 @@ def _format_scan_results_buffer(
                 {
                     "plan_id": plan_id,
                     "scanner_profile": scanner_profile or "(session default)",
+                    "sort_by": sort_by,
+                    "group_by": group_by,
                     "results": list(results),
                     "errors": list(errors),
                     "skipped_no_abstract": list(skipped_no_abstract),
@@ -853,6 +1183,16 @@ def _render_scan_progress_buffer(
     if filter_field:
         matched_count = sum(1 for item in results.values() if _is_truthy_match(item.get("data"), filter_field))
         lines.append(f"matches ({filter_field}=true): {matched_count}/{succeeded}")
+    if results:
+        live_breakdowns = _compute_scan_breakdown(
+            list(results.values()),
+            json_schema=run.get("json_schema") or {},
+            group_by=str(run.get("group_by") or ""),
+            filter_field=filter_field,
+        )
+        if live_breakdowns:
+            lines.append("breakdown:")
+            lines.extend(_format_breakdown_lines(live_breakdowns, prefix="  * "))
     if elapsed_s > 0.0:
         timing_parts = [f"elapsed: {_format_duration_short(elapsed_s)}"]
         if done > 0:
@@ -1556,6 +1896,8 @@ class ScanAbstracts(Tool):
         limit: int | None = None,
         filter_field: str = "",
         tag_matches: str = "",
+        sort_by: str = "",
+        group_by: str = "",
     ) -> str:
         """Plan, execute, or cancel a single-abstract-per-call structured scan over corpus abstracts.
 
@@ -1577,6 +1919,8 @@ class ScanAbstracts(Tool):
             limit: Optional cap on number of abstracts to include (also bounded by ``limits.max_scan_sources``).
             filter_field: Optional boolean field name in ``schema`` (e.g. ``"relevant"``) used to count matches, rank matches first, and select items for ``tag_matches``.
             tag_matches: Optional tag applied automatically to sources where ``filter_field`` is truthy.
+            sort_by: Optional ranking field (e.g. ``"-relevance_score"``, ``"-citations"``, ``"-year"``, or any scalar schema field; prefix ``"-"`` for descending, ``"+"`` for ascending). Defaults to descending ``relevance_score``/``score`` when present, otherwise descending ``citations``.
+            group_by: Optional scalar schema field (e.g. ``"category"``) or ``"year"`` used to group the results buffer into ranked subsections.
         """
         raise NotImplementedError("ScanAbstracts runs via handle()")
 
@@ -1700,13 +2044,12 @@ class ScanAbstracts(Tool):
                     ordered_results.append(cancelled["results"][sid])
                 elif sid in (cancelled.get("errors") or {}):
                     ordered_errors.append({"source_id": sid, "error": cancelled["errors"][sid]})
-            if filter_field:
-                ordered_results.sort(
-                    key=lambda it: (
-                        0 if _is_truthy_match(it.get("data"), filter_field) else 1,
-                        _source_sort_key(str(it.get("source_id") or "")),
-                    )
-                )
+            ordered_results = _sort_scan_results(
+                ordered_results,
+                filter_field=filter_field,
+                sort_by=str(cancelled.get("sort_by") or ""),
+                json_schema=cancelled.get("json_schema") or {},
+            )
             partial_buf_id = ""
             if ordered_results or ordered_errors:
                 partial_text = _format_scan_results_buffer(
@@ -1722,6 +2065,8 @@ class ScanAbstracts(Tool):
                     tagged_ids=[],
                     tag_matches=str(cancelled.get("tag_matches") or ""),
                     tag_error="Skipped auto-tagging because scan was cancelled before completion.",
+                    sort_by=str(cancelled.get("sort_by") or ""),
+                    group_by=str(cancelled.get("group_by") or ""),
                 )
                 partial_buf_id = _create_scratch(
                     state,
@@ -1971,6 +2316,13 @@ class ScanAbstracts(Tool):
             return
 
         try:
+            sort_by = _normalize_sort_by(args.get("sort_by"), json_schema)
+            group_by = _normalize_group_by(args.get("group_by"), json_schema)
+        except Exception as exc:
+            _finish(f"ERROR: Invalid organization parameter: {exc}", error=True)
+            return
+
+        try:
             selection = filter_sources_for_scan(
                 durable,
                 rt,
@@ -2014,6 +2366,8 @@ class ScanAbstracts(Tool):
             json_schema=json_schema,
             filter_field=filter_field,
             tag_matches=tag_matches,
+            sort_by=sort_by,
+            group_by=group_by,
         )
         scanner_profile = str(cfg.profiles.scanner or "").strip()
 
@@ -2040,6 +2394,8 @@ class ScanAbstracts(Tool):
             "truncated_ids": list(selection["truncated_ids"]),
             "filter_field": filter_field,
             "tag_matches": tag_matches,
+            "sort_by": sort_by,
+            "group_by": group_by,
             "plan_buffer_id": buf_id,
             "est_input_tokens": cost["est_input_tokens"],
             "est_output_tokens": cost["est_output_tokens"],
@@ -2063,6 +2419,7 @@ class ScanAbstracts(Tool):
             f"- Estimated tokens (assuming 0% cache hits): ~{cost['est_input_tokens']:,} input + ~{cost['est_output_tokens']:,} output",
             "- Estimated cost brackets: " + " | ".join(bracket_parts),
             f"- Scanner profile (/config): {scanner_profile or '(not set — will inherit active session model)'}",
+            f"- Output organization: sort_by={sort_by}" + (f", group_by={group_by}" if group_by else ""),
         ]
         if not scanner_profile:
             lines.append(
@@ -2126,6 +2483,8 @@ class ScanAbstracts(Tool):
             "limit",
             "filter_field",
             "tag_matches",
+            "sort_by",
+            "group_by",
         )
         conflicting = [
             k
@@ -2186,6 +2545,8 @@ class ScanAbstracts(Tool):
             "json_schema": copy.deepcopy(dict(plan["json_schema"])),
             "filter_field": str(plan.get("filter_field") or ""),
             "tag_matches": str(plan.get("tag_matches") or ""),
+            "sort_by": str(plan.get("sort_by") or _normalize_sort_by("", plan["json_schema"])),
+            "group_by": str(plan.get("group_by") or ""),
             "scanner_profile": str(cfg.profiles.scanner or "").strip(),
             "max_concurrency": max(1, int(cfg.limits.max_concurrent_scanners)),
             "queue": queue,
@@ -2320,14 +2681,13 @@ class ScanAbstracts(Tool):
             elif sid in run["errors"]:
                 ordered_errors.append({"source_id": sid, "error": run["errors"][sid]})
 
-        # Sort matches first (preserving numeric source_id order within each group).
-        if filter_field:
-            ordered_results.sort(
-                key=lambda it: (
-                    0 if _is_truthy_match(it.get("data"), filter_field) else 1,
-                    _source_sort_key(str(it.get("source_id") or "")),
-                )
-            )
+        # Rank results deterministically by filter_field (matches first), sort_by, citations, and source_id.
+        ordered_results = _sort_scan_results(
+            ordered_results,
+            filter_field=filter_field,
+            sort_by=str(run.get("sort_by") or ""),
+            json_schema=run.get("json_schema") or {},
+        )
 
         tag_matches = str(run.get("tag_matches") or "").strip()
         if tag_matches and matched_ids and not rt.rlm_readonly:
@@ -2393,6 +2753,8 @@ class ScanAbstracts(Tool):
         plan_id = str(run["plan_id"])
         filter_field = str(run.get("filter_field") or "")
         tag_matches = str(run.get("tag_matches") or "")
+        sort_by = str(run.get("sort_by") or "")
+        group_by = str(run.get("group_by") or "")
         scanner_profile = str(run.get("scanner_profile") or "")
         removed_ids = list(run.get("removed_ids") or ())
         circuit_reason = str(run.get("circuit_broken_reason") or "")
@@ -2410,9 +2772,17 @@ class ScanAbstracts(Tool):
             tagged_ids=tagged_ids,
             tag_matches=tag_matches,
             tag_error=tag_error,
+            sort_by=sort_by,
+            group_by=group_by,
         )
         buf_id = _create_scratch(state, name=f"<scan_abstracts:{plan_id}>", content=buf_text)
 
+        breakdowns = _compute_scan_breakdown(
+            ordered_results,
+            json_schema=run["json_schema"],
+            group_by=group_by,
+            filter_field=filter_field,
+        )
         total_planned = int(run.get("planned_count") or len(run["ordered_ids"]))
         lines = [
             f"Completed scan_abstracts ({plan_id}): "
@@ -2421,28 +2791,33 @@ class ScanAbstracts(Tool):
             + (f", {len(removed_ids)} removed" if removed_ids else "")
             + ".",
             f"- Scanner profile: {scanner_profile or '(session default model)'} (1 isolated call per abstract)",
+            f"- Organized by: sort_by={sort_by or '(default)'}" + (f", group_by={group_by}" if group_by else ""),
         ]
         if circuit_reason:
             lines.append(f"WARNING: Aborted remaining queued scans early (circuit breaker): {circuit_reason}")
         if filter_field:
             lines.append(f"- Matches ({filter_field}=true): {len(matched_ids)}/{len(ordered_results)}")
+        if breakdowns:
+            lines.append("- Breakdown:")
+            lines.extend(_format_breakdown_lines(breakdowns, prefix="  * "))
         if tag_matches and tagged_ids:
             lines.append(f"- Auto-tagged {len(tagged_ids)} matched source(s) with '{tag_matches}'.")
         if tag_error:
             lines.append(f"WARNING: Failed to apply tag_matches={tag_matches!r}: {tag_error}")
         if buf_id:
-            lines.append(f"- Complete structured JSON + Markdown table saved in scratch buffer {buf_id}.")
+            lines.append(f"- Complete structured JSON + organized Markdown table saved in scratch buffer {buf_id}.")
 
         preview_items = ordered_results[:12]
         if preview_items:
-            lines.append("Preview:")
+            lines.append(f"Top {len(preview_items)} Preview (ranked by {sort_by or 'default'}):")
             for item in preview_items:
                 sid = item["source_id"]
                 yr = item.get("year") if item.get("year") is not None else "n.d."
+                cites = f", {item['citations']} cites" if item.get("citations") is not None else ""
                 compact_data = json.dumps(item.get("data") or {}, ensure_ascii=False)
                 if len(compact_data) > 180:
                     compact_data = compact_data[:177] + "..."
-                lines.append(f"  - [{sid}] ({yr}) {str(item.get('title') or '')[:65]} -> {compact_data}")
+                lines.append(f"  - [{sid}] ({yr}{cites}) {str(item.get('title') or '')[:65]} -> {compact_data}")
             if len(ordered_results) > len(preview_items):
                 lines.append(f"  ... (+{len(ordered_results) - len(preview_items)} more in {buf_id or 'results'})")
 
@@ -2625,6 +3000,7 @@ class ScanAbstracts(Tool):
                     "source_id": sid,
                     "title": str(src.get("title") or ""),
                     "year": src.get("year"),
+                    "citations": src.get("citations"),
                     "data": parsed_obj,
                 }
                 if sid not in run["completed_order"]:

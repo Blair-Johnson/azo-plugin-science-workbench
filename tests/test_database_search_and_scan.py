@@ -1232,3 +1232,101 @@ def test_live_progress_buffer_rolling_updates_and_cancel_job_preserves_partial_r
     assert "should_not_apply_on_cancel" not in workbench_state(sess.state).sources["src_01"]["tags"]
     assert workbench_runtime(sess.state).scan_runs == {}
     assert workbench_runtime(sess.state).background_status_active is False
+
+
+def test_scan_abstracts_sort_by_group_by_and_distribution_breakdown(tmp_path: Path) -> None:
+    canned = {
+        "Low Score Paper": {"relevant": True, "relevance_score": 3, "category": "harness", "models": ["A"], "note": "ok"},
+        "High Score Low Cites": {"relevant": True, "relevance_score": 5, "category": "search", "models": ["B"], "note": "great"},
+        "High Score High Cites": {"relevant": True, "relevance_score": 5, "category": "search", "models": ["C"], "note": "best"},
+        "Non Match High Score": {"relevant": False, "relevance_score": 4, "category": "other", "models": [], "note": "off-topic"},
+    }
+
+    def _llm(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        user_text = str(req.messages[-1].get("content") or "")
+        for title, obj in canned.items():
+            if title in user_text:
+                return {"content": json.dumps(obj)}
+        return {"content": json.dumps({"relevant": False, "relevance_score": 1, "category": "other", "models": [], "note": "x"})}
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_llm)
+    papers = [
+        ("Low Score Paper", 2026, 200),
+        ("High Score Low Cites", 2026, 5),
+        ("High Score High Cites", 2026, 120),
+        ("Non Match High Score", 2025, 999),
+    ]
+    for i, (title, yr, cites) in enumerate(papers, 1):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": title, "year": yr, "citations": cites, "abstract": f"Abstract for {title}.", "tags": ["org"]},
+            call_id=f"reg_org_{i}",
+        )
+
+    schema_str = '{"relevant": "bool", "relevance_score": "int", "category": ["search", "harness", "other"], "models": "list[str]", "note": "str"}'
+
+    # Invalid sort_by (non-scalar array field) and unknown group_by must fail at plan time.
+    bad_sort = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"prompt": "Classify", "schema": schema_str, "tags": ["org"], "sort_by": "models"},
+        call_id="bad_sort",
+    )
+    assert bad_sort.error and "non-scalar" in (bad_sort.result or "")
+
+    bad_group = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"prompt": "Classify", "schema": schema_str, "tags": ["org"], "group_by": "nonexistent"},
+        call_id="bad_group",
+    )
+    assert bad_group.error and "Unknown group_by" in (bad_group.result or "")
+
+    # Valid plan with default smart sort_by (-relevance_score -> -citations) and group_by="category".
+    tp = _run_tool(
+        sim,
+        "scan_abstracts",
+        {
+            "prompt": "Classify",
+            "schema": schema_str,
+            "tags": ["org"],
+            "filter_field": "relevant",
+            "group_by": "category",
+        },
+        call_id="plan_org",
+    )
+    assert not tp.error
+    assert "sort_by=-relevance_score, group_by=category" in (tp.result or "")
+    plan_id = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp.result or "").group(1)
+
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=4),
+    )
+    te = _run_tool(sim, "scan_abstracts", {"plan_id": plan_id}, call_id="exec_org")
+    assert not te.error
+    out = te.result or ""
+    assert "Organized by: sort_by=-relevance_score, group_by=category" in out
+    assert "- Breakdown:" in out
+    assert "category: search (2), harness (1), other (1)" in out
+    assert "relevance_score: 5 (2), 4 (1), 3 (1)" in out
+
+    # Inline top preview MUST rank matches by score desc, then citations desc (src_03 before src_02 before src_01 before src_04).
+    pos_3 = out.index("[src_03]")
+    pos_2 = out.index("[src_02]")
+    pos_1 = out.index("[src_01]")
+    pos_4 = out.index("[src_04]")
+    assert pos_3 < pos_2 < pos_1 < pos_4
+
+    # Results scratch buffer must contain ## Summary Breakdown and grouped ### subsections!
+    m_buf = re.search(r"scratch buffer (buf_[0-9a-f]+)", out)
+    assert m_buf is not None
+    buf_text = sess.state.buffer_manager.get(m_buf.group(1)).text
+    assert "## Summary Breakdown" in buf_text
+    assert "## Results by category" in buf_text
+    assert "### search (2; 2 matched)" in buf_text
+    assert "### harness (1; 1 matched)" in buf_text
+    assert "### other (1; 0 matched)" in buf_text
+    # Within ### search, High Score High Cites (src_03, 120 cites) must appear before High Score Low Cites (src_02, 5 cites).
+    assert buf_text.index("| [src_03] |") < buf_text.index("| [src_02] |")
