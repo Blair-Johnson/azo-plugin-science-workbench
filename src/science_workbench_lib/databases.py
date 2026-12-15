@@ -13,10 +13,12 @@ All HTTP calls accept an injectable ``http_get`` callable so unit tests run 100%
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 import html
 import http.client
 import json
+import math
 import os
 import re
 import time
@@ -662,6 +664,7 @@ def snowball_openalex(
                         parsed = _parse_openalex_work(raw_work)
                         if parsed is not None:
                             parsed["tags"] = list(parsed.get("tags") or []) + ["snowball:forward", f"cites:{seed_label}"]
+                            parsed["_seed_links"] = [seed_label]
                             records.append(parsed)
             elif st == 429:
                 warnings.append(
@@ -709,6 +712,7 @@ def snowball_openalex(
                             parsed = _parse_openalex_work(raw_work)
                             if parsed is not None:
                                 parsed["tags"] = list(parsed.get("tags") or []) + ["snowball:backward", f"cited_by:{seed_label}"]
+                                parsed["_seed_links"] = [seed_label]
                                 records.append(parsed)
                                 collected_back += 1
                                 if collected_back >= per_seed:
@@ -1229,6 +1233,22 @@ def _merge_candidate(base: dict[str, Any], incoming: Mapping[str, Any]) -> None:
     if inc_notes and inc_notes not in base_notes:
         base["notes"] = f"{base_notes} | {inc_notes}" if base_notes else inc_notes
 
+    existing_seeds = list(base.get("_seed_links") or [])
+    for sl in incoming.get("_seed_links") or ():
+        if sl and sl not in existing_seeds:
+            existing_seeds.append(str(sl))
+    if existing_seeds:
+        base["_seed_links"] = existing_seeds
+
+    existing_refs = list(base.get("referenced_works") or [])
+    if incoming.get("referenced_works"):
+        seen_refs = set(existing_refs)
+        for rw in incoming.get("referenced_works") or ():
+            if rw and rw not in seen_refs:
+                existing_refs.append(str(rw))
+                seen_refs.add(str(rw))
+        base["referenced_works"] = existing_refs
+
 
 def dedupe_and_merge_candidates(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Conservatively deduplicate candidate records across providers.
@@ -1280,6 +1300,376 @@ def dedupe_and_merge_candidates(candidates: Sequence[Mapping[str, Any]]) -> list
     return merged
 
 
+# ---------------------------------------------------------------------------
+# Automatic Corpus-Guided Scoring & Reranking (Citation Graph + Abstract Lexical)
+# ---------------------------------------------------------------------------
+
+_LEXICAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about", "above", "across", "after", "against", "all", "also", "although", "among",
+        "and", "any", "are", "around", "because", "been", "before", "being", "between", "both",
+        "but", "can", "could", "data", "demonstrate", "demonstrates", "different", "does",
+        "during", "each", "either", "even", "existing", "experiment", "experiments", "find",
+        "findings", "first", "for", "from", "further", "given", "has", "have", "having", "here",
+        "high", "however", "how", "improve", "improved", "improves", "including", "into",
+        "introduce", "introduced", "introduces", "its", "large", "less", "many", "may", "method",
+        "methods", "model", "models", "more", "most", "much", "multiple", "need", "new", "not",
+        "novel", "often", "one", "only", "other", "our", "out", "over", "paper", "performance",
+        "present", "presents", "prior", "problem", "propose", "proposed", "proposes", "provide",
+        "provides", "recent", "related", "remain", "remains", "report", "result", "results",
+        "same", "second", "several", "show", "shown", "shows", "significant", "similar", "since",
+        "some", "state", "study", "such", "system", "systems", "task", "tasks", "than", "that",
+        "the", "their", "them", "then", "there", "these", "they", "this", "those", "three",
+        "through", "thus", "time", "two", "under", "use", "used", "using", "various", "very",
+        "via", "was", "well", "were", "what", "when", "where", "whether", "which", "while",
+        "who", "why", "wide", "with", "within", "without", "work", "works", "would", "yet",
+    }
+)
+_WORD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}")
+_OA_NOTE_ID_RE = re.compile(r"\bOpenAlex:\s*(W\d+)\b", re.IGNORECASE)
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 5 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 6 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 5 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
+def _tokenize_field_text(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in _WORD_RE.findall(str(text or "").lower()):
+        tok = raw.strip("_-")
+        if len(tok) < 3 or tok.isdigit():
+            continue
+        if tok in _LEXICAL_STOPWORDS:
+            continue
+        stemmed = _stem_token(tok)
+        if len(stemmed) < 3 or stemmed in _LEXICAL_STOPWORDS:
+            continue
+        out.append(stemmed)
+    return out
+
+
+def _extract_weighted_doc_features(
+    *,
+    title: str = "",
+    abstract: str = "",
+    findings: str = "",
+) -> tuple[dict[str, float], int, bool]:
+    """Extract unigram + bigram term weights emphasizing abstracts (not title-only)."""
+    title_toks = _tokenize_field_text(title)
+    abs_toks = _tokenize_field_text(abstract)
+    find_toks = _tokenize_field_text(findings)
+    has_abs = bool(abs_toks or find_toks)
+
+    weights: dict[str, float] = {}
+    for toks, base_w in ((abs_toks, 1.0), (find_toks, 1.0), (title_toks, 1.2)):
+        for t in toks:
+            weights[t] = weights.get(t, 0.0) + base_w
+        # Adjacent content-word bigrams sharpen technical phrase matching on short abstracts.
+        for a, b in zip(toks, toks[1:]):
+            if a != b:
+                bg = f"{a}__{b}"
+                weights[bg] = weights.get(bg, 0.0) + (base_w * 1.4)
+
+    doc_len = len(abs_toks) + len(find_toks) + len(title_toks)
+    return weights, max(1, doc_len), has_abs
+
+
+def _fetch_corpus_citation_graph(
+    corpus_positives: Sequence[Mapping[str, Any]],
+    *,
+    contact_email: str = "",
+    http_get: HttpGetFn = default_http_get,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_S,
+) -> tuple[set[str], Counter[str], set[str]]:
+    """Fetch OpenAlex work IDs and outgoing reference sets for verified/pinned corpus positives in <=2 batched calls."""
+    pos_wids: set[str] = set()
+    dois_to_lookup: list[str] = []
+    wids_to_fetch: list[str] = []
+    seen_dois: set[str] = set()
+    seen_wids: set[str] = set()
+
+    for src in list(corpus_positives)[:50]:
+        if not isinstance(src, Mapping):
+            continue
+        notes = str(src.get("notes") or "")
+        m_oa = _OA_NOTE_ID_RE.search(notes)
+        wid = str(src.get("openalex_id") or (m_oa.group(1) if m_oa else "")).strip()
+        if wid and _OPENALEX_WORK_ID_RE.match(wid):
+            pos_wids.add(wid)
+            if wid not in seen_wids:
+                seen_wids.add(wid)
+                wids_to_fetch.append(wid)
+            continue
+        doi = normalize_doi(str(src.get("doi") or ""))
+        if doi and doi not in seen_dois:
+            seen_dois.add(doi)
+            dois_to_lookup.append(doi)
+
+    if not wids_to_fetch and not dois_to_lookup:
+        return pos_wids, Counter(), set()
+
+    headers = {"User-Agent": _user_agent(contact_email, env_var="OPENALEX_EMAIL")}
+    api_key = str(os.environ.get("OPENALEX_API_KEY") or "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    ref_to_pos_count: Counter[str] = Counter()
+    all_pos_refs: set[str] = set()
+
+    def _consume_results(items: Sequence[Any]) -> None:
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            wid_item = str(item.get("id") or "").rsplit("/", 1)[-1].strip()
+            if wid_item and _OPENALEX_WORK_ID_RE.match(wid_item):
+                pos_wids.add(wid_item)
+            refs = _extract_valid_oa_refs(item.get("referenced_works"))
+            for r in set(refs):
+                ref_to_pos_count[r] += 1
+                all_pos_refs.add(r)
+
+    if wids_to_fetch:
+        params = urllib.parse.urlencode(
+            {
+                "filter": f"openalex:{'|'.join(wids_to_fetch[:50])}",
+                "per-page": str(min(50, len(wids_to_fetch))),
+                "select": "id,doi,referenced_works",
+            }
+        )
+        st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, min(timeout, 12.0))
+        if not err and st == 200:
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")):
+                    _consume_results(data["results"])
+            except Exception:
+                pass
+
+    if dois_to_lookup:
+        doi_filter = "|".join(f"https://doi.org/{d}" for d in dois_to_lookup[:50])
+        params = urllib.parse.urlencode(
+            {
+                "filter": f"doi:{doi_filter}",
+                "per-page": str(min(50, len(dois_to_lookup))),
+                "select": "id,doi,referenced_works",
+            }
+        )
+        st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, min(timeout, 12.0))
+        if not err and st == 200:
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")):
+                    _consume_results(data["results"])
+            except Exception:
+                pass
+
+    return pos_wids, ref_to_pos_count, all_pos_refs
+
+
+def score_and_rerank_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    corpus_positives: Sequence[Mapping[str, Any]] = (),
+    corpus_negatives: Sequence[Mapping[str, Any]] = (),
+    sort: str = "relevance",
+    has_snowball: bool = False,
+    fetch_citation_graph: bool = False,
+    contact_email: str = "",
+    http_get: HttpGetFn = default_http_get,
+    timeout: float = DEFAULT_HTTP_TIMEOUT_S,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Compute deterministic citation-graph overlap and abstract-rich lexical corpus affinity on candidates."""
+    if not candidates:
+        return candidates, {"reranked": False, "positive_pool": len(corpus_positives), "negative_pool": len(corpus_negatives)}
+
+    pos_list = [p for p in corpus_positives if isinstance(p, Mapping)]
+    neg_list = [n for n in corpus_negatives if isinstance(n, Mapping)]
+
+    for rec in candidates:
+        seeds = rec.get("_seed_links")
+        if isinstance(seeds, list) and seeds:
+            rec["seed_overlap"] = len(set(seeds))
+        elif has_snowball:
+            rec["seed_overlap"] = 0
+
+    pos_wids: set[str] = set()
+    ref_to_pos_count: Counter[str] = Counter()
+    pos_refs_union: set[str] = set()
+    if fetch_citation_graph and pos_list:
+        pos_wids, ref_to_pos_count, pos_refs_union = _fetch_corpus_citation_graph(
+            pos_list,
+            contact_email=contact_email,
+            http_get=http_get,
+            timeout=timeout,
+        )
+
+    any_citation_signal = False
+    for rec in candidates:
+        oa_id = str(rec.get("openalex_id") or "").strip()
+        cand_refs = set(rec.get("referenced_works") or ())
+        direct_citing_pos = int(ref_to_pos_count.get(oa_id, 0)) if oa_id else 0
+        direct_cited_pos = len(cand_refs & pos_wids) if (cand_refs and pos_wids) else 0
+        corpus_links = direct_citing_pos + direct_cited_pos
+        shared_refs = len(cand_refs & pos_refs_union) if (cand_refs and pos_refs_union) else 0
+        if corpus_links > 0:
+            rec["corpus_links"] = corpus_links
+        if shared_refs > 0:
+            rec["shared_refs"] = shared_refs
+        if rec.get("seed_overlap", 0) > 0 or corpus_links > 0 or shared_refs > 0:
+            any_citation_signal = True
+
+    pos_feats = [
+        _extract_weighted_doc_features(
+            title=str(p.get("title") or ""),
+            abstract=str(p.get("abstract") or ""),
+            findings=str(p.get("findings") or ""),
+        )
+        for p in pos_list
+    ]
+    pos_feats = [f for f in pos_feats if f[0]]
+    neg_feats = [
+        _extract_weighted_doc_features(
+            title=str(n.get("title") or ""),
+            abstract=str(n.get("abstract") or ""),
+        )
+        for n in neg_list
+    ]
+    neg_feats = [f for f in neg_feats if f[0]]
+
+    has_lexical_model = bool(pos_feats)
+    if has_lexical_model:
+        cand_feats = [
+            _extract_weighted_doc_features(
+                title=str(c.get("title") or ""),
+                abstract=str(c.get("abstract") or ""),
+            )
+            for c in candidates
+        ]
+        all_docs = [*pos_feats, *neg_feats, *cand_feats]
+        n_docs = len(all_docs)
+        avg_len = sum(d[1] for d in all_docs) / max(1, n_docs)
+        df: Counter[str] = Counter()
+        for wmap, _dlen, _ha in all_docs:
+            for term in wmap:
+                df[term] += 1
+
+        def _vectorize(wmap: Mapping[str, float], doc_len: int) -> dict[str, float]:
+            len_norm = 1.0 / (0.5 + 0.5 * (doc_len / max(1.0, avg_len)))
+            vec: dict[str, float] = {}
+            norm_sq = 0.0
+            for term, raw_tf in wmap.items():
+                idf = math.log(1.0 + (n_docs + 1.0) / (df[term] + 1.0))
+                val = (1.0 + math.log(max(1.0, raw_tf))) * len_norm * idf
+                vec[term] = val
+                norm_sq += val * val
+            if norm_sq <= 0.0:
+                return {}
+            inv_norm = 1.0 / math.sqrt(norm_sq)
+            return {t: v * inv_norm for t, v in vec.items()}
+
+        pos_vecs = [_vectorize(w, dl) for w, dl, _ha in pos_feats]
+        neg_vecs = [_vectorize(w, dl) for w, dl, _ha in neg_feats]
+
+        centroid: dict[str, float] = {}
+        inv_pos = 1.0 / max(1, len(pos_vecs))
+        for pv in pos_vecs:
+            for t, v in pv.items():
+                centroid[t] = centroid.get(t, 0.0) + v * inv_pos
+        if neg_vecs:
+            neg_weight = 0.35 / len(neg_vecs)
+            for nv in neg_vecs:
+                for t, v in nv.items():
+                    if t in centroid:
+                        centroid[t] = max(0.0, centroid[t] - v * neg_weight)
+        c_norm_sq = sum(v * v for v in centroid.values() if v > 0.0)
+        if c_norm_sq > 0.0:
+            inv_cn = 1.0 / math.sqrt(c_norm_sq)
+            centroid = {t: v * inv_cn for t, v in centroid.items() if v > 0.0}
+        else:
+            centroid = {}
+
+        if centroid:
+            for rec, (cw, cdl, c_has_abs) in zip(candidates, cand_feats):
+                cvec = _vectorize(cw, cdl)
+                dot = sum(v * centroid.get(t, 0.0) for t, v in cvec.items())
+                if not c_has_abs:
+                    dot *= 0.75
+                rec["corpus_affinity"] = round(max(0.0, min(1.0, dot)), 3)
+
+    reranked = False
+    clean_sort = str(sort or "relevance").strip().lower()
+    if clean_sort == "corpus" and (has_lexical_model or any_citation_signal):
+        n = len(candidates)
+        idx_list = list(range(n))
+        rrf_scores: dict[int, float] = {i: 0.45 / (60.0 + i + 1.0) for i in idx_list}
+
+        if any_citation_signal:
+            cit_ranked = sorted(
+                idx_list,
+                key=lambda i: (
+                    -int(candidates[i].get("seed_overlap") or 0),
+                    -int(candidates[i].get("corpus_links") or 0),
+                    -int(candidates[i].get("shared_refs") or 0),
+                    i,
+                ),
+            )
+            for rank, idx in enumerate(cit_ranked, 1):
+                c = candidates[idx]
+                if (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0 or (c.get("shared_refs") or 0) > 0:
+                    rrf_scores[idx] += 1.35 / (60.0 + rank)
+
+        if has_lexical_model:
+            lex_ranked = sorted(
+                idx_list,
+                key=lambda i: (-float(candidates[i].get("corpus_affinity") or 0.0), i),
+            )
+            for rank, idx in enumerate(lex_ranked, 1):
+                if float(candidates[idx].get("corpus_affinity") or 0.0) > 0.0:
+                    rrf_scores[idx] += 1.0 / (60.0 + rank)
+
+        order = sorted(
+            idx_list,
+            key=lambda i: (
+                -rrf_scores[i],
+                -int(candidates[i].get("seed_overlap") or 0),
+                -int(candidates[i].get("corpus_links") or 0),
+                -float(candidates[i].get("corpus_affinity") or 0.0),
+                i,
+            ),
+        )
+        candidates = [candidates[i] for i in order]
+        reranked = True
+    elif has_snowball and clean_sort == "relevance":
+        candidates = sorted(
+            candidates,
+            key=lambda rec: (
+                -int(rec.get("seed_overlap") or 0),
+                -int(rec.get("corpus_links") or 0),
+                -int(rec.get("shared_refs") or 0),
+                -float(rec.get("corpus_affinity") or 0.0),
+                -(int(rec["citations"]) if isinstance(rec.get("citations"), int) else -1),
+            ),
+        )
+        reranked = True
+
+    return candidates, {
+        "reranked": reranked,
+        "sort": clean_sort,
+        "positive_pool": len(pos_feats),
+        "negative_pool": len(neg_feats),
+        "positive_citation_nodes": len(pos_wids),
+        "any_citation_signal": any_citation_signal,
+    }
+
+
 def run_database_search(
     *,
     queries: Sequence[str] | str = (),
@@ -1291,12 +1681,18 @@ def run_database_search(
     snowball_seeds: Sequence[Mapping[str, Any]] = (),
     snowball_direction: str = "both",
     snowball_max_per_seed: int = 25,
+    corpus_positives: Sequence[Mapping[str, Any]] = (),
+    corpus_negatives: Sequence[Mapping[str, Any]] = (),
     contact_email: str = "",
     http_get: HttpGetFn = default_http_get,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
     arxiv_delay_s: float = 3.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Run deterministic queries across keyless scholarly databases and merge results."""
+    clean_sort = str(sort or "relevance").strip().lower()
+    if clean_sort not in {"relevance", "date", "citations", "corpus"}:
+        raise ValueError(f"Unsupported sort {sort!r}; expected one of 'relevance', 'date', 'citations', 'corpus'.")
+    provider_sort = "relevance" if clean_sort == "corpus" else clean_sort
     raw_sources = _coerce_str_list(sources) if sources else ["openalex", "arxiv"]
     clean_sources: list[str] = []
     for s in raw_sources:
@@ -1333,7 +1729,7 @@ def run_database_search(
                     max_results=max_results_per_source,
                     year_from=year_from,
                     year_to=year_to,
-                    sort=sort,
+                    sort=provider_sort,
                     contact_email=contact_email,
                     http_get=http_get,
                     timeout=timeout,
@@ -1347,7 +1743,7 @@ def run_database_search(
                     max_results=max_results_per_source,
                     year_from=year_from,
                     year_to=year_to,
-                    sort=sort,
+                    sort=provider_sort,
                     contact_email=contact_email,
                     http_get=http_get,
                     timeout=timeout,
@@ -1384,11 +1780,31 @@ def run_database_search(
         warnings.extend(sb_meta.get("warnings") or ())
 
     merged = dedupe_and_merge_candidates(raw_hits)
+    fetch_cit_graph = bool(corpus_positives) and (
+        "openalex" in clean_sources or bool(seeds_list) or clean_sort == "corpus"
+    )
+    merged, corpus_rank_meta = score_and_rerank_candidates(
+        merged,
+        corpus_positives=corpus_positives,
+        corpus_negatives=corpus_negatives,
+        sort=clean_sort,
+        has_snowball=bool(seeds_list),
+        fetch_citation_graph=fetch_cit_graph,
+        contact_email=contact_email,
+        http_get=http_get,
+        timeout=timeout,
+    )
+    if clean_sort == "corpus" and not corpus_rank_meta.get("reranked"):
+        warnings.append(
+            "sort='corpus' requested, but no verified/pinned papers with abstracts or citation links exist in the corpus yet; "
+            "keeping provider relevance order."
+        )
     return merged, {
         "raw_count": len(raw_hits),
         "deduped_count": len(merged),
         "provider_stats": provider_stats,
         "warnings": warnings,
+        "corpus_ranking": corpus_rank_meta,
         "openalex_api_key_used": bool(str(os.environ.get("OPENALEX_API_KEY") or "").strip()),
     }
 
@@ -1405,6 +1821,7 @@ __all__ = [
     "normalize_title_key",
     "reconstruct_openalex_abstract",
     "run_database_search",
+    "score_and_rerank_candidates",
     "search_arxiv",
     "search_crossref",
     "search_openalex",

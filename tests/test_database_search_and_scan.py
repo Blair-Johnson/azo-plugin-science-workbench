@@ -1571,3 +1571,202 @@ def test_review_m4_set_status_does_not_clobber_active_foreground_llm(tmp_path: P
     emitted.clear()
     _sync_science_background_status(sess.state, emitted.append)
     assert not any(isinstance(e, SetStatus) for e in emitted)
+
+
+def test_corpus_guided_reranking_abstract_rocchio_citation_overlap_and_explicit_sort(tmp_path: Path) -> None:
+    from science_workbench_lib.databases import score_and_rerank_candidates
+
+    # Pure unit check: two candidates with equally generic titles, distinguishable ONLY via abstracts + citation overlap!
+    positives = [
+        {
+            "id": "src_pos_1",
+            "title": "Study One",
+            "abstract": "We study exhaustive agentic search and citation verification over scientific literature corpora using bibliographic coupling.",
+            "openalex_id": "W100",
+        },
+        {
+            "id": "src_pos_2",
+            "title": "Study Two",
+            "abstract": "Systematic literature screening with single-abstract classifiers improves recall and prevents citation fabrication.",
+            "openalex_id": "W200",
+        },
+    ]
+    negatives = [
+        {
+            "id": "src_neg_1",
+            "title": "Robotics Manipulation",
+            "abstract": "Dexterous robotic grasping and torque control for warehouse bin picking.",
+        }
+    ]
+    cands = [
+        {
+            "title": "Benchmark Analysis A",
+            "abstract": "Dexterous robotic grasping and torque control for warehouse bin picking and actuator latency.",
+            "openalex_id": "W901",
+            "referenced_works": ["W999"],
+        },
+        {
+            "title": "Benchmark Analysis B",
+            "abstract": "Exhaustive agentic search over scientific literature corpora with bibliographic coupling and citation verification.",
+            "openalex_id": "W902",
+            "referenced_works": ["W100", "W200", "W500"],
+        },
+    ]
+
+    # Fake OpenAlex batched citation lookup for W100 and W200
+    def _fake_oa(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        payload = {
+            "results": [
+                {"id": "https://openalex.org/W100", "referenced_works": ["https://openalex.org/W500", "https://openalex.org/W902"]},
+                {"id": "https://openalex.org/W200", "referenced_works": ["https://openalex.org/W500"]},
+            ]
+        }
+        return 200, json.dumps(payload).encode("utf-8"), {}
+
+    # 1. sort="relevance" preserves provider order (A before B) while still attaching signals!
+    scored_rel, meta_rel = score_and_rerank_candidates(
+        [dict(c) for c in cands],
+        corpus_positives=positives,
+        corpus_negatives=negatives,
+        sort="relevance",
+        fetch_citation_graph=True,
+        http_get=_fake_oa,
+    )
+    assert meta_rel["reranked"] is False
+    assert scored_rel[0]["title"] == "Benchmark Analysis A"
+    assert scored_rel[1]["corpus_affinity"] > scored_rel[0]["corpus_affinity"]
+    # W902 cites W100 & W200 (+2) AND is cited by W100 (+1) = 3 direct corpus_links; shares W500 (+1 shared_refs)!
+    assert scored_rel[1]["corpus_links"] == 3
+    assert scored_rel[1]["shared_refs"] == 1
+
+    # 2. Explicit sort="corpus" reranks B ahead of A via RRF!
+    scored_corp, meta_corp = score_and_rerank_candidates(
+        [dict(c) for c in cands],
+        corpus_positives=positives,
+        corpus_negatives=negatives,
+        sort="corpus",
+        fetch_citation_graph=True,
+        http_get=_fake_oa,
+    )
+    assert meta_corp["reranked"] is True
+    assert scored_corp[0]["title"] == "Benchmark Analysis B"
+
+    # 3. End-to-end tool check: retrieval fields persist onto ingested sources' fields!
+    def _search_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        if "filter=openalex:" in url or "filter=doi:" in url:
+            return _fake_oa(url, headers, timeout)
+        if "api.openalex.org/works" in url:
+            return (
+                200,
+                json.dumps(
+                    {
+                        "meta": {"count": 2},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W901",
+                                "display_name": "Benchmark Analysis A",
+                                "publication_year": 2026,
+                                "cited_by_count": 50,
+                                "authorships": [],
+                                "abstract_inverted_index": {"Dexterous": [0], "robotic": [1], "grasping": [2], "torque": [3]},
+                                "referenced_works": ["https://openalex.org/W999"],
+                            },
+                            {
+                                "id": "https://openalex.org/W902",
+                                "display_name": "Benchmark Analysis B",
+                                "publication_year": 2026,
+                                "cited_by_count": 2,
+                                "authorships": [],
+                                "abstract_inverted_index": {
+                                    "Exhaustive": [0],
+                                    "agentic": [1],
+                                    "search": [2],
+                                    "citation": [3],
+                                    "verification": [4],
+                                    "scientific": [5],
+                                    "literature": [6],
+                                },
+                                "referenced_works": ["https://openalex.org/W100", "https://openalex.org/W500"],
+                            },
+                        ],
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        return 404, b"{}", {}
+
+    sess, sim, _ = _build_test_session(tmp_path, http_get=_search_http)
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Seed Verified Paper",
+            "year": 2026,
+            "abstract": "Exhaustive agentic search and citation verification over scientific literature corpora.",
+            "notes": "OpenAlex: W100",
+            "pinned": True,
+        },
+        call_id="reg_pos",
+    )
+    tc = _run_tool(
+        sim,
+        "search_databases",
+        {"query": "benchmark analysis", "sources": ["openalex"], "sort": "corpus"},
+        call_id="db_corp_sort",
+    )
+    assert not tc.error
+    out = tc.result or ""
+    assert "reranked by corpus signals" in out
+    # Benchmark Analysis B must rank first in Preview despite having fewer citations (2 vs 50)!
+    assert out.index("Benchmark Analysis B") < out.index("Benchmark Analysis A")
+    # Persisted retrieval fields must be queryable via list_sources(where=...)!
+    tl = _run_tool(sim, "list_sources", {"where": "corpus_links >= 1"}, call_id="ls_links")
+    assert not tl.error and "Benchmark Analysis B" in (tl.result or "")
+
+
+def test_scan_abstracts_large_dry_run_surfaces_corpus_calibration_anchors(tmp_path: Path) -> None:
+    sess, sim, _ = _build_test_session(tmp_path)
+    # 1 pinned positive anchor, 1 excluded negative anchor, and 20 unverified candidates.
+    _run_tool(
+        sim,
+        "register_source",
+        {"title": "Verified Anchor", "year": 2026, "abstract": "Anchor abstract.", "pinned": True, "tags": ["pool"]},
+        call_id="r_pos",
+    )
+    _run_tool(
+        sim,
+        "register_source",
+        {"title": "Excluded Negative", "year": 2026, "abstract": "Negative abstract.", "tags": ["pool", "excluded"]},
+        call_id="r_neg",
+    )
+    for i in range(1, 21):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": f"Candidate {i}", "year": 2026, "abstract": f"Abstract body {i}.", "tags": ["pool"]},
+            call_id=f"r_c_{i}",
+        )
+
+    # Small pilot (<20 abstracts) -> NO calibration tip noise!
+    t_small = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"prompt": "Screen", "source_ids": ["src_01", "src_02", "src_03"], "save_fields": False},
+        call_id="p_small",
+    )
+    assert not t_small.error
+    assert "Calibration tip" not in (t_small.result or "")
+
+    # Large batch (>=20 abstracts) -> emits Calibration tip citing positive & negative anchors + save_fields=False!
+    t_large = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"prompt": "Screen all", "tags": ["pool"]},
+        call_id="p_large",
+    )
+    assert not t_large.error
+    out = t_large.result or ""
+    assert "Calibration tip" in out
+    assert "known positive anchors ([src_01])" in out
+    assert "known negative/excluded examples ([src_02])" in out
+    assert "save_fields=False" in out

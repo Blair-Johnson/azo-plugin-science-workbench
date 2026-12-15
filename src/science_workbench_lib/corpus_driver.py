@@ -1020,27 +1020,68 @@ def _run_cas_mutate(
         seed_ids = _coerce_str_list(payload.get("snowball_from"))
         snowball_seeds: list[dict[str, Any]] = []
         missing_seeds: list[str] = []
-        if seed_ids:
-            cdir_pre.mkdir(parents=True, exist_ok=True)
-            with file_lock(cdir_pre / ".corpus.lock"):
-                pre_manifest = _load_or_migrate_manifest_unlocked(
-                    cdir_pre,
-                    corpus_key=req.corpus_key,
-                    project_name=req.project_name,
-                    seed_manifest=req.seed_manifest,
-                    seed_blobs=req.seed_blobs,
+        corpus_positives: list[dict[str, Any]] = []
+        corpus_negatives: list[dict[str, Any]] = []
+        _neg_tags = {"excluded", "screened_out", "irrelevant", "rejected"}
+
+        cdir_pre.mkdir(parents=True, exist_ok=True)
+        with file_lock(cdir_pre / ".corpus.lock"):
+            pre_manifest = _load_or_migrate_manifest_unlocked(
+                cdir_pre,
+                corpus_key=req.corpus_key,
+                project_name=req.project_name,
+                seed_manifest=req.seed_manifest,
+                seed_blobs=req.seed_blobs,
+            )
+            pre_sources = (
+                pre_manifest.get("sources")
+                if isinstance(pre_manifest, dict) and isinstance(pre_manifest.get("sources"), dict)
+                else {}
+            )
+            for sid in seed_ids:
+                raw_seed = pre_sources.get(sid)
+                if isinstance(raw_seed, dict):
+                    snowball_seeds.append(dict(raw_seed))
+                else:
+                    missing_seeds.append(sid)
+
+            # Hydrate verified/pinned positive pool and excluded negative pool (including tracked abstract blobs!)
+            for sid, raw_src in pre_sources.items():
+                if not isinstance(raw_src, dict):
+                    continue
+                vstat = str(raw_src.get("verification_status") or "unverified")
+                is_pinned = bool(raw_src.get("pinned"))
+                src_tags = {str(t).lower() for t in (raw_src.get("tags") or ())}
+                fmap = raw_src.get("fields") if isinstance(raw_src.get("fields"), dict) else {}
+                is_neg = bool(src_tags & _neg_tags) or any(
+                    str(fmap.get(k) or "").lower() in {"exclude", "drop"}
+                    for k in ("focus_area", "priority_tier", "idea_category", "category")
                 )
-                pre_sources = (
-                    pre_manifest.get("sources")
-                    if isinstance(pre_manifest, dict) and isinstance(pre_manifest.get("sources"), dict)
-                    else {}
-                )
-                for sid in seed_ids:
-                    raw_seed = pre_sources.get(sid)
-                    if isinstance(raw_seed, dict):
-                        snowball_seeds.append(dict(raw_seed))
-                    else:
-                        missing_seeds.append(sid)
+                is_pos = (vstat == "verified" or is_pinned) and not is_neg
+                if not is_pos and not is_neg:
+                    continue
+                abs_text = str(raw_src.get("abstract") or "").strip()
+                if not abs_text:
+                    abs_rel = str(raw_src.get("abstract_blob_rel") or "").strip()
+                    if abs_rel:
+                        blob_path = cdir_pre / abs_rel
+                        try:
+                            if blob_path.is_file():
+                                abs_text = blob_path.read_text(encoding="utf-8").strip()
+                        except OSError:
+                            pass
+                entry = {
+                    "id": sid,
+                    "title": str(raw_src.get("title") or ""),
+                    "abstract": abs_text,
+                    "findings": str(raw_src.get("findings") or ""),
+                    "doi": str(raw_src.get("doi") or ""),
+                    "notes": str(raw_src.get("notes") or ""),
+                }
+                if is_pos and len(corpus_positives) < 50:
+                    corpus_positives.append(entry)
+                elif is_neg and len(corpus_negatives) < 50:
+                    corpus_negatives.append(entry)
 
         queries = _coerce_str_list(payload.get("queries"))
         if payload.get("query"):
@@ -1078,6 +1119,8 @@ def _run_cas_mutate(
                 snowball_seeds=snowball_seeds,
                 snowball_direction=str(payload.get("snowball_direction") or "both"),
                 snowball_max_per_seed=sb_max if sb_max is not None else 25,
+                corpus_positives=corpus_positives,
+                corpus_negatives=corpus_negatives,
                 contact_email=str(payload.get("contact_email") or ""),
                 http_get=http_get,
                 arxiv_delay_s=arxiv_delay_s,

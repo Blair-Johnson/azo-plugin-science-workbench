@@ -1918,6 +1918,15 @@ def apply_batch_ingest_sources(
             except (TypeError, ValueError):
                 year_val = None
 
+        retrieval_fields: dict[str, Any] = {}
+        for rk in ("seed_overlap", "corpus_links", "shared_refs", "corpus_affinity"):
+            rv = raw.get(rk)
+            if rv is not None:
+                if rk == "corpus_affinity":
+                    retrieval_fields[rk] = rv
+                elif isinstance(rv, int) and not isinstance(rv, bool) and rv > 0:
+                    retrieval_fields[rk] = rv
+
         dup = _find_duplicate_source_conservative(
             durable, title=title, doi=doi, arxiv_id=arxiv_id
         )
@@ -1934,6 +1943,8 @@ def apply_batch_ingest_sources(
                 if dup.get("citations") is None and citations_val is not None:
                     dup["citations"] = citations_val
                     mutated = True
+                if retrieval_fields and merge_source_fields(dup, retrieval_fields):
+                    mutated = True
             summary_rows.append(
                 {
                     "source_id": sid,
@@ -1948,6 +1959,7 @@ def apply_batch_ingest_sources(
                     "venue": str(dup.get("venue") or ""),
                     "url": str(dup.get("url") or ""),
                     "providers": list(raw.get("providers") or ()),
+                    **retrieval_fields,
                 }
             )
             continue
@@ -1967,6 +1979,7 @@ def apply_batch_ingest_sources(
                     "venue": str(raw.get("venue") or ""),
                     "url": str(raw.get("url") or ""),
                     "providers": list(raw.get("providers") or ()),
+                    **retrieval_fields,
                 }
             )
             continue
@@ -1985,6 +1998,8 @@ def apply_batch_ingest_sources(
             notes=str(raw.get("notes") or ""),
         )
         sid = str(src["id"])
+        if retrieval_fields:
+            merge_source_fields(src, retrieval_fields)
         durable.sources[sid] = src
         if abstract_text:
             abs_buf, _ = set_source_buffer_metadata(src, rt, kind="abstract", text=abstract_text)
@@ -2007,6 +2022,7 @@ def apply_batch_ingest_sources(
                 "venue": str(src.get("venue") or ""),
                 "url": str(src.get("url") or ""),
                 "providers": list(raw.get("providers") or ()),
+                **retrieval_fields,
             }
         )
 

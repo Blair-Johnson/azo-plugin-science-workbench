@@ -954,13 +954,26 @@ def _format_database_results_buffer(
         lines.append("- Warnings:")
         for w in warnings:
             lines.append(f"  - {w}")
-    lines.extend(
-        [
-            "",
-            "| Source | State | Year | Cites | Abstract | Providers | Venue | Title |",
-            "| --- | --- | ---: | ---: | --- | --- | --- | --- |",
-        ]
+    has_signals = any(
+        any(r.get(k) is not None for k in ("seed_overlap", "corpus_links", "shared_refs", "corpus_affinity"))
+        for r in rows
     )
+    if has_signals:
+        lines.extend(
+            [
+                "",
+                "| Source | State | Year | Cites | Seeds | Links | Refs | Affinity | Abstract | Providers | Venue | Title |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "| Source | State | Year | Cites | Abstract | Providers | Venue | Title |",
+                "| --- | --- | ---: | ---: | --- | --- | --- | --- |",
+            ]
+        )
     for row in rows:
         sid = str(row.get("source_id") or "")
         sid_disp = f"[{sid}]" if sid else "—"
@@ -971,7 +984,16 @@ def _format_database_results_buffer(
         provs = _md_cell(",".join(str(p) for p in (row.get("providers") or ())) or "—")
         venue = _md_cell(row.get("venue") or "—", max_len=45)
         title = _md_cell(row.get("title") or "")
-        lines.append(f"| {sid_disp} | {st} | {yr} | {ct} | {has_abs} | {provs} | {venue} | {title} |")
+        if has_signals:
+            so = str(row["seed_overlap"]) if row.get("seed_overlap") is not None else "—"
+            cl = str(row["corpus_links"]) if row.get("corpus_links") is not None else "—"
+            sr = str(row["shared_refs"]) if row.get("shared_refs") is not None else "—"
+            aff = f"{float(row['corpus_affinity']):.2f}" if row.get("corpus_affinity") is not None else "—"
+            lines.append(
+                f"| {sid_disp} | {st} | {yr} | {ct} | {so} | {cl} | {sr} | {aff} | {has_abs} | {provs} | {venue} | {title} |"
+            )
+        else:
+            lines.append(f"| {sid_disp} | {st} | {yr} | {ct} | {has_abs} | {provs} | {venue} | {title} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1713,6 +1735,15 @@ class _DatabaseSearchBaseTool(Tool):
         elif smeta.get("provider"):
             lines.append(f"Provider: {smeta['provider']}")
 
+        crank = smeta.get("corpus_ranking") if isinstance(smeta.get("corpus_ranking"), Mapping) else {}
+        if crank.get("positive_pool") or crank.get("any_citation_signal"):
+            rank_mode = "reranked by corpus signals" if crank.get("reranked") else "scored against corpus (provider order preserved; pass sort='corpus' to rerank)"
+            lines.append(
+                f"Corpus signals ({rank_mode}): {int(crank.get('positive_pool') or 0)} positive / "
+                f"{int(crank.get('negative_pool') or 0)} negative corpus paper(s), "
+                f"{int(crank.get('positive_citation_nodes') or 0)} OpenAlex citation node(s)."
+            )
+
         if buf_id:
             lines.append(f"Full results table saved in scratch buffer {buf_id}.")
 
@@ -1727,8 +1758,16 @@ class _DatabaseSearchBaseTool(Tool):
                 prefix = f"[{sid}] ({r.get('status', '')})" if sid else f"({r.get('status', '')})"
                 yr = r.get("year") if r.get("year") is not None else "n.d."
                 cites = f", {r['citations']} cites" if r.get("citations") is not None else ""
-                abs_flag = "abs" if r.get("has_abstract") else "no-abs"
-                lines.append(f"  - {prefix} {yr}{cites} [{abs_flag}] — {str(r.get('title') or '')[:110]}")
+                sig_bits = ["abs" if r.get("has_abstract") else "no-abs"]
+                if r.get("seed_overlap"):
+                    sig_bits.append(f"seeds={r['seed_overlap']}")
+                if r.get("corpus_links"):
+                    sig_bits.append(f"links={r['corpus_links']}")
+                if r.get("shared_refs"):
+                    sig_bits.append(f"refs={r['shared_refs']}")
+                if r.get("corpus_affinity") is not None:
+                    sig_bits.append(f"aff={float(r['corpus_affinity']):.2f}")
+                lines.append(f"  - {prefix} {yr}{cites} [{' | '.join(sig_bits)}] — {str(r.get('title') or '')[:110]}")
             if len(rows) > len(preview_rows):
                 lines.append(f"  ... (+{len(rows) - len(preview_rows)} more in {buf_id or 'corpus'})")
 
@@ -1950,7 +1989,7 @@ class SearchDatabases(_DatabaseSearchBaseTool):
             max_results_per_source: Max results fetched per query per source (1-200, default 50).
             year_from: Optional earliest publication year filter (inclusive).
             year_to: Optional latest publication year filter (inclusive).
-            sort: Ranking order: ``"relevance"`` (default), ``"date"``, or ``"citations"``.
+            sort: Ranking order: ``"relevance"`` (default), ``"corpus"`` (RRF rerank using verified/pinned corpus citation overlap + abstract lexical affinity), ``"date"``, or ``"citations"``. Snowball queries rank by seed overlap + corpus signals automatically under ``"relevance"`` or ``"corpus"``.
             snowball_from: Optional list of existing ``src_XX`` IDs to expand via OpenAlex citation graph.
             snowball_direction: ``"both"`` (default), ``"backward"`` (references), or ``"forward"`` (citing works).
             snowball_max_per_seed: Max papers per direction per seed during snowballing (1-100, default 25).
@@ -2726,6 +2765,50 @@ class ScanAbstracts(Tool):
             lines.append(f"- Ignored unknown source_id(s): {', '.join(selection['unknown_ids'])}")
         if buf_id:
             lines.append(f"- Full target paper list written to scratch buffer {buf_id} (inspect with view/grep to review or narrow scope).")
+        if len(scannable_ids) >= 20:
+            pos_anchors: list[str] = []
+            neg_anchors: list[str] = []
+            _neg_tags = {"excluded", "screened_out", "irrelevant", "rejected"}
+            for cand_sid in sorted(
+                durable.sources.keys(),
+                key=lambda s: (
+                    0 if durable.sources[s].get("pinned") else 1,
+                    0 if durable.sources[s].get("verification_status") == "verified" else 1,
+                    _source_sort_key(s),
+                ),
+            ):
+                csrc = durable.sources.get(cand_sid)
+                if not isinstance(csrc, Mapping) or not _abstract_text_for_source(durable, rt, cand_sid):
+                    continue
+                ctags = {str(t).lower() for t in (csrc.get("tags") or ())}
+                cf = csrc.get("fields") if isinstance(csrc.get("fields"), Mapping) else {}
+                is_neg = bool(ctags & _neg_tags) or any(
+                    str(cf.get(k) or "").lower() in {"exclude", "drop"}
+                    for k in ("focus_area", "priority_tier", "idea_category", "category")
+                )
+                is_pos = (bool(csrc.get("pinned")) or csrc.get("verification_status") == "verified") and not is_neg
+                if is_pos and len(pos_anchors) < 5:
+                    pos_anchors.append(cand_sid)
+                elif is_neg and len(neg_anchors) < 3:
+                    neg_anchors.append(cand_sid)
+            sample_unverified = [s for s in scannable_ids if s not in pos_anchors and s not in neg_anchors][:3]
+            pilot_ids = [*pos_anchors[:4], *(neg_anchors[:2] or sample_unverified[:2]), *sample_unverified[:2]]
+            pilot_ids = list(dict.fromkeys(pilot_ids))[:8]
+            anchor_note_parts: list[str] = []
+            if pos_anchors:
+                anchor_note_parts.append(f"known positive anchors ({', '.join(f'[{s}]' for s in pos_anchors)})")
+            if neg_anchors:
+                anchor_note_parts.append(f"known negative/excluded examples ({', '.join(f'[{s}]' for s in neg_anchors)})")
+            elif sample_unverified:
+                anchor_note_parts.append(f"sample candidates ({', '.join(f'[{s}]' for s in sample_unverified)})")
+            anchor_summary = " + ".join(anchor_note_parts) if anchor_note_parts else "a small sample of ~6-10 papers"
+            pilot_arg = f"source_ids={pilot_ids!r}, save_fields=False" if pilot_ids else "limit=8, save_fields=False"
+            lines.append(
+                f"Calibration tip ({len(scannable_ids)} abstracts is a classifier deployment — Stage-1 false negatives are irreversible): "
+                f"before executing the full plan, consider testing your prompt and schema on {anchor_summary} "
+                f"via scan_abstracts(..., {pilot_arg}) to check whether known relevant papers pass and whether graded scores or "
+                "per-criterion exclusion flags separate borderline cases cleanly."
+            )
         lines.append(
             f"To execute this exact plan, call scan_abstracts(plan_id={plan_id!r}). "
             "Or adjust your filters (tags, exclude_tags, where, year_from, year_to, min_citations, query, limit, source_ids) to create a tighter plan."
