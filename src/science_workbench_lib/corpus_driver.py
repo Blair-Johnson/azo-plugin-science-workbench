@@ -101,6 +101,10 @@ def bindings_dir(state_root: str | Path | None, project_name: str) -> Path:
     return plugin_project_dir(state_root, project_name) / "bindings"
 
 
+def transcripts_dir(state_root: str | Path | None, project_name: str) -> Path:
+    return plugin_project_dir(state_root, project_name) / "transcripts"
+
+
 def tree_pool_dir(state_root: str | Path | None, project_name: str, root_session_id: str) -> Path:
     rsid = validate_corpus_segment(root_session_id, kind="root_session_id")
     return plugin_project_dir(state_root, project_name) / "trees" / rsid
@@ -155,6 +159,26 @@ class SaveScienceConfigRequest(IoRequest):
 
     state_root: str = ""
     config: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class WriteParentTranscriptRequest(IoRequest):
+    """Atomically persist a parent session's trimmed prose-only transcript for ``science-reader``."""
+
+    state_root: str
+    project_name: str
+    session_id: str
+    text: str
+
+
+@dataclass
+class ReadParentTranscriptRequest(IoRequest):
+    """Read the latest live prose-only parent transcript on demand."""
+
+    state_root: str
+    project_name: str
+    parent_session_id: str
+    root_session_id: str = ""
 
 
 @dataclass
@@ -1615,6 +1639,46 @@ def _run_verifier_pool(req: VerifierPoolRequest) -> dict[str, Any]:
         raise ValueError(f"Unknown VerifierPoolRequest action: {req.action!r}")
 
 
+def _run_write_parent_transcript(req: WriteParentTranscriptRequest) -> dict[str, Any]:
+    sid = validate_corpus_segment(req.session_id, kind="session_id")
+    tdir = transcripts_dir(req.state_root or None, req.project_name)
+    tdir.mkdir(parents=True, exist_ok=True)
+    path = tdir / f"{sid}.md"
+    atomic_write_text(path, str(req.text or ""))
+    return {"status": "complete", "session_id": sid, "path": str(path)}
+
+
+def _run_read_parent_transcript(req: ReadParentTranscriptRequest) -> dict[str, Any]:
+    tdir = transcripts_dir(req.state_root or None, req.project_name)
+    candidates: list[str] = []
+    for raw in (req.parent_session_id, req.root_session_id):
+        clean = str(raw or "").strip()
+        if clean and clean not in candidates:
+            candidates.append(clean)
+    for raw_sid in candidates:
+        try:
+            sid = validate_corpus_segment(raw_sid, kind="session_id")
+        except ValueError:
+            continue
+        path = tdir / f"{sid}.md"
+        if path.is_file():
+            try:
+                return {
+                    "status": "complete",
+                    "found": True,
+                    "session_id": sid,
+                    "text": path.read_text(encoding="utf-8"),
+                }
+            except Exception:
+                continue
+    return {
+        "status": "complete",
+        "found": False,
+        "session_id": req.parent_session_id or req.root_session_id,
+        "text": "# Parent Session Transcript (Prose Only — Chronological)\n\n(No parent transcript is currently available.)\n",
+    }
+
+
 class ScienceCorpusDriver(ThreadPoolDriver):
     """Unified thread-pool driver for Science Workbench config, corpus persistence, and file clips."""
 
@@ -1622,6 +1686,8 @@ class ScienceCorpusDriver(ThreadPoolDriver):
     request_types = (
         LoadScienceConfigRequest,
         SaveScienceConfigRequest,
+        WriteParentTranscriptRequest,
+        ReadParentTranscriptRequest,
         SaveCorpusBlobRequest,
         IngestFileToCorpusRequest,
         HydrateCorpusBuffersRequest,
@@ -1654,6 +1720,10 @@ class ScienceCorpusDriver(ThreadPoolDriver):
             return _run_load_config(req)
         if isinstance(req, SaveScienceConfigRequest):
             return _run_save_config(req)
+        if isinstance(req, WriteParentTranscriptRequest):
+            return _run_write_parent_transcript(req)
+        if isinstance(req, ReadParentTranscriptRequest):
+            return _run_read_parent_transcript(req)
         if isinstance(req, SaveCorpusBlobRequest):
             return _run_save_blob(req)
         if isinstance(req, IngestFileToCorpusRequest):

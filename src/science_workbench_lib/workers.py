@@ -88,6 +88,7 @@ from science_workbench_lib.corpus_driver import (
     VerifierPoolRequest,
 )
 from science_workbench_lib.panels import publish_active_panels
+from science_workbench_lib.parent_transcript import submit_parent_transcript_mirror
 from science_workbench_lib.state import (
     PANEL_SOURCES_ID,
     allocate_job_id,
@@ -930,6 +931,7 @@ def launch_ask_source(
         else:
             resumed_note = " (no prior reader session for this source; started fresh session)"
 
+    submit_parent_transcript_mirror(state)
     job_id = _allocate_tree_job_id(state, "sciask")
     parent_sid = str(session_state(state).session_id or "")
     root_sid = effective_root_session_id(state) or parent_sid
@@ -1060,6 +1062,7 @@ def launch_interactive_source_reader(
     except ValueError as exc:
         return False, str(exc)
 
+    submit_parent_transcript_mirror(state)
     job_id = allocate_job_id(durable, "sciint")
     parent_sid = str(session_state(state).session_id or "")
     child_sid = _worker_session_id("ask", parent_sid=parent_sid, job_id=job_id, source_id=sid)

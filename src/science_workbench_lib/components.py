@@ -50,6 +50,7 @@ from science_workbench_lib.panels import (
     hide_all_panels,
     publish_active_panels,
 )
+from science_workbench_lib.parent_transcript import submit_parent_transcript_mirror
 from science_workbench_lib.state import (
     PANEL_CATALOG_ID,
     PANEL_SOURCES_ID,
@@ -292,6 +293,8 @@ class ScienceSetup:
         workbench_state(state)
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
+        if not workbench_runtime(state).is_rlm_bridge:
+            submit_parent_transcript_mirror(state)
         if isinstance(event, TurnSettled) and not workbench_runtime(state).is_rlm_bridge:
             _submit_bg_cas_sync(state)
 
@@ -324,6 +327,7 @@ class ScienceStartup:
         ckey = effective_corpus_key(state, durable)
         if not rt.is_rlm_bridge:
             _submit_root_binding_write(state, ckey, root_session_id=ev_sid or rt.root_session_id)
+            submit_parent_transcript_mirror(state)
         if not rt.config_loaded:
             _submit_config_load(state, notify_user=False)
         if isinstance(event, SessionRestored) or (isinstance(event, SessionReady) and event.restored):
