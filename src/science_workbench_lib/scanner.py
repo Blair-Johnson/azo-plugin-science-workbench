@@ -29,13 +29,16 @@ from agent_utils.core.events import (
     IoCompleted,
     IoFailed,
     IoInterrupted,
+    IoLost,
     RenderRequested,
     RunToolCall,
+    SessionRestored,
     ToolCallFinished,
 )
 from agent_utils.core.pipeline import EmitFn
 from agent_utils.core.state import State, ToolCall
 from agent_utils.core.tool import Tool
+from agent_utils.features.interrupts import InterruptQueued
 from agent_zoo.core.config_helpers import llm_models_mapping, merged_named_profiles
 from agent_zoo.core.profiles import resolve_agent_profile
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
@@ -247,7 +250,16 @@ def _looks_like_root_json_schema(raw: Mapping[str, Any]) -> bool:
 
 
 def normalize_scan_schema(raw_schema: Any) -> dict[str, Any]:
-    """Normalize a caller-supplied shorthand dict or JSON Schema into strict JSON Schema."""
+    """Normalize a caller-supplied shorthand dict, JSON string, or JSON Schema into strict JSON Schema."""
+    if isinstance(raw_schema, str):
+        stripped = raw_schema.strip()
+        if not stripped:
+            raw_schema = DEFAULT_SCAN_SCHEMA_SHORTHAND
+        else:
+            try:
+                raw_schema = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in schema string: {exc}") from exc
     if raw_schema is None or raw_schema == {}:
         raw_schema = DEFAULT_SCAN_SCHEMA_SHORTHAND
     if not isinstance(raw_schema, Mapping):
@@ -822,6 +834,28 @@ def _validate_parsed_scan_output(parsed: Mapping[str, Any], json_schema: Mapping
 
 
 # ---------------------------------------------------------------------------
+# Async Detachment & Interrupt Delivery Helpers
+# ---------------------------------------------------------------------------
+
+
+def _next_async_job_id(rt: Any, prefix: str) -> str:
+    seq = int(getattr(rt, "async_job_seq", 0) or 0) + 1
+    rt.async_job_seq = seq
+    return f"{prefix}_{seq}"
+
+
+def _queue_science_interrupt(state: State, message: str, *, source: str, emit: EmitFn) -> None:
+    if getattr(state, "shutdown", False):
+        return
+    pending = getattr(state, "pending_interrupts", None)
+    if not isinstance(pending, list):
+        pending = list(pending) if pending else []
+        state.pending_interrupts = pending
+    pending.append(message)
+    emit(InterruptQueued(source=source))
+
+
+# ---------------------------------------------------------------------------
 # Database Search Tools: search_databases & search_doi
 # ---------------------------------------------------------------------------
 
@@ -831,10 +865,19 @@ class _DatabaseSearchBaseTool(Tool):
 
     group = "Science Workbench"
     cas_op: str = ""
-    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested, ShutdownRequested)
+    handles = (
+        RunToolCall,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptRequested,
+        SessionRestored,
+        ShutdownRequested,
+    )
     reads: set[str] = set()
-    optional_reads = {"buffer_manager", "config"}
-    writes: set[str] = set()
+    optional_reads = {"buffer_manager", "config", "pending_interrupts"}
+    writes: set[str] = {"pending_interrupts"}
     _bridge_only: bool = False
 
     def available(self, state: State) -> bool:
@@ -845,12 +888,21 @@ class _DatabaseSearchBaseTool(Tool):
         return f"cas_mutate:{self.cas_op or self.name}"
 
     def on_deadline(self, tc: ToolCall, state: State, emit: EmitFn) -> bool:
+        """Detach long-running scholarly API queries cleanly instead of cancelling them."""
         rt = workbench_runtime(state)
         op = tc.waiting_op
         if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") == self._op_type:
-            rt.corpus_ops.pop(op, None)
-            state.io.cancel(op)
-            _complete_tc_text(tc, f"ERROR: Timed out executing {self.name}.", None, emit, error=True)
+            pending = rt.corpus_ops[op]
+            job_id = str(pending.get("job_id") or _next_async_job_id(rt, self.name))
+            pending["detached"] = True
+            pending["tc"] = None
+            pending["job_id"] = job_id
+            msg = (
+                f"Running in background (auto-notifies on completion) | job={job_id}\n"
+                f"{self.name} is still querying external scholarly APIs. Do not re-run it; "
+                "continue other work or call await_interrupts to wait for the completion notice."
+            )
+            _complete_tc_text(tc, msg, None, emit, error=False)
             return True
         return super().on_deadline(tc, state, emit)
 
@@ -877,7 +929,13 @@ class _DatabaseSearchBaseTool(Tool):
             tag=TAG_CAS_MUTATE,
             meta={"cas_op": self.cas_op, "corpus_key": ckey},
         )
-        rt.corpus_ops[op] = {"op_type": self._op_type, "tc": tc, "cas_op": self.cas_op}
+        rt.corpus_ops[op] = {
+            "op_type": self._op_type,
+            "tc": tc,
+            "cas_op": self.cas_op,
+            "detached": False,
+            "job_id": "",
+        }
         tc._owner = self
         tc.waiting_op = op
 
@@ -955,6 +1013,31 @@ class _DatabaseSearchBaseTool(Tool):
             )
         return "\n".join(lines)
 
+    def _deliver_db_outcome(
+        self,
+        state: State,
+        pending: Mapping[str, Any],
+        text: str,
+        *,
+        ts: float,
+        emit: EmitFn,
+        error: bool = False,
+        status_label: str = "",
+    ) -> None:
+        tc = pending.get("tc")
+        if pending.get("detached") or tc is None:
+            job_id = str(pending.get("job_id") or "")
+            label = status_label or ("failed" if error else "completed")
+            header = f"[{self.name} {label}" + (f" | job={job_id}" if job_id else "") + "]"
+            _queue_science_interrupt(
+                state,
+                f"{header}\n{text}",
+                source=f"science_{self.name}_completion",
+                emit=emit,
+            )
+        else:
+            _complete_tc_text(tc, text, ts, emit, error=error)
+
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, RunToolCall):
             tc = event.tool_call
@@ -975,20 +1058,34 @@ class _DatabaseSearchBaseTool(Tool):
                 return
             rt.corpus_ops.pop(event.op_id, None)
             event.stop()
-            tc = pending["tc"]
             if isinstance(event, IoFailed):
-                _complete_tc_text(tc, f"ERROR: {self.name} failed: {event.error}", event.ts, emit, error=True)
+                self._deliver_db_outcome(
+                    state,
+                    pending,
+                    f"ERROR: {self.name} failed: {event.error}",
+                    ts=event.ts,
+                    emit=emit,
+                    error=True,
+                )
                 return
             val = event.value
             if not isinstance(val, Mapping):
-                _complete_tc_text(tc, f"ERROR: Unexpected {self.name} response.", event.ts, emit, error=True)
+                self._deliver_db_outcome(
+                    state,
+                    pending,
+                    f"ERROR: Unexpected {self.name} response.",
+                    ts=event.ts,
+                    emit=emit,
+                    error=True,
+                )
                 return
             if val.get("is_error"):
-                _complete_tc_text(
-                    tc,
+                self._deliver_db_outcome(
+                    state,
+                    pending,
                     str(val.get("result_text") or f"ERROR: {self.name} failed."),
-                    event.ts,
-                    emit,
+                    ts=event.ts,
+                    emit=emit,
                     error=True,
                 )
                 return
@@ -1004,28 +1101,57 @@ class _DatabaseSearchBaseTool(Tool):
                 publish_active_panels(state)
                 emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
             out_text = self._format_completion(state, val)
-            _complete_tc_text(tc, out_text, event.ts, emit, error=False)
-        elif isinstance(event, IoInterrupted):
+            self._deliver_db_outcome(state, pending, out_text, ts=event.ts, emit=emit, error=False)
+        elif isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == self._op_type:
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                if pending.get("detached") or pending.get("tc") is None:
+                    event.stop()
+                    reason = (
+                        str(getattr(event, "reason", "") or "interrupted")
+                        if isinstance(event, IoInterrupted)
+                        else "background database query was lost before completing"
+                    )
+                    self._deliver_db_outcome(
+                        state,
+                        pending,
+                        f"INTERRUPTED: {self.name} ({reason}).",
+                        ts=event.ts,
+                        emit=emit,
+                        error=True,
+                        status_label="interrupted",
+                    )
+                else:
+                    tc = pending["tc"]
+                    if isinstance(event, IoLost):
+                        event.stop()
+                        _complete_tc_text(
+                            tc,
+                            f"ERROR: {self.name} operation was lost before completing.",
+                            event.ts,
+                            emit,
+                            error=True,
+                        )
+                    else:
+                        tc.waiting_op = None
+                        tc._owner = None
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") == self._op_type:
+                if info.get("op_type") == self._op_type and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
-        elif isinstance(event, ShutdownRequested):
+        elif isinstance(event, (ShutdownRequested, SessionRestored)):
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
                 if info.get("op_type") == self._op_type:
                     rt.corpus_ops.pop(op, None)
-                    state.io.cancel(op)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
 
 
 class SearchDatabases(_DatabaseSearchBaseTool):
@@ -1132,12 +1258,14 @@ class ScanAbstracts(Tool):
         IoCompleted,
         IoFailed,
         IoInterrupted,
+        IoLost,
         InterruptRequested,
+        SessionRestored,
         ShutdownRequested,
     )
     reads: set[str] = set()
-    optional_reads = {"buffer_manager", "config", "usage_stats"}
-    writes: set[str] = set()
+    optional_reads = {"buffer_manager", "config", "usage_stats", "pending_interrupts"}
+    writes: set[str] = {"pending_interrupts"}
     _bridge_only: bool = False
 
     def available(self, state: State) -> bool:
@@ -1155,7 +1283,7 @@ class ScanAbstracts(Tool):
         self,
         state: State,
         prompt: str = "",
-        schema: dict[str, Any] | None = None,
+        schema: dict[str, Any] | str | None = None,
         plan_id: str = "",
         source_ids: list[str] | None = None,
         tags: list[str] | None = None,
@@ -1193,6 +1321,37 @@ class ScanAbstracts(Tool):
         """
         raise NotImplementedError("ScanAbstracts runs via handle()")
 
+    @staticmethod
+    def _deliver_scan_outcome(
+        state: State,
+        *,
+        tc: ToolCall | None,
+        detached: bool,
+        job_id: str,
+        plan_id: str,
+        text: str,
+        ts: float,
+        emit: EmitFn,
+        error: bool = False,
+        status_label: str = "",
+    ) -> None:
+        if detached or tc is None:
+            label = status_label or ("failed" if error else "completed")
+            parts = [f"scan_abstracts {label}"]
+            if job_id:
+                parts.append(f"job={job_id}")
+            if plan_id:
+                parts.append(f"plan_id={plan_id}")
+            header = "[" + " | ".join(parts) + "]"
+            _queue_science_interrupt(
+                state,
+                f"{header}\n{text}",
+                source="science_scan_abstracts_completion",
+                emit=emit,
+            )
+        else:
+            _complete_tc_text(tc, text, ts, emit, error=error)
+
     def _cancel_run(self, state: State, run_key: str) -> dict[str, Any] | None:
         rt = workbench_runtime(state)
         run = rt.scan_runs.pop(run_key, None)
@@ -1204,20 +1363,61 @@ class ScanAbstracts(Tool):
         return run
 
     def on_deadline(self, tc: ToolCall, state: State, emit: EmitFn) -> bool:
+        """Detach long-running abstract scans cleanly for background completion & interrupt delivery."""
         rt = workbench_runtime(state)
         op = tc.waiting_op
         if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") in {
             self._sync_op_type,
             self._tag_op_type,
         }:
-            rt.corpus_ops.pop(op, None)
-            state.io.cancel(op)
-            _complete_tc_text(tc, "ERROR: Timed out executing scan_abstracts.", None, emit, error=True)
+            info = rt.corpus_ops[op]
+            job_id = str(info.get("job_id") or _next_async_job_id(rt, "scan_abstracts"))
+            info["detached"] = True
+            info["tc"] = None
+            info["job_id"] = job_id
+            run = info.get("run")
+            plan_id = ""
+            if isinstance(run, dict):
+                run["detached"] = True
+                run["tc"] = None
+                run["job_id"] = job_id
+                plan_id = str(run.get("plan_id") or "")
+            else:
+                args = info.get("args") if isinstance(info.get("args"), Mapping) else {}
+                plan_id = str(args.get("plan_id") or "")
+            phase_note = (
+                "finalizing corpus tags"
+                if info.get("op_type") == self._tag_op_type
+                else "syncing corpus before starting the scan"
+            )
+            plan_suffix = f" | plan_id={plan_id}" if plan_id else ""
+            msg = (
+                f"Running in background (auto-notifies on completion) | job={job_id}{plan_suffix}\n"
+                f"scan_abstracts is {phase_note}. Do not re-run it; continue other work or call "
+                "await_interrupts to wait for the completion notice."
+            )
+            _complete_tc_text(tc, msg, None, emit, error=False)
             return True
         run_key = tc.id
         if run_key in rt.scan_runs:
-            self._cancel_run(state, run_key)
-            _complete_tc_text(tc, "ERROR: Timed out executing scan_abstracts.", None, emit, error=True)
+            run = rt.scan_runs[run_key]
+            job_id = str(run.get("job_id") or _next_async_job_id(rt, "scan_abstracts"))
+            run["detached"] = True
+            run["tc"] = None
+            run["job_id"] = job_id
+            done = len(run.get("results") or {}) + len(run.get("errors") or {})
+            total = int(run.get("planned_count") or len(run.get("ordered_ids") or ()))
+            in_flight = len(run.get("in_flight") or {})
+            queued = len(run.get("queue") or ())
+            plan_id = str(run.get("plan_id") or "")
+            msg = (
+                f"Running in background (auto-notifies on completion) | job={job_id} | plan_id={plan_id}\n"
+                f"Progress: {done}/{total} abstracts completed ({in_flight} in flight, {queued} queued).\n"
+                "scan_abstracts will continue in the background and automatically deliver the full "
+                "structured results table and coverage ledger when finished. Do not re-run this plan; "
+                "continue other work or call await_interrupts to wait."
+            )
+            _complete_tc_text(tc, msg, None, emit, error=False)
             return True
         return super().on_deadline(tc, state, emit)
 
@@ -1240,22 +1440,48 @@ class ScanAbstracts(Tool):
             tag=TAG_CAS_SYNC,
             meta={"corpus_key": ckey},
         )
-        rt.corpus_ops[op] = {"op_type": self._sync_op_type, "tc": tc, "args": args}
+        rt.corpus_ops[op] = {
+            "op_type": self._sync_op_type,
+            "tc": tc,
+            "args": args,
+            "detached": False,
+            "job_id": "",
+        }
         tc._owner = self
         tc.waiting_op = op
 
-    def _handle_plan_phase(self, state: State, tc: ToolCall, args: dict[str, Any], ts: float, emit: EmitFn) -> None:
+    def _handle_plan_phase(
+        self,
+        state: State,
+        tc: ToolCall | None,
+        args: dict[str, Any],
+        ts: float,
+        emit: EmitFn,
+        *,
+        detached: bool = False,
+        job_id: str = "",
+    ) -> None:
         durable = workbench_state(state)
         rt = workbench_runtime(state)
         cfg = workbench_config(state)
 
+        def _finish(text: str, *, error: bool = False, plan_id: str = "") -> None:
+            self._deliver_scan_outcome(
+                state,
+                tc=tc,
+                detached=detached,
+                job_id=job_id,
+                plan_id=plan_id,
+                text=text,
+                ts=ts,
+                emit=emit,
+                error=error,
+            )
+
         prompt = str(args.get("prompt") or "").strip()
         if not prompt:
-            _complete_tc_text(
-                tc,
+            _finish(
                 "ERROR: scan_abstracts requires 'prompt' to create a scan plan (or 'plan_id' to execute an existing plan).",
-                ts,
-                emit,
                 error=True,
             )
             return
@@ -1263,7 +1489,7 @@ class ScanAbstracts(Tool):
         try:
             json_schema = normalize_scan_schema(args.get("schema"))
         except Exception as exc:
-            _complete_tc_text(tc, f"ERROR: Invalid schema: {exc}", ts, emit, error=True)
+            _finish(f"ERROR: Invalid schema: {exc}", error=True)
             return
 
         filter_field = str(args.get("filter_field") or "").strip()
@@ -1272,40 +1498,25 @@ class ScanAbstracts(Tool):
             filter_field = "relevant"
         elif filter_field:
             if filter_field not in props:
-                _complete_tc_text(
-                    tc,
+                _finish(
                     f"ERROR: filter_field {filter_field!r} is not present in schema fields ({', '.join(props.keys())}).",
-                    ts,
-                    emit,
                     error=True,
                 )
                 return
             if not _schema_field_is_boolean(props[filter_field]):
-                _complete_tc_text(
-                    tc,
+                _finish(
                     f"ERROR: filter_field {filter_field!r} must have a boolean schema type (got {props[filter_field]!r}).",
-                    ts,
-                    emit,
                     error=True,
                 )
                 return
 
         tag_matches = str(args.get("tag_matches") or "").strip()
         if tag_matches and rt.rlm_readonly:
-            _complete_tc_text(
-                tc,
-                "ERROR: tag_matches is not allowed in read-only RLM sessions.",
-                ts,
-                emit,
-                error=True,
-            )
+            _finish("ERROR: tag_matches is not allowed in read-only RLM sessions.", error=True)
             return
         if tag_matches and not filter_field:
-            _complete_tc_text(
-                tc,
+            _finish(
                 "ERROR: tag_matches requires filter_field (a boolean field in schema identifying matches).",
-                ts,
-                emit,
                 error=True,
             )
             return
@@ -1328,7 +1539,7 @@ class ScanAbstracts(Tool):
                 max_scan_sources=cfg.limits.max_scan_sources,
             )
         except Exception as exc:
-            _complete_tc_text(tc, f"ERROR: Invalid filter parameters: {exc}", ts, emit, error=True)
+            _finish(f"ERROR: Invalid filter parameters: {exc}", error=True)
             return
 
         scannable_ids: list[str] = selection["scannable_ids"]
@@ -1338,7 +1549,7 @@ class ScanAbstracts(Tool):
                 msg_parts.append(f"Matched {len(selection['skipped_no_abstract'])} source(s) without abstracts.")
             if selection["unknown_ids"]:
                 msg_parts.append(f"Unknown source_id(s): {', '.join(selection['unknown_ids'])}.")
-            _complete_tc_text(tc, " ".join(msg_parts), ts, emit, error=False)
+            _finish(" ".join(msg_parts), error=False)
             return
 
         cost = estimate_scan_cost(
@@ -1417,14 +1628,36 @@ class ScanAbstracts(Tool):
             f"To execute this exact plan, call scan_abstracts(plan_id={plan_id!r}). "
             "Or adjust your filters (tags, exclude_tags, year_from, year_to, min_citations, query, limit, source_ids) to create a tighter plan."
         )
-        _complete_tc_text(tc, "\n".join(lines), ts, emit, error=False)
+        _finish("\n".join(lines), error=False, plan_id=plan_id)
 
     def _start_execute_phase(
-        self, state: State, tc: ToolCall, plan_id: str, args: Mapping[str, Any], ts: float, emit: EmitFn
+        self,
+        state: State,
+        tc: ToolCall | None,
+        plan_id: str,
+        args: Mapping[str, Any],
+        ts: float,
+        emit: EmitFn,
+        *,
+        detached: bool = False,
+        job_id: str = "",
     ) -> None:
         durable = workbench_state(state)
         rt = workbench_runtime(state)
         cfg = workbench_config(state)
+
+        def _finish(text: str, *, error: bool = False) -> None:
+            self._deliver_scan_outcome(
+                state,
+                tc=tc,
+                detached=detached,
+                job_id=job_id,
+                plan_id=plan_id,
+                text=text,
+                ts=ts,
+                emit=emit,
+                error=error,
+            )
 
         # Reject conflicting plan-phase parameters when executing a frozen plan_id.
         plan_only_keys = (
@@ -1450,12 +1683,9 @@ class ScanAbstracts(Tool):
             if k in args and args[k] not in (None, "", False, [], {})
         ]
         if conflicting:
-            _complete_tc_text(
-                tc,
+            _finish(
                 f"ERROR: Do not pass plan-phase parameter(s) ({', '.join(conflicting)}) alongside plan_id={plan_id!r}. "
                 "Call scan_abstracts(plan_id=...) alone to execute the frozen plan, or omit plan_id to create a new plan.",
-                ts,
-                emit,
                 error=True,
             )
             return
@@ -1463,12 +1693,9 @@ class ScanAbstracts(Tool):
         plan = durable.scan_plans.get(plan_id)
         if not isinstance(plan, Mapping):
             available_plans = ", ".join(sorted(durable.scan_plans.keys())) or "none"
-            _complete_tc_text(
-                tc,
+            _finish(
                 f"ERROR: Unknown scan plan_id {plan_id!r} (available: {available_plans}). "
                 "Call scan_abstracts(prompt=..., ...) without plan_id first to generate a dry-run plan.",
-                ts,
-                emit,
                 error=True,
             )
             return
@@ -1489,20 +1716,19 @@ class ScanAbstracts(Tool):
 
         if not queue:
             rem_note = f" ({len(removed_ids)} removed from corpus)" if removed_ids else ""
-            _complete_tc_text(
-                tc,
+            _finish(
                 f"Plan {plan_id} has 0 remaining scannable abstracts in the corpus{rem_note}.",
-                ts,
-                emit,
                 error=False,
             )
             return
 
-        run_key = tc.id
+        run_key = tc.id if tc is not None else (job_id or _next_async_job_id(rt, "scan_abstracts"))
         run: dict[str, Any] = {
             "run_key": run_key,
             "plan_id": plan_id,
             "tc": tc,
+            "detached": bool(detached or tc is None),
+            "job_id": job_id,
             "prompt": str(plan["prompt"]),
             "json_schema": copy.deepcopy(dict(plan["json_schema"])),
             "filter_field": str(plan.get("filter_field") or ""),
@@ -1522,12 +1748,15 @@ class ScanAbstracts(Tool):
             "circuit_broken_reason": "",
         }
         rt.scan_runs[run_key] = run
-        tc._owner = self
+        if tc is not None:
+            tc._owner = self
         self._pump_scan_queue(state, run, ts, emit)
 
     @staticmethod
     def _sync_waiting_op(run: dict[str, Any]) -> None:
-        run["tc"].waiting_op = next(iter(run["in_flight"]), None)
+        tc = run.get("tc")
+        if tc is not None:
+            tc.waiting_op = next(iter(run["in_flight"]), None)
 
     def _pump_scan_queue(self, state: State, run: dict[str, Any], ts: float, emit: EmitFn) -> None:
         durable = workbench_state(state)
@@ -1578,12 +1807,18 @@ class ScanAbstracts(Tool):
             except Exception as exc:
                 # Profile/config error is systemic: cancel remaining calls and fail cleanly.
                 self._cancel_run(state, run["run_key"])
-                _complete_tc_text(
-                    run["tc"],
-                    f"ERROR: Could not build scanner LLM request for profile {scanner_profile!r}: {exc}. "
-                    "Check science_workbench.profiles.scanner in /config.",
-                    ts,
-                    emit,
+                self._deliver_scan_outcome(
+                    state,
+                    tc=run.get("tc"),
+                    detached=bool(run.get("detached")),
+                    job_id=str(run.get("job_id") or ""),
+                    plan_id=str(run.get("plan_id") or ""),
+                    text=(
+                        f"ERROR: Could not build scanner LLM request for profile {scanner_profile!r}: {exc}. "
+                        "Check science_workbench.profiles.scanner in /config."
+                    ),
+                    ts=ts,
+                    emit=emit,
                     error=True,
                 )
                 return
@@ -1654,13 +1889,16 @@ class ScanAbstracts(Tool):
             )
             rt.corpus_ops[op] = {
                 "op_type": self._tag_op_type,
-                "tc": run["tc"],
+                "tc": run.get("tc"),
+                "detached": bool(run.get("detached")),
+                "job_id": str(run.get("job_id") or ""),
                 "run": run,
                 "ordered_results": ordered_results,
                 "ordered_errors": ordered_errors,
                 "matched_ids": matched_ids,
             }
-            run["tc"].waiting_op = op
+            if run.get("tc") is not None:
+                run["tc"].waiting_op = op
             return
 
         self._complete_scan_output(
@@ -1747,7 +1985,17 @@ class ScanAbstracts(Tool):
         if ordered_errors:
             lines.append("Failed sources: " + ", ".join(f"[{e['source_id']}]" for e in ordered_errors[:10]))
 
-        _complete_tc_text(run["tc"], "\n".join(lines), ts, emit, error=bool(circuit_reason and not ordered_results))
+        self._deliver_scan_outcome(
+            state,
+            tc=run.get("tc"),
+            detached=bool(run.get("detached")),
+            job_id=str(run.get("job_id") or ""),
+            plan_id=plan_id,
+            text="\n".join(lines),
+            ts=ts,
+            emit=emit,
+            error=bool(circuit_reason and not ordered_results),
+        )
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, RunToolCall):
@@ -1786,11 +2034,30 @@ class ScanAbstracts(Tool):
                         if changed and not rt.is_rlm_bridge:
                             publish_active_panels(state)
                 args = pending["args"]
+                detached = bool(pending.get("detached"))
+                job_id = str(pending.get("job_id") or "")
                 plan_id = str(args.get("plan_id") or "").strip()
                 if plan_id:
-                    self._start_execute_phase(state, tc, plan_id, args, event.ts, emit)
+                    self._start_execute_phase(
+                        state,
+                        tc,
+                        plan_id,
+                        args,
+                        event.ts,
+                        emit,
+                        detached=detached,
+                        job_id=job_id,
+                    )
                 else:
-                    self._handle_plan_phase(state, tc, args, event.ts, emit)
+                    self._handle_plan_phase(
+                        state,
+                        tc,
+                        args,
+                        event.ts,
+                        emit,
+                        detached=detached,
+                        job_id=job_id,
+                    )
                 return
 
             # 2. Optional post-scan batch tag CAS completion
@@ -1899,28 +2166,80 @@ class ScanAbstracts(Tool):
             self._pump_scan_queue(state, run, event.ts, emit)
             return
 
-        if isinstance(event, IoInterrupted):
+        if isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") in {self._sync_op_type, self._tag_op_type}:
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                if pending.get("detached") or pending.get("tc") is None:
+                    event.stop()
+                    reason = (
+                        str(getattr(event, "reason", "") or "interrupted")
+                        if isinstance(event, IoInterrupted)
+                        else "background corpus operation was lost before completing"
+                    )
+                    run_obj = pending.get("run") if isinstance(pending.get("run"), Mapping) else {}
+                    args_obj = pending.get("args") if isinstance(pending.get("args"), Mapping) else {}
+                    self._deliver_scan_outcome(
+                        state,
+                        tc=None,
+                        detached=True,
+                        job_id=str(pending.get("job_id") or ""),
+                        plan_id=str(run_obj.get("plan_id") or args_obj.get("plan_id") or ""),
+                        text=f"INTERRUPTED: scan_abstracts ({reason}).",
+                        ts=event.ts,
+                        emit=emit,
+                        error=True,
+                        status_label="interrupted",
+                    )
+                else:
+                    tc = pending["tc"]
+                    if isinstance(event, IoLost):
+                        event.stop()
+                        _complete_tc_text(
+                            tc,
+                            "ERROR: scan_abstracts corpus operation was lost before completing.",
+                            event.ts,
+                            emit,
+                            error=True,
+                        )
+                    else:
+                        tc.waiting_op = None
+                        tc._owner = None
                 return
             llm_ref = rt.scan_llm_ops.pop(event.op_id, None)
             if llm_ref is not None:
                 event.stop()
                 run_key, _sid = llm_ref
                 run = self._cancel_run(state, run_key)
-                if run is not None and run["tc"].result is None:
-                    reason = str(getattr(event, "reason", "") or "interrupted")
-                    _complete_tc_text(
-                        run["tc"],
-                        f"ERROR: Tool 'scan_abstracts' interrupted ({reason}).",
-                        event.ts,
-                        emit,
-                        error=True,
+                if run is not None:
+                    reason = (
+                        str(getattr(event, "reason", "") or "interrupted")
+                        if isinstance(event, IoInterrupted)
+                        else "background scanner LLM operation was lost before completing"
                     )
+                    tc = run.get("tc")
+                    if run.get("detached") or tc is None:
+                        self._deliver_scan_outcome(
+                            state,
+                            tc=None,
+                            detached=True,
+                            job_id=str(run.get("job_id") or ""),
+                            plan_id=str(run.get("plan_id") or ""),
+                            text=f"INTERRUPTED: scan_abstracts ({reason}).",
+                            ts=event.ts,
+                            emit=emit,
+                            error=True,
+                            status_label="interrupted",
+                        )
+                    elif tc.result is None:
+                        _complete_tc_text(
+                            tc,
+                            f"ERROR: Tool 'scan_abstracts' interrupted ({reason}).",
+                            event.ts,
+                            emit,
+                            error=True,
+                        )
             return
 
         if isinstance(event, InterruptRequested):
@@ -1928,21 +2247,29 @@ class ScanAbstracts(Tool):
                 return
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") in {self._sync_op_type, self._tag_op_type}:
+                if info.get("op_type") in {self._sync_op_type, self._tag_op_type} and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
-            for rk in list(rt.scan_runs.keys()):
-                self._cancel_run(state, rk)
+            for rk, run in list(rt.scan_runs.items()):
+                if not run.get("detached"):
+                    self._cancel_run(state, rk)
             return
 
-        if isinstance(event, ShutdownRequested):
+        if isinstance(event, (ShutdownRequested, SessionRestored)):
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
                 if info.get("op_type") in {self._sync_op_type, self._tag_op_type}:
                     rt.corpus_ops.pop(op, None)
-                    state.io.cancel(op)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
             for rk in list(rt.scan_runs.keys()):
-                self._cancel_run(state, rk)
+                if isinstance(event, ShutdownRequested):
+                    self._cancel_run(state, rk)
+                else:
+                    run = rt.scan_runs.pop(rk, None)
+                    if isinstance(run, Mapping):
+                        for op in list(run.get("in_flight") or ()):
+                            rt.scan_llm_ops.pop(op, None)
 
 
 __all__ = [

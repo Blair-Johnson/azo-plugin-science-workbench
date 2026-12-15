@@ -989,3 +989,148 @@ def test_m1_m3_empty_model_profile_and_arxiv_query_error_entry(tmp_path: Path) -
     sess.state.config["profiles"] = {"inherit-profile": {"llm": ""}}
     resolved_key = _resolve_scanner_model_key(sess.state, "inherit-profile")
     assert resolved_key in {None, "cheap-scanner"}
+
+
+def test_schema_accepts_json_encoded_string_and_rejects_bad_json() -> None:
+    schema = normalize_scan_schema('{"uses_frontier": "bool", "models": "list[str]", "note": "str"}')
+    assert schema["properties"]["uses_frontier"] == {"type": "boolean"}
+    assert schema["properties"]["models"] == {"type": "array", "items": {"type": "string"}}
+    assert normalize_scan_schema("   ")["properties"]["relevant"] == {"type": "boolean"}
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        normalize_scan_schema("{not valid json")
+
+
+def test_search_databases_detaches_on_deadline_and_delivers_interrupt_on_completion(tmp_path: Path) -> None:
+    from science_workbench_lib.corpus_driver import DatabaseSearchMutateRequest
+
+    held_ops: list[tuple[Any, DatabaseSearchMutateRequest]] = []
+    real_http_driver = ScienceHttpDriver(http_get=_make_fake_http([]), arxiv_delay_s=0.0)
+
+    sess, sim, _ = _build_test_session(tmp_path)
+
+    def _hold_db(op_id: Any, req: DatabaseSearchMutateRequest, sim: SimulationRuntime) -> Any:
+        held_ops.append((op_id, req))
+        return SimPending
+
+    sim.register_handler(DatabaseSearchMutateRequest, _hold_db)
+
+    tc = ToolCall(
+        id="tc_db_detach",
+        name="search_databases",
+        raw_args=json.dumps({"query": "exhaustive agentic search", "sources": ["openalex"]}),
+        parsed_args={"query": "exhaustive agentic search", "sources": ["openalex"]},
+    )
+    sim.inject(RunToolCall(tc))
+    sim.run_until_idle()
+    assert len(held_ops) == 1
+    assert tc.result is None
+    assert tc._owner is not None
+
+    # Simulate ToolRunner batch deadline expiry -> MUST detach cleanly without cancelling!
+    emitted: list[Any] = []
+    cont = tc._owner.on_deadline(tc, sess.state, emitted.append)
+    assert cont is True
+    assert tc.error is False
+    assert tc.waiting_op is None
+    assert tc._owner is None
+    assert "Running in background (auto-notifies on completion)" in (tc.result or "")
+    assert "job=search_databases_1" in (tc.result or "")
+
+    # Now complete the held IO op -> corpus hydrates & interrupt is queued!
+    op_id, req = held_ops[0]
+    val = real_http_driver.execute(req)
+    sim.inject(IoCompleted(op_id=op_id, value=val))
+    sim.run_until_idle()
+
+    assert len(workbench_state(sess.state).sources) == 2
+    delivered_texts = list(getattr(sess.state, "pending_interrupts", None) or ()) + [
+        str(m.get("content") or "")
+        for entry in sess.state.entries
+        for m in entry.messages
+    ]
+    assert any("[search_databases completed | job=search_databases_1]" in msg for msg in delivered_texts)
+    assert any("+2 new unverified source(s)" in msg for msg in delivered_texts)
+
+
+def test_scan_abstracts_detaches_mid_run_on_deadline_and_delivers_tagged_interrupt(tmp_path: Path) -> None:
+    held_llm: list[tuple[Any, LLMChat]] = []
+
+    def _hold_llm(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        held_llm.append((op_id, req))
+        return SimPending
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_hold_llm)
+    for i in range(1, 4):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": f"Paper {i}", "year": 2026, "abstract": f"Abstract {i} about scaling.", "tags": ["pool"]},
+            call_id=f"reg_d_{i}",
+        )
+
+    tp = _run_tool(
+        sim,
+        "scan_abstracts",
+        {
+            "prompt": "Check relevance",
+            "schema": '{"relevant": "bool", "note": "str"}',
+            "tags": ["pool"],
+            "filter_field": "relevant",
+            "tag_matches": "bg_shortlist",
+        },
+        call_id="plan_bg",
+    )
+    assert not tp.error
+    plan_id = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp.result or "").group(1)
+
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=2),
+    )
+
+    tc = ToolCall(
+        id="exec_bg",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc))
+    sim.run_until_idle()
+    # 2 in-flight, 1 queued
+    assert len(held_llm) == 2
+    assert tc.result is None
+
+    # Complete 1st abstract before deadline
+    op1, _ = held_llm[0]
+    sim.inject(IoCompleted(op_id=op1, value={"content": json.dumps({"relevant": True, "note": "yes 1"})}))
+    sim.run_until_idle()
+    assert len(held_llm) == 3  # 3rd abstract popped from queue!
+
+    # Now batch deadline fires mid-scan!
+    emitted: list[Any] = []
+    cont = tc._owner.on_deadline(tc, sess.state, emitted.append)
+    assert cont is True
+    assert tc.error is False
+    assert tc.waiting_op is None
+    assert tc._owner is None
+    assert "Running in background (auto-notifies on completion)" in (tc.result or "")
+    assert "Progress: 1/3 abstracts completed" in (tc.result or "")
+
+    # Complete remaining 2 abstracts in the background -> CAS tagging runs & interrupt delivers!
+    op2, _ = held_llm[1]
+    op3, _ = held_llm[2]
+    sim.inject(IoCompleted(op_id=op2, value={"content": json.dumps({"relevant": False, "note": "no 2"})}))
+    sim.inject(IoCompleted(op_id=op3, value={"content": json.dumps({"relevant": True, "note": "yes 3"})}))
+    sim.run_until_idle()
+
+    durable = workbench_state(sess.state)
+    assert "bg_shortlist" in durable.sources["src_01"]["tags"]
+    assert "bg_shortlist" not in durable.sources["src_02"]["tags"]
+    assert "bg_shortlist" in durable.sources["src_03"]["tags"]
+    delivered_texts = list(getattr(sess.state, "pending_interrupts", None) or ()) + [
+        str(m.get("content") or "")
+        for entry in sess.state.entries
+        for m in entry.messages
+    ]
+    assert any("[scan_abstracts completed | job=scan_abstracts_1" in msg for msg in delivered_texts)
+    assert any("Auto-tagged 2 matched source(s) with 'bg_shortlist'" in msg for msg in delivered_texts)

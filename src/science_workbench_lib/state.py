@@ -251,6 +251,7 @@ class ScienceWorkbenchRuntime:
     verifier_drain_timer: OpId | None = None
     scan_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
     scan_llm_ops: dict[OpId, tuple[str, str]] = field(default_factory=dict)
+    async_job_seq: int = 0
     parent_transcript_sha: str = ""
     parent_transcript_inflight_op: OpId | None = None
     parent_transcript_inflight_sha: str = ""
