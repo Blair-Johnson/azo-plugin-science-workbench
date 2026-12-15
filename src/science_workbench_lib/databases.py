@@ -1712,21 +1712,40 @@ def score_and_rerank_candidates(
         rrf_scores: dict[int, float] = {i: 0.45 / (60.0 + i + 1.0) for i in idx_list}
 
         if any_citation_signal:
-            cit_key = lambda i: (
-                -int(candidates[i].get("seed_overlap") or 0),
-                -int(candidates[i].get("corpus_links") or 0),
-                -int(candidates[i].get("shared_refs") or 0),
+            # Separate strong direct citation edges (seed_overlap / corpus_links) from passive bibliographic coupling
+            # (shared_refs normalized by sqrt(ref_list_len)) so 200-reference off-topic OpenAlex surveys do not swamp
+            # high-affinity brand-new arXiv preprints that have no OpenAlex reference list yet.
+            has_direct_cit = any(
+                (candidates[i].get("seed_overlap") or 0) > 0 or (candidates[i].get("corpus_links") or 0) > 0
+                for i in idx_list
             )
-            cit_ordered = sorted(idx_list, key=lambda i: (*cit_key(i), i))
-            cit_ranks = _competition_ranks(cit_ordered, cit_key)
-            for idx in idx_list:
-                c = candidates[idx]
-                strong_cit = (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0 or (c.get("shared_refs") or 0) >= 2
-                weak_cit = (c.get("shared_refs") or 0) == 1
-                if strong_cit:
-                    rrf_scores[idx] += 1.35 / (60.0 + cit_ranks[idx])
-                elif weak_cit:
-                    rrf_scores[idx] += 0.35 / (60.0 + cit_ranks[idx])
+            if has_direct_cit:
+                direct_key = lambda i: (
+                    -int(candidates[i].get("seed_overlap") or 0),
+                    -int(candidates[i].get("corpus_links") or 0),
+                )
+                direct_ordered = sorted(idx_list, key=lambda i: (*direct_key(i), i))
+                direct_ranks = _competition_ranks(direct_ordered, direct_key)
+                for idx in idx_list:
+                    c = candidates[idx]
+                    if (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0:
+                        rrf_scores[idx] += 1.35 / (60.0 + direct_ranks[idx])
+
+            has_coupling = any((candidates[i].get("shared_refs") or 0) >= 2 for i in idx_list)
+            if has_coupling:
+                def _coupling_score(i: int) -> float:
+                    sr = int(candidates[i].get("shared_refs") or 0)
+                    if sr < 2:
+                        return 0.0
+                    ref_len = max(1, len(candidates[i].get("referenced_works") or ()))
+                    return sr / math.sqrt(float(ref_len))
+
+                coup_key = lambda i: -round(_coupling_score(i), 6)
+                coup_ordered = sorted(idx_list, key=lambda i: (coup_key(i), i))
+                coup_ranks = _competition_ranks(coup_ordered, coup_key)
+                for idx in idx_list:
+                    if (candidates[idx].get("shared_refs") or 0) >= 2:
+                        rrf_scores[idx] += 0.45 / (60.0 + coup_ranks[idx])
 
         if has_lexical_model:
             lex_key = lambda i: -float(candidates[i].get("corpus_affinity") or 0.0)
