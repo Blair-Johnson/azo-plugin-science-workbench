@@ -23,6 +23,7 @@ from science_workbench_lib.query_expr import (
     compile_where_expr,
     merge_source_fields,
     parse_fields_arg,
+    validate_field_prefix,
 )
 from science_workbench_lib.span_driver import encode_json
 from science_workbench_lib.state import (
@@ -307,8 +308,10 @@ def _select_sources_for_op(
     if raw_sids is not None:
         if isinstance(raw_sids, str):
             sids_list = [s.strip() for s in raw_sids.split(",") if s.strip()]
-        else:
+        elif isinstance(raw_sids, (list, tuple, set)):
             sids_list = [str(s).strip() for s in raw_sids if str(s or "").strip()]
+        else:
+            return [], True, [], f"ERROR: source_ids must be a list of source IDs (got {type(raw_sids).__name__})."
 
     selectors_provided = int(bool(raw_sid)) + int(raw_sids is not None and len(sids_list) > 0) + int(bool(raw_where))
     if selectors_provided == 0:
@@ -420,8 +423,12 @@ def _apply_batch_update_sources(
         unk_note = f" (unknown: {', '.join(unknown_ids[:10])})" if unknown_ids else ""
         return {
             "mutated": False,
-            "is_error": False,
-            "result_text": f"Matched 0 source(s){unk_note}; no changes applied.",
+            "is_error": bool(unknown_ids),
+            "result_text": (
+                f"ERROR: Unknown source_id(s): {', '.join(unknown_ids[:10])}."
+                if unknown_ids
+                else f"Matched 0 source(s){unk_note}; no changes applied."
+            ),
             "written_blobs": {},
             "removed_buffers": [],
             "extra": {"matched_ids": [], "updated_ids": [], "unknown_ids": unknown_ids},
@@ -531,16 +538,12 @@ def apply_update_source(
         )
 
     sid = selected_ids[0]
-    record = durable.sources[sid]
-    if bool(args.get("dry_run", False)):
-        return {
-            "mutated": False,
-            "is_error": False,
-            "result_text": f"DRY RUN: Would update [{sid}] ({record.get('title', '')}).",
-            "written_blobs": {},
-            "removed_buffers": [],
-            "extra": {"source_id": sid, "dry_run": True},
-        }
+    dry_run = bool(args.get("dry_run", False))
+    record = dict(durable.sources[sid]) if dry_run else durable.sources[sid]
+    if dry_run:
+        record["tags"] = list(record.get("tags") or ())
+        if isinstance(record.get("fields"), Mapping):
+            record["fields"] = dict(record["fields"])
 
     verification_status = args.get("verification_status")
     status_reason = str(args.get("status_reason") or "")
@@ -682,18 +685,23 @@ def apply_update_source(
         abstract = args.get("abstract")
         if abstract is not None:
             clean_abs = str(abstract).strip()
-            abs_buf, abs_changed = set_source_buffer_metadata(record, rt, kind="abstract", text=clean_abs)
-            if abs_changed:
-                changed.append("abstract")
-                substantive_changed.append("abstract")
-                if clean_abs:
-                    written_blobs[abs_buf] = clean_abs
-                else:
-                    removed_buffers.append(abs_buf)
-                reval = revalidate_source_spans(
-                    durable, rt, sid, "abstract", max_span_chars=max_span_chars
-                )
-                stale_spans.extend(reval["stale"])
+            if dry_run:
+                if str(record.get("abstract") or "").strip() != clean_abs:
+                    changed.append("abstract")
+                    substantive_changed.append("abstract")
+            else:
+                abs_buf, abs_changed = set_source_buffer_metadata(record, rt, kind="abstract", text=clean_abs)
+                if abs_changed:
+                    changed.append("abstract")
+                    substantive_changed.append("abstract")
+                    if clean_abs:
+                        written_blobs[abs_buf] = clean_abs
+                    else:
+                        removed_buffers.append(abs_buf)
+                    reval = revalidate_source_spans(
+                        durable, rt, sid, "abstract", max_span_chars=max_span_chars
+                    )
+                    stale_spans.extend(reval["stale"])
     except (ValueError, TypeError) as exc:
         return {
             "mutated": False,
@@ -702,6 +710,32 @@ def apply_update_source(
             "written_blobs": {},
             "removed_buffers": [],
             "extra": {},
+        }
+
+    if dry_run:
+        if norm_vs is not None and record.get("verification_status") != norm_vs:
+            changed.append(f"verification_status={norm_vs}")
+        if not changed:
+            return {
+                "mutated": False,
+                "is_error": False,
+                "result_text": f"DRY RUN: No fields would change on [{sid}].",
+                "written_blobs": {},
+                "removed_buffers": [],
+                "extra": {"source_id": sid, "dry_run": True},
+            }
+        dg_note = (
+            f" (would downgrade verification {record.get('verification_status')} -> unverified)"
+            if substantive_changed and record.get("verification_status") in {"verified", "partial"}
+            else ""
+        )
+        return {
+            "mutated": False,
+            "is_error": False,
+            "result_text": f"DRY RUN: Would update [{sid}]: {', '.join(changed)}{dg_note}.",
+            "written_blobs": {},
+            "removed_buffers": [],
+            "extra": {"source_id": sid, "dry_run": True},
         }
 
     downgraded, prior_status = downgrade_source_if_needed(
@@ -850,7 +884,7 @@ def _protected_reason_for_source(durable: ScienceWorkbenchState, sid: str) -> st
     src = durable.sources.get(sid) or {}
     reasons: list[str] = []
     vstat = str(src.get("verification_status") or "unverified")
-    if vstat in {"verified", "partial"}:
+    if vstat in {"verified", "partial", "verifying"}:
         reasons.append(vstat)
     span_cnt = sum(1 for sp in durable.spans.values() if sp.get("source_id") == sid)
     if span_cnt:
@@ -904,7 +938,7 @@ def apply_remove_source(
         sid = selected_ids[0]
         if dry_run:
             prot = _protected_reason_for_source(durable, sid)
-            prot_note = f" [protected: {prot}]" if prot else ""
+            prot_note = f" [note: {prot}]" if prot else ""
             return {
                 "mutated": False,
                 "is_error": False,
@@ -930,11 +964,14 @@ def apply_remove_source(
 
     # Batch removal (source_ids or where)
     if not selected_ids:
-        unk_note = f" (unknown: {', '.join(unknown_ids[:10])})" if unknown_ids else ""
         return {
             "mutated": False,
-            "is_error": False,
-            "result_text": f"Matched 0 source(s){unk_note}; nothing removed.",
+            "is_error": bool(unknown_ids),
+            "result_text": (
+                f"ERROR: Unknown source_id(s): {', '.join(unknown_ids[:10])}."
+                if unknown_ids
+                else "Matched 0 source(s); nothing removed."
+            ),
             "written_blobs": {},
             "removed_buffers": [],
             "extra": {"removed_ids": [], "unknown_ids": unknown_ids},
@@ -980,7 +1017,7 @@ def apply_remove_source(
             "is_error": True,
             "result_text": (
                 f"ERROR: Refused batch removal because {len(protected)} of {len(selected_ids)} matched source(s) are "
-                f"verified/partial or linked to spans/notes: {prot_preview}{prot_more}. "
+                f"verified/partial/verifying or linked to spans/notes: {prot_preview}{prot_more}. "
                 "Narrow your selector (e.g. add \"and verification_status == 'unverified'\") or pass force=True."
             ),
             "written_blobs": {},
@@ -2003,7 +2040,17 @@ def apply_batch_tag_sources(
     source_ids = [str(s).strip() for s in (payload.get("source_ids") or ()) if str(s or "").strip()]
     add_tags = normalize_tags(payload.get("add_tags"))
     fields_by_source = payload.get("fields_by_source")
-    field_prefix = str(payload.get("field_prefix") or "").strip()
+    try:
+        field_prefix = validate_field_prefix(str(payload.get("field_prefix") or ""))
+    except ValueError as exc:
+        return {
+            "mutated": False,
+            "is_error": True,
+            "result_text": f"ERROR: {exc}",
+            "written_blobs": {},
+            "removed_buffers": [],
+            "extra": {"tagged_ids": [], "fields_saved_ids": []},
+        }
     has_fields = isinstance(fields_by_source, Mapping) and bool(fields_by_source)
 
     if not add_tags and not has_fields:
@@ -2035,7 +2082,7 @@ def apply_batch_tag_sources(
         for raw_sid, fmap in fields_by_source.items():
             sid = str(raw_sid).strip()
             src = durable.sources.get(sid)
-            if not isinstance(src, dict) or not isinstance(fmap, Mapping):
+            if not isinstance(src, dict) or not isinstance(fmap, Mapping) or not fmap:
                 continue
             if merge_source_fields(src, fmap, prefix=field_prefix):
                 mutated = True

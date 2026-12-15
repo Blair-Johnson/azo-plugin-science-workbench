@@ -61,7 +61,7 @@ from science_workbench_lib.corpus_driver import (
 )
 from science_workbench_lib.databases import _coerce_str_list, _safe_int
 from science_workbench_lib.panels import publish_active_panels
-from science_workbench_lib.query_expr import compile_where_expr
+from science_workbench_lib.query_expr import compile_where_expr, validate_field_prefix
 from science_workbench_lib.state import (
     ScienceWorkbenchRuntime,
     ScienceWorkbenchState,
@@ -1022,6 +1022,8 @@ def _format_scan_results_buffer(
     filter_field: str,
     tagged_ids: Sequence[str],
     tag_matches: str,
+    fields_saved_ids: Sequence[str] = (),
+    field_prefix: str = "",
     tag_error: str = "",
     sort_by: str = "",
     group_by: str = "",
@@ -1050,8 +1052,11 @@ def _format_scan_results_buffer(
         lines.append(f"- Matches (`{filter_field}` == true): {matched_cnt} / {len(results)}")
     if tag_matches and tagged_ids:
         lines.append(f"- Tagged `{tag_matches}`: {', '.join(f'[{sid}]' for sid in tagged_ids)}")
+    if fields_saved_ids:
+        pref_bit = f" (prefix=`{field_prefix}`)" if field_prefix else ""
+        lines.append(f"- Saved structured fields on {len(fields_saved_ids)} source(s){pref_bit}")
     if tag_error:
-        lines.append(f"- Tagging warning: {tag_error}")
+        lines.append(f"- Persistence warning: {tag_error}")
 
     if breakdowns:
         lines.extend(["", "## Summary Breakdown"])
@@ -1237,6 +1242,7 @@ def _render_scan_progress_buffer(
     results_buffer: str = "",
     tag_error: str = "",
     tagged_count: int = 0,
+    fields_saved_count: int = 0,
     note: str = "",
 ) -> str:
     plan_id = str(run.get("plan_id") or "")
@@ -1310,8 +1316,10 @@ def _render_scan_progress_buffer(
         lines.append(f"results_buffer: {results_buffer}")
     if tagged_count:
         lines.append(f"auto_tagged: {tagged_count} source(s) with '{run.get('tag_matches') or ''}'")
+    if fields_saved_count:
+        lines.append(f"fields_saved: {fields_saved_count} source(s)")
     if tag_error:
-        lines.append(f"tag_error: {tag_error}")
+        lines.append(f"persistence_error: {tag_error}")
     if run.get("circuit_broken_reason"):
         lines.append(f"circuit_breaker: {run['circuit_broken_reason']}")
     if note:
@@ -1417,7 +1425,7 @@ def _sync_science_background_status(state: State, emit: EmitFn) -> None:
         if fg_active:
             return
         if detached_tag:
-            label = "scan_abstracts: finalizing corpus tags..."
+            label = "scan_abstracts: saving scan fields/tags..."
         elif detached_sync:
             label = "scan_abstracts: syncing corpus..."
         else:
@@ -2212,6 +2220,7 @@ class ScanAbstracts(Tool):
         results_buffer: str = "",
         tag_error: str = "",
         tagged_count: int = 0,
+        fields_saved_count: int = 0,
         note: str = "",
     ) -> None:
         buf_id = str(run.get("progress_buffer_id") or "")
@@ -2227,6 +2236,7 @@ class ScanAbstracts(Tool):
                 results_buffer=results_buffer,
                 tag_error=tag_error,
                 tagged_count=tagged_count,
+                fields_saved_count=fields_saved_count,
                 note=note,
             ),
         )
@@ -2255,7 +2265,9 @@ class ScanAbstracts(Tool):
         conflicting = [
             k
             for k, v in args.items()
-            if k != "cancel_job" and v not in (None, "", False, [], {})
+            if k != "cancel_job"
+            and not (k == "save_fields" and v is True)
+            and v not in (None, "", False, [], {})
         ]
         if conflicting:
             _complete_tc_text(
@@ -2437,7 +2449,7 @@ class ScanAbstracts(Tool):
                     )
                     info["progress_buffer_id"] = prog_buf_id
             phase_note = (
-                "finalizing corpus tags"
+                "saving scan fields and tags to the corpus"
                 if info.get("op_type") == self._tag_op_type
                 else "syncing corpus before starting the scan"
             )
@@ -2586,10 +2598,15 @@ class ScanAbstracts(Tool):
             _finish(f"ERROR: Invalid organization parameter: {exc}", error=True)
             return
 
-        save_fields = bool(args.get("save_fields", True))
-        field_prefix = str(args.get("field_prefix") or "").strip()
-        if field_prefix.startswith("_"):
-            _finish("ERROR: field_prefix must not start with '_'.", error=True)
+        raw_sf = args.get("save_fields")
+        save_fields = True if raw_sf is None else bool(raw_sf)
+        try:
+            field_prefix = validate_field_prefix(str(args.get("field_prefix") or ""))
+        except ValueError as exc:
+            _finish(f"ERROR: {exc}", error=True)
+            return
+        if field_prefix and rt.rlm_readonly:
+            _finish("ERROR: field_prefix is not allowed in read-only RLM sessions.", error=True)
             return
 
         try:
@@ -2695,7 +2712,11 @@ class ScanAbstracts(Tool):
             "- Estimated cost brackets: " + " | ".join(bracket_parts),
             f"- Scanner profile (/config): {scanner_profile or '(not set — will inherit active session model)'}",
             f"- Output organization: sort_by={sort_by}" + (f", group_by={group_by}" if group_by else ""),
+            f"- Persist extracted fields: {'yes' if save_fields else 'no'}"
+            + (f" (prefix={field_prefix!r})" if (save_fields and field_prefix) else ""),
         ]
+        if str(args.get("where") or "").strip():
+            lines.append(f"- Where filter: {str(args.get('where') or '').strip()}")
         if not scanner_profile:
             lines.append(
                 "WARNING: science_workbench.profiles.scanner is unset in /config, so this scan will use the active "
@@ -2707,7 +2728,7 @@ class ScanAbstracts(Tool):
             lines.append(f"- Full target paper list written to scratch buffer {buf_id} (inspect with view/grep to review or narrow scope).")
         lines.append(
             f"To execute this exact plan, call scan_abstracts(plan_id={plan_id!r}). "
-            "Or adjust your filters (tags, exclude_tags, year_from, year_to, min_citations, query, limit, source_ids) to create a tighter plan."
+            "Or adjust your filters (tags, exclude_tags, where, year_from, year_to, min_citations, query, limit, source_ids) to create a tighter plan."
         )
         _finish("\n".join(lines), error=False, plan_id=plan_id)
 
@@ -2770,7 +2791,10 @@ class ScanAbstracts(Tool):
             if k in args and args[k] not in (None, "", False, [], {})
         ]
         if "save_fields" in args and args["save_fields"] is not None:
-            conflicting.append("save_fields")
+            frozen_plan = durable.scan_plans.get(plan_id)
+            frozen_sf = True if not isinstance(frozen_plan, Mapping) or frozen_plan.get("save_fields") is None else bool(frozen_plan.get("save_fields"))
+            if bool(args["save_fields"]) != frozen_sf:
+                conflicting.append("save_fields")
         if conflicting:
             _finish(
                 f"ERROR: Do not pass plan-phase parameter(s) ({', '.join(conflicting)}) alongside plan_id={plan_id!r}. "
@@ -2827,7 +2851,7 @@ class ScanAbstracts(Tool):
             "tag_matches": str(plan.get("tag_matches") or ""),
             "sort_by": str(plan.get("sort_by") or _normalize_sort_by("", plan["json_schema"])),
             "group_by": str(plan.get("group_by") or ""),
-            "save_fields": bool(plan.get("save_fields", True)),
+            "save_fields": True if plan.get("save_fields") is None else bool(plan.get("save_fields")),
             "field_prefix": str(plan.get("field_prefix") or ""),
             "scanner_profile": str(cfg.profiles.scanner or "").strip(),
             "max_concurrency": max(1, int(cfg.limits.max_concurrent_scanners)),
@@ -2990,7 +3014,7 @@ class ScanAbstracts(Tool):
         )
 
         tag_matches = str(run.get("tag_matches") or "").strip()
-        save_fields = bool(run.get("save_fields", True))
+        save_fields = True if run.get("save_fields") is None else bool(run.get("save_fields"))
         field_prefix = str(run.get("field_prefix") or "").strip()
         fields_by_source = (
             {
@@ -3096,6 +3120,8 @@ class ScanAbstracts(Tool):
             filter_field=filter_field,
             tagged_ids=tagged_ids,
             tag_matches=tag_matches,
+            fields_saved_ids=fields_saved_ids,
+            field_prefix=str(run.get("field_prefix") or ""),
             tag_error=tag_error,
             sort_by=sort_by,
             group_by=group_by,
@@ -3128,6 +3154,8 @@ class ScanAbstracts(Tool):
                 f"- Saved structured fields on {len(fields_saved_ids)} source(s){pref_note} "
                 "(queryable via where=... in list_sources, update_source, remove_source, scan_abstracts, search_corpus)."
             )
+        elif (True if run.get("save_fields") is None else bool(run.get("save_fields"))) and ordered_results and workbench_runtime(state).rlm_readonly:
+            lines.append("- Note: Skipping persisting extracted fields in read-only RLM session.")
         if tag_error:
             lines.append(f"WARNING: Failed to persist scan annotations: {tag_error}")
         if buf_id:
@@ -3159,6 +3187,7 @@ class ScanAbstracts(Tool):
             results_buffer=buf_id,
             tag_error=tag_error,
             tagged_count=len(tagged_ids),
+            fields_saved_count=len(fields_saved_ids),
         )
         _sync_science_background_status(state, emit)
         self._deliver_scan_outcome(
@@ -3487,9 +3516,50 @@ class ScanAbstracts(Tool):
                 if info.get("op_type") in {self._sync_op_type, self._tag_op_type} and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
+                    run_obj = info.get("run") if isinstance(info.get("run"), dict) else None
+                    if info.get("op_type") == self._tag_op_type and run_obj is not None:
+                        partial_buf_id, _r, _e = self._save_partial_scan_results_buffer(
+                            state,
+                            run_obj,
+                            ordered_results=info.get("ordered_results"),
+                            ordered_errors=info.get("ordered_errors"),
+                            tag_error="Interrupted while saving scan fields/tags; completed results preserved.",
+                            label_prefix="interrupted",
+                        )
+                        self._refresh_progress_buffer(
+                            state,
+                            run_obj,
+                            status="interrupted",
+                            results_buffer=partial_buf_id,
+                            note="Interrupted while saving scan fields/tags.",
+                        )
+                        fg_tc = info.get("tc")
+                        if fg_tc is not None and fg_tc.result is None:
+                            _complete_tc_text(
+                                fg_tc,
+                                f"INTERRUPTED: scan_abstracts interrupted while saving fields/tags."
+                                + (f" Completed results preserved in {partial_buf_id}." if partial_buf_id else ""),
+                                event.ts,
+                                emit,
+                                error=True,
+                            )
             for rk, run in list(rt.scan_runs.items()):
                 if not run.get("detached"):
-                    self._cancel_run(state, rk)
+                    cancelled = self._cancel_run(state, rk)
+                    if cancelled is not None:
+                        partial_buf_id, _r, _e = self._save_partial_scan_results_buffer(
+                            state,
+                            cancelled,
+                            tag_error="Interrupted before completion; partial results preserved.",
+                            label_prefix="interrupted",
+                        )
+                        self._refresh_progress_buffer(
+                            state,
+                            cancelled,
+                            status="interrupted",
+                            results_buffer=partial_buf_id,
+                            note="Interrupted by user.",
+                        )
             _sync_science_background_status(state, emit)
             return
 

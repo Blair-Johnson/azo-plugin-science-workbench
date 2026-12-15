@@ -615,7 +615,7 @@ class UpdateSource(_CasMutateTool):
         tags: list[str] | None = None,
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
-        fields: dict[str, Any] | None = None,
+        fields: str | None = None,
         clear_fields: list[str] | None = None,
         dry_run: bool = False,
         citations: int | None = None,
@@ -633,8 +633,9 @@ class UpdateSource(_CasMutateTool):
         Modifying any substantive field (``title``, ``authors``, ``year``, ``venue``, ``doi``,
         ``url``, ``local_path``, ``abstract``) is single-source only and automatically downgrades
         ``verification_status`` to ``unverified``. Non-substantive annotations (``tags``, ``add_tags``,
-        ``remove_tags``, ``fields``, ``clear_fields``, ``findings``, ``notes``, ``pinned``, ``citations``)
-        preserve verification status and support atomic batch updates via ``source_ids`` or ``where``.
+        ``remove_tags``, ``fields``, ``clear_fields``, ``append_findings``, ``append_notes``, ``pinned``)
+        preserve verification status and support atomic batch updates via ``source_ids`` or ``where``
+        (``findings``, ``notes``, and ``citations`` are single-source only).
 
         Cannot set ``verification_status="verified"`` directly — use ``verify_source(source_id)``.
 
@@ -652,7 +653,7 @@ class UpdateSource(_CasMutateTool):
             tags: Replace full list of tags.
             add_tags: Add one or more tags while preserving existing tags.
             remove_tags: Remove one or more tags (case-insensitive) while preserving other tags.
-            fields: Optional JSON object of non-substantive structured key/value annotations to merge into ``src["fields"]``.
+            fields: Optional JSON-encoded object string (e.g. ``'{"reviewed_by": "agent"}'``) of non-substantive structured key/value annotations to merge into ``src["fields"]``.
             clear_fields: Optional list of keys to delete from ``src["fields"]``.
             dry_run: If True, preview the matched sources without applying any mutation.
             citations: Updated citation count (single-source only).
@@ -859,9 +860,27 @@ class ListSources(_CasReadTool):
         tag_norm = str(tag or "").strip().lower()
         exc_tags_set: set[str] = set()
         if exclude_tags is not None:
-            raw_exc = [s.strip() for s in exclude_tags.split(",")] if isinstance(exclude_tags, str) else list(exclude_tags)
+            if isinstance(exclude_tags, str):
+                raw_exc = [s.strip() for s in exclude_tags.split(",")]
+            elif isinstance(exclude_tags, (list, tuple, set)):
+                raw_exc = list(exclude_tags)
+            else:
+                return f"ERROR: exclude_tags must be a list of tag strings (got {type(exclude_tags).__name__})."
             exc_tags_set = {str(t).strip().lower() for t in raw_exc if str(t or "").strip()}
         q_norm = str(query or "").strip().lower()
+
+        # Validate sort_by / group_by up front even when 0 sources match.
+        if str(sort_by or "").strip():
+            try:
+                sort_source_records([], sort_by=sort_by, durable=durable, rt=rt)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
+        group_field = str(group_by or "").strip()
+        if group_field:
+            try:
+                group_source_records([], group_by=group_field, durable=durable, rt=rt)
+            except ValueError as exc:
+                return f"ERROR: {exc}"
 
         matched_records: list[dict[str, Any]] = []
         missing_by_sid: dict[str, list[str]] = {}
@@ -1053,7 +1072,10 @@ class GetSource(_CasReadTool):
             lines.append(f"tags: {', '.join(str(t) for t in tags)}")
         fields_map = src.get("fields")
         if isinstance(fields_map, Mapping) and fields_map:
-            lines.append(f"fields: {json.dumps(fields_map, ensure_ascii=False)}")
+            rendered_fields = json.dumps(fields_map, ensure_ascii=False)
+            if len(rendered_fields) > preview_lim:
+                rendered_fields = rendered_fields[: preview_lim - 3] + "..."
+            lines.append(f"fields: {rendered_fields}")
 
         # Tracked readonly buffers
         bufs: list[str] = []
@@ -1368,7 +1390,7 @@ class SearchCorpus(_CasReadTool):
                         hits,
                     )
 
-        # 3. Source metadata / findings / notes
+        # 3. Source metadata / findings / notes / persisted scan fields
         if "metadata" in active_scopes:
             meta_fields = (
                 "title",
@@ -1376,6 +1398,7 @@ class SearchCorpus(_CasReadTool):
                 "venue",
                 "doi",
                 "tags",
+                "fields",
                 "findings",
                 "notes",
                 "verification_summary",
@@ -1500,15 +1523,15 @@ class RemoveSource(_CasMutateTool):
     ) -> str:
         """Delete one or many registered sources and their attached spans atomically.
 
-        Batch removal (via ``source_ids`` or ``where``) protects ``verified``/``partial`` sources and
-        sources with attached spans or linked notes unless ``force=True`` is explicitly passed.
+        Batch removal (via ``source_ids`` or ``where``) protects ``verified``/``partial``/``verifying``
+        sources and sources with attached spans or linked notes unless ``force=True`` is explicitly passed.
 
         Args:
             source_id: Single stable source ID (e.g. ``src_06``). Mutually exclusive with ``source_ids`` and ``where``.
             source_ids: Optional list of source IDs for atomic batch removal.
             where: Optional filter expression over metadata and persisted scan ``fields`` (e.g. ``"focus_area == 'exclude' and verification_status == 'unverified'"``).
             dry_run: If True, preview matched sources and any protected sources without deleting anything.
-            force: Required in batch mode to remove ``verified``/``partial`` sources or sources with attached spans/notes.
+            force: Required in batch mode to remove ``verified``/``partial``/``verifying`` sources or sources with attached spans/notes.
         """
         raise NotImplementedError("RemoveSource executes via _CasMutateTool.handle()")
 

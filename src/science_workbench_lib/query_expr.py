@@ -99,12 +99,28 @@ def _source_sort_key(sid: str) -> tuple[int, str]:
 
 def sanitize_md_inline(value: Any, *, max_len: int = 120) -> str:
     """Sanitize untrusted text for single-line Markdown headings and list items."""
-    text = re.sub(r"[\r\n\t]+", " ", str(value or ""))
+    raw_str = "" if value is None else str(value)
+    text = re.sub(r"[\r\n\t]+", " ", raw_str)
     text = re.sub(r"\s+", " ", text).strip()
     text = text.replace("`", "'").lstrip("#").strip()
     if len(text) > max_len:
         text = text[: max_len - 1].rstrip() + "…"
     return text or "(empty)"
+
+
+_FIELD_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def validate_field_prefix(prefix: str) -> str:
+    """Validate an optional persisted field prefix so generated keys are always valid ``where`` identifiers."""
+    clean = str(prefix or "").strip()
+    if not clean:
+        return ""
+    if not _FIELD_PREFIX_RE.fullmatch(clean):
+        raise ValueError(
+            f"Invalid field_prefix {prefix!r}: must start with a letter and contain only ASCII letters, digits, and '_'."
+        )
+    return clean
 
 
 def sanitize_field_value(value: Any, *, _depth: int = 0) -> Any:
@@ -148,30 +164,42 @@ def parse_fields_arg(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _values_equal_strict_types(a: Any, b: Any) -> bool:
+    """Deep equality preserving bool vs int distinction (e.g., [True] != [1])."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_values_equal_strict_types(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_values_equal_strict_types(a[k], b[k]) for k in a)
+    return a == b
+
+
 def merge_source_fields(
     src: dict[str, Any],
     updates: Mapping[str, Any],
     *,
     prefix: str = "",
 ) -> bool:
-    """Merge sanitized key/value annotations into ``src['fields']`` (None removes a key if already absent? No, stores None).
+    """Merge sanitized key/value annotations into ``src['fields']`` (preserving None values).
 
-    Returns True if ``src['fields']`` changed.
+    Returns True if ``src['fields']`` was modified.
     """
     existing = src.get("fields")
     fields_map: dict[str, Any] = dict(existing) if isinstance(existing, Mapping) else {}
-    pref = str(prefix or "").strip()
-    changed = not isinstance(existing, dict)
+    pref = validate_field_prefix(prefix) if str(prefix or "").strip() else ""
+    changed = False
     for k, v in updates.items():
         raw_key = str(k).strip()
         if not raw_key or raw_key.startswith("_"):
             continue
         full_key = f"{pref}{raw_key}" if pref else raw_key
         clean_val = sanitize_field_value(v)
-        if full_key not in fields_map or fields_map[full_key] != clean_val or type(fields_map[full_key]) is not type(clean_val):
+        if full_key not in fields_map or not _values_equal_strict_types(fields_map[full_key], clean_val):
             fields_map[full_key] = clean_val
             changed = True
-    src["fields"] = fields_map
+    if changed or not isinstance(existing, dict):
+        src["fields"] = fields_map
     return changed
 
 
@@ -197,17 +225,21 @@ def resolve_source_field(
         fields = src.get("fields")
         return fields.get(name) if isinstance(fields, Mapping) else None
 
+    if name == "fields":
+        fmap = src.get("fields")
+        return dict(fmap) if isinstance(fmap, Mapping) else {}
+
     sid = str(src.get("id") or "")
     if name in ("source_id", "id"):
         return sid
     if name == "has_abstract":
-        if str(src.get("abstract") or "").strip():
+        if str(src.get("abstract") or "").strip() or str(src.get("abstract_sha256") or "").strip():
             return True
         if rt is not None and sid:
             return bool(str(rt.ref_texts.get(ref_abstract_buffer_id(sid), "") or "").strip())
         return False
     if name == "has_fulltext":
-        if str(src.get("access_tier") or "") == "full_text":
+        if str(src.get("access_tier") or "") == "full_text" or str(src.get("fulltext_sha256") or "").strip():
             return True
         if rt is not None and sid:
             return bool(str(rt.ref_texts.get(ref_fulltext_buffer_id(sid), "") or "").strip())
@@ -226,7 +258,13 @@ def resolve_source_field(
 
 
 def _is_number(val: Any) -> bool:
-    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
 
 
 def _safe_eq(lhs: Any, rhs: Any) -> bool:
@@ -235,11 +273,13 @@ def _safe_eq(lhs: Any, rhs: Any) -> bool:
     if isinstance(lhs, bool) or isinstance(rhs, bool):
         return isinstance(lhs, bool) and isinstance(rhs, bool) and lhs is rhs
     if _is_number(lhs) and _is_number(rhs):
-        return float(lhs) == float(rhs)
+        return lhs == rhs
     if isinstance(lhs, str) and isinstance(rhs, str):
         return lhs == rhs
     if isinstance(lhs, (list, tuple)) and isinstance(rhs, (list, tuple)):
         return len(lhs) == len(rhs) and all(_safe_eq(a, b) for a, b in zip(lhs, rhs))
+    if isinstance(lhs, (set, frozenset)) and isinstance(rhs, (set, frozenset)):
+        return len(lhs) == len(rhs) and all(any(_safe_eq(a, b) for b in rhs) for a in lhs)
     return type(lhs) is type(rhs) and lhs == rhs
 
 
@@ -250,6 +290,10 @@ def _safe_in(lhs: Any, rhs: Any) -> bool:
         if not isinstance(lhs, str):
             return False
         return lhs.casefold() in rhs.casefold()
+    if isinstance(rhs, Mapping):
+        if not isinstance(lhs, str):
+            return False
+        return lhs in rhs
     if isinstance(rhs, (list, tuple, set, frozenset)):
         if isinstance(lhs, str):
             lhs_cf = lhs.casefold()
@@ -267,9 +311,9 @@ def _safe_ordered_cmp(op: ast.cmpop, lhs: Any, rhs: Any) -> bool:
     if isinstance(lhs, bool) or isinstance(rhs, bool):
         return False
     if _is_number(lhs) and _is_number(rhs):
-        a, b = float(lhs), float(rhs)
+        a, b = lhs, rhs
     elif isinstance(lhs, str) and isinstance(rhs, str):
-        a, b = lhs.casefold(), rhs.casefold()
+        a, b = lhs, rhs
     else:
         return False
     if isinstance(op, ast.Lt):
@@ -309,7 +353,7 @@ def _validate_ast(node: ast.AST) -> None:
         if isinstance(n, (ast.Not, ast.UAdd, ast.USub)):
             continue
         if isinstance(n, ast.Compare):
-            for op in n.ops:
+            for op, comp in zip(n.ops, n.comparators):
                 if not isinstance(
                     op,
                     (
@@ -326,6 +370,15 @@ def _validate_ast(node: ast.AST) -> None:
                     ),
                 ):
                     raise ValueError(f"Unsupported comparison operator in where expression: {type(op).__name__}.")
+                if isinstance(op, (ast.Is, ast.IsNot)):
+                    is_null_or_bool = (
+                        isinstance(comp, ast.Constant) and (comp.value is None or isinstance(comp.value, bool))
+                    ) or (isinstance(comp, ast.Name) and comp.id in _LITERAL_NAME_ALIASES)
+                    if not is_null_or_bool:
+                        raise ValueError(
+                            "The 'is' / 'is not' operator in where expressions is only allowed with null/None/true/false; "
+                            "use '==' or '!=' for value comparisons."
+                        )
             continue
         if isinstance(
             n,
@@ -396,7 +449,7 @@ def _eval_node(node: ast.AST, src: Mapping[str, Any], durable: Any, rt: Any) -> 
     if isinstance(node, ast.Tuple):
         return tuple(_eval_node(e, src, durable, rt) for e in node.elts)
     if isinstance(node, ast.Set):
-        return [_eval_node(e, src, durable, rt) for e in node.elts]
+        return set(_eval_node(e, src, durable, rt) for e in node.elts)
     if isinstance(node, ast.UnaryOp):
         val = _eval_node(node.operand, src, durable, rt)
         if isinstance(node.op, ast.Not):
@@ -492,6 +545,20 @@ def _infer_field_kind(
     return "string"
 
 
+def _validate_field_spec(field: str, *, param_name: str) -> str:
+    clean = str(field or "").strip()
+    if not clean:
+        raise ValueError(f"{param_name} must specify a field name.")
+    if clean.startswith("fields."):
+        sub = clean[len("fields.") :].strip()
+        if not sub or sub.startswith("_"):
+            raise ValueError(f"Invalid {param_name} field {field!r}.")
+        return f"fields.{sub}"
+    if clean.startswith("_"):
+        raise ValueError(f"Invalid {param_name} field {field!r}.")
+    return clean
+
+
 def sort_source_records(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -512,10 +579,7 @@ def sort_source_records(
     if raw[0] in ("+", "-"):
         direction = raw[0]
         field = raw[1:].strip()
-    if not field:
-        raise ValueError("sort_by must specify a field name (e.g. '-relevance_score', '-citations', 'year').")
-    if field.startswith("_") or (field.startswith("fields.") and field[len("fields.") :].startswith("_")):
-        raise ValueError(f"Invalid sort_by field {field!r}.")
+    field = _validate_field_spec(field, param_name="sort_by")
 
     kind = _infer_field_kind(records, field, durable=durable, rt=rt)
     if not direction:
@@ -530,15 +594,14 @@ def sort_source_records(
             primary: tuple[Any, ...] = (0, _RevOrd(sk) if descending else sk)
         else:
             val = resolve_source_field(src, field, durable=durable, rt=rt)
-            if val is None or val == "" or isinstance(val, (list, dict)):
+            if val is None or val == "" or isinstance(val, (list, dict)) or (isinstance(val, float) and not math.isfinite(val)):
                 primary = (1, 0)
             elif kind == "boolean":
                 num = 1 if bool(val) else 0
                 primary = (0, -num if descending else num)
             elif kind == "number":
                 if _is_number(val):
-                    num_f = float(val)
-                    primary = (0, -num_f if descending else num_f)
+                    primary = (0, -val if descending else val)
                 else:
                     primary = (1, 0)
             else:
@@ -560,41 +623,37 @@ def group_source_records(
     rt: Any = None,
 ) -> list[tuple[str, list[Mapping[str, Any]]]]:
     """Group already-sorted source records by a scalar built-in or persisted scan field."""
-    field = str(group_by or "").strip()
-    if not field:
-        return []
-    if field.startswith("_") or (field.startswith("fields.") and field[len("fields.") :].startswith("_")):
-        raise ValueError(f"Invalid group_by field {field!r}.")
+    field = _validate_field_spec(group_by, param_name="group_by")
 
     kind = _infer_field_kind(records, field, durable=durable, rt=rt)
-    buckets: dict[Any, list[Mapping[str, Any]]] = {}
+    buckets: dict[str, tuple[Any, list[Mapping[str, Any]]]] = {}
     for src in records:
         val = resolve_source_field(src, field, durable=durable, rt=rt)
         if val is None or val == "":
-            gkey: Any = "(unset)"
+            raw_key: Any = "(unset)"
         elif isinstance(val, bool):
-            gkey = "true" if val else "false"
+            raw_key = "true" if val else "false"
         elif isinstance(val, float) and not math.isfinite(val):
-            gkey = "(unset)"
+            raw_key = "(unset)"
         elif isinstance(val, (int, float, str)):
-            gkey = val
+            raw_key = val
         else:
-            gkey = json.dumps(val, sort_keys=True, ensure_ascii=False)
-        buckets.setdefault(gkey, []).append(src)
+            raw_key = json.dumps(val, sort_keys=True, ensure_ascii=False)
+        label = "(unset)" if raw_key == "(unset)" else sanitize_md_inline(raw_key, max_len=100)
+        if label not in buckets:
+            buckets[label] = (raw_key, [])
+        buckets[label][1].append(src)
 
-    def _bucket_order(kv: tuple[Any, list[Mapping[str, Any]]]) -> tuple[Any, ...]:
-        gk, items = kv
+    def _bucket_order(kv: tuple[str, tuple[Any, list[Mapping[str, Any]]]]) -> tuple[Any, ...]:
+        label, (gk, items) = kv
         if kind == "number":
             if _is_number(gk):
-                return (0, -float(gk), "")
-            return (1, 0.0, str(gk))
+                return (0, -gk, "")
+            return (1, 0, label.casefold())
         is_unset = 1 if gk == "(unset)" else 0
-        return (is_unset, -len(items), str(gk).casefold())
+        return (is_unset, -len(items), label.casefold())
 
-    return [
-        (sanitize_md_inline(gk, max_len=100), items)
-        for gk, items in sorted(buckets.items(), key=_bucket_order)
-    ]
+    return [(label, items) for label, (_gk, items) in sorted(buckets.items(), key=_bucket_order)]
 
 
 def compute_sources_breakdown(
@@ -607,71 +666,94 @@ def compute_sources_breakdown(
     """Compute concise histograms across ``group_by`` and persisted scan ``fields`` present on ``records``."""
     if not records:
         return []
-    candidate_fields: list[str] = []
-    if group_by:
-        candidate_fields.append(group_by)
+    # Track (display_name, lookup_name, explicit_fields_ns, is_group_by) so scan fields colliding with built-ins never shadow!
+    candidates: list[tuple[str, str, bool, bool]] = []
+    seen_specs: set[tuple[str, bool]] = set()
+    gb = str(group_by or "").strip()
+    if gb:
+        gb_explicit = gb.startswith("fields.")
+        gb_lookup = gb[len("fields.") :].strip() if gb_explicit else gb
+        candidates.append((gb, gb_lookup, gb_explicit, True))
+        seen_specs.add((gb_lookup, gb_explicit))
     for src in records:
         fmap = src.get("fields")
         if isinstance(fmap, Mapping):
             for k in fmap:
-                if k not in candidate_fields:
-                    candidate_fields.append(k)
+                if (k, True) in seen_specs:
+                    continue
+                if not gb_explicit if gb else False:
+                    pass
+                disp = f"fields.{k}" if k in BUILTIN_SOURCE_FIELDS else k
+                if gb and disp == gb:
+                    continue
+                candidates.append((disp, k, True, False))
+                seen_specs.add((k, True))
 
     out: list[tuple[str, list[tuple[str, int]]]] = []
-    for field in candidate_fields:
-        counts: dict[Any, int] = {}
+    for display_name, lookup_name, explicit_ns, is_gb in candidates:
+        counts: dict[str, tuple[Any, int]] = {}
         max_str_len = 0
         has_complex = False
         for src in records:
-            val = resolve_source_field(src, field, durable=durable, rt=rt)
+            val = resolve_source_field(
+                src,
+                lookup_name,
+                durable=durable,
+                rt=rt,
+                explicit_fields_ns=explicit_ns,
+            )
             if isinstance(val, (list, dict)):
                 has_complex = True
-                if field != group_by:
+                if not is_gb:
                     break
-                key: Any = json.dumps(val, sort_keys=True, ensure_ascii=False)
+                raw_k: Any = json.dumps(val, sort_keys=True, ensure_ascii=False)
             elif val is None or val == "":
-                key = "(unset)"
+                raw_k = "(unset)"
             elif isinstance(val, bool):
-                key = "true" if val else "false"
+                raw_k = "true" if val else "false"
             elif isinstance(val, float) and not math.isfinite(val):
-                key = "(unset)"
+                raw_k = "(unset)"
             else:
-                key = val
+                raw_k = val
                 if isinstance(val, str):
                     max_str_len = max(max_str_len, len(val))
-            counts[key] = counts.get(key, 0) + 1
-        if has_complex and field != group_by:
+            lbl = "(unset)" if raw_k == "(unset)" else sanitize_md_inline(raw_k, max_len=60)
+            if lbl not in counts:
+                counts[lbl] = (raw_k, 1)
+            else:
+                counts[lbl] = (counts[lbl][0], counts[lbl][1] + 1)
+        if has_complex and not is_gb:
             continue
-        if not counts or (len(counts) == 1 and "(unset)" in counts and field != group_by):
+        if not counts or (len(counts) == 1 and "(unset)" in counts and not is_gb):
             continue
-        if field != group_by:
+        if not is_gb:
             if len(counts) > 12:
                 continue
             if max_str_len > 48:
                 continue
-            # Avoid noisy free-text fields where nearly every row is unique
             non_unset = {k for k in counts if k != "(unset)"}
-            if non_unset and all(isinstance(k, str) for k in non_unset) and len(non_unset) >= max(5, len(records) // 2):
+            if non_unset and all(isinstance(counts[k][0], str) for k in non_unset) and len(non_unset) >= max(5, len(records) // 2):
                 continue
 
-        kind = _infer_field_kind(records, field, durable=durable, rt=rt)
+        kind_field = f"fields.{lookup_name}" if explicit_ns else lookup_name
+        kind = _infer_field_kind(records, kind_field, durable=durable, rt=rt)
         if kind == "number":
             ordered = [
-                (sanitize_md_inline(k, max_len=60), c)
-                for k, c in sorted(
+                (lbl, cnt)
+                for lbl, (rk, cnt) in sorted(
                     counts.items(),
-                    key=lambda kv: (0, -float(kv[0]), "") if _is_number(kv[0]) else (1, 0.0, str(kv[0])),
+                    key=lambda kv: (0, -kv[1][0], "") if _is_number(kv[1][0]) else (1, 0, kv[0].casefold()),
                 )
             ]
         else:
             ordered = [
-                (sanitize_md_inline(k, max_len=60), c)
-                for k, c in sorted(
+                (lbl, cnt)
+                for lbl, (rk, cnt) in sorted(
                     counts.items(),
-                    key=lambda kv: (1 if kv[0] == "(unset)" else 0, -kv[1], str(kv[0]).casefold()),
+                    key=lambda kv: (1 if kv[1][0] == "(unset)" else 0, -kv[1][1], kv[0].casefold()),
                 )
             ]
-        out.append((field, ordered))
+        out.append((display_name, ordered))
         if len(out) >= 5:
             break
     return out
@@ -691,4 +773,5 @@ __all__ = [
     "sanitize_field_value",
     "sanitize_md_inline",
     "sort_source_records",
+    "validate_field_prefix",
 ]

@@ -341,3 +341,144 @@ def test_end_to_end_scan_persists_fields_and_powers_list_update_remove_cascade_a
     )
     assert not tr_force.error
     assert sorted(durable.sources.keys()) == ["src_01", "src_02"]
+
+
+def test_review_c1_c4_m5_m6_m7_query_expr_zero_overflow_is_case_and_shadowing() -> None:
+    from science_workbench_lib.query_expr import (
+        compute_sources_breakdown,
+        group_source_records,
+        sanitize_md_inline,
+        sort_source_records,
+        validate_field_prefix,
+    )
+
+    # C1: sanitize_md_inline preserves 0, 0.0, False instead of turning them into "(empty)".
+    assert sanitize_md_inline(0) == "0"
+    assert sanitize_md_inline(0.0) == "0.0"
+    assert sanitize_md_inline(False) == "False"
+    assert sanitize_md_inline(None) == "(empty)"
+
+    # C4: Huge ints (>1e308) never raise OverflowError; >2**53 ints keep exact precision!
+    huge_int_expr = "citations > " + ("9" * 400)
+    src_big = {"id": "src_01", "citations": 0, "year": 2026, "fields": {"big_id": 9007199254740992, "year": 1999}}
+    assert not compile_where_expr(huge_int_expr)(src_big)
+    assert not compile_where_expr("big_id == 9007199254740993")(src_big)
+    assert compile_where_expr("big_id == 9007199254740992")(src_big)
+
+    # M5: 'is'/'is not' allowed ONLY with null/None/bool literals, rejected for ints/strings.
+    assert compile_where_expr("missing_field is null")(src_big)
+    assert compile_where_expr("citations is not null")(src_big)
+    with pytest.raises(ValueError, match="only allowed with null/None/true/false"):
+        compile_where_expr("year is 2026")
+    with pytest.raises(ValueError, match="only allowed with null/None/true/false"):
+        compile_where_expr("title is 'foo'")
+
+    # M6: Case-sensitive trichotomy holds between == and ordered comparisons.
+    src_case = {"id": "src_02", "fields": {"focus": "Lit_Search"}}
+    assert not compile_where_expr("focus == 'lit_search'")(src_case)
+    assert not compile_where_expr("focus <= 'lit_search' and focus >= 'lit_search'")(src_case)
+
+    # M7 & C1: group_source_records and compute_sources_breakdown preserve 0 and don't shadow fields.year with built-in year!
+    records = [
+        {"id": "src_01", "year": 2026, "citations": 0, "fields": {"year": 1999, "score": 0}},
+        {"id": "src_02", "year": 2026, "citations": 5, "fields": {"year": 2001, "score": 5}},
+    ]
+    groups = group_source_records(records, group_by="citations")
+    assert [g for g, _ in groups] == ["5", "0"]
+    bd = dict(compute_sources_breakdown(records, group_by="year"))
+    assert "fields.year" in bd
+    assert dict(bd["fields.year"]) == {"2001": 1, "1999": 1}
+    assert dict(bd["score"]) == {"5": 1, "0": 1}
+
+    # M10: Strict field_prefix validation.
+    assert validate_field_prefix("pass2_") == "pass2_"
+    for bad_pref in ("_priv_", "2_bad", "pass-2_", "p 2"):
+        with pytest.raises(ValueError, match="Invalid field_prefix"):
+            validate_field_prefix(bad_pref)
+
+    # Minor: bare `fields` identifier resolves to src["fields"] dict; whitespace after `fields.` rejected in sort_by.
+    assert compile_where_expr("'year' in fields")(src_big)
+    with pytest.raises(ValueError):
+        sort_source_records(records, sort_by="fields. _secret")
+
+
+def test_review_c2_c3_m8_m9_m11_m12_verifying_protection_schema_and_save_fields(tmp_path: Path) -> None:
+    from science_workbench_lib.tools import UpdateSource
+
+    # C3: UpdateSource.schema exposes fields as nullable string (consistent with docstring JSON string).
+    u_tool = UpdateSource()
+    fields_schema = u_tool.schema["function"]["parameters"]["properties"]["fields"]
+    assert fields_schema["type"] == ["string", "null"]
+    assert "JSON-encoded object string" in fields_schema["description"]
+
+    def _llm_ok(op_id: Any, req: Any, sim: Any) -> Any:
+        return {"content": json.dumps({"relevant": True, "score": 5})}
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_llm_ok)
+    _run_tool(
+        sim,
+        "register_source",
+        {"title": "Inflight Verifying Paper", "year": 2026, "abstract": "Abstract text.", "tags": ["t"]},
+        call_id="r_v1",
+    )
+    durable = workbench_state(sess.state)
+
+    # M12: Single-source update_source(dry_run=True) validates BEFORE returning dry-run success!
+    tu_dry_bad = _run_tool(
+        sim,
+        "update_source",
+        {"source_id": "src_01", "verification_status": "verified", "dry_run": True},
+        call_id="u_dry_bad",
+    )
+    assert tu_dry_bad.error and "Cannot set verification_status='verified'" in (tu_dry_bad.result or "")
+
+    # M11: Non-iterable source_ids and all-unknown source_ids return error instead of crashing or silently succeeding!
+    tu_noniter = _run_tool(sim, "update_source", {"source_ids": 123, "add_tags": ["x"]}, call_id="u_noniter")
+    assert tu_noniter.error and "must be a list" in (tu_noniter.result or "")
+    tr_unk = _run_tool(sim, "remove_source", {"source_ids": ["src_999"]}, call_id="r_unk")
+    assert tr_unk.error and "Unknown source_id" in (tr_unk.result or "")
+
+    # C2: Batch remove_source protects 'verifying' sources too!
+    durable.sources["src_01"]["verification_status"] = "verifying"
+    # Persist verifying status via direct manifest sync on CAS
+    sess.state.io.submit(
+        CorpusCasMutateRequest(
+            state_root=str(tmp_path / "state_root"),
+            project_name="proj-scan",
+            corpus_key=durable.corpus_key,
+            op="panel_mutation",
+            payload={"action": "cycle_status", "target_ids": ["src_01"]},
+        )
+    )
+    sim.run_until_idle()
+    # Set back to verifying directly in CAS test via apply_remove_source unit check
+    from science_workbench_lib.cas_ops import apply_remove_source
+
+    durable.sources["src_01"]["verification_status"] = "verifying"
+    res_verifying = apply_remove_source(durable, workbench_runtime(sess.state), {"where": "year == 2026"})
+    assert res_verifying["is_error"] is True
+    assert "verifying" in res_verifying["result_text"]
+    assert "src_01" in durable.sources
+
+    # M8 & M9: save_fields=None defaults to True, and save_fields=True does NOT fail plan_id / cancel_job!
+    tp = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"prompt": "Check", "schema": '{"relevant": "bool", "score": "int"}', "tags": ["t"], "save_fields": None},
+        call_id="p_sf_none",
+    )
+    assert not tp.error
+    assert "Persist extracted fields: yes" in (tp.result or "")
+    pid = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp.result or "").group(1)
+
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=2),
+    )
+    te = _run_tool(sim, "scan_abstracts", {"plan_id": pid, "save_fields": True}, call_id="e_sf_true")
+    assert not te.error
+    assert "Saved structured fields on 1 source(s)" in (te.result or "")
+
+    # SearchCorpus metadata scope finds persisted fields values!
+    tsc = _run_tool(sim, "search_corpus", {"pattern": "relevant", "scope": "metadata"}, call_id="sc_meta_fields")
+    assert not tsc.error and "[src_01]" in (tsc.result or "")
