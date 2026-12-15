@@ -1134,3 +1134,101 @@ def test_scan_abstracts_detaches_mid_run_on_deadline_and_delivers_tagged_interru
     ]
     assert any("[scan_abstracts completed | job=scan_abstracts_1" in msg for msg in delivered_texts)
     assert any("Auto-tagged 2 matched source(s) with 'bg_shortlist'" in msg for msg in delivered_texts)
+
+
+def test_live_progress_buffer_rolling_updates_and_cancel_job_preserves_partial_results(tmp_path: Path) -> None:
+    held_llm: list[tuple[Any, LLMChat]] = []
+
+    def _hold_llm(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        held_llm.append((op_id, req))
+        return SimPending
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_hold_llm)
+    for i in range(1, 5):
+        _run_tool(
+            sim,
+            "register_source",
+            {"title": f"Rolling Paper {i}", "year": 2026, "abstract": f"Abstract {i} content.", "tags": ["roll"]},
+            call_id=f"reg_roll_{i}",
+        )
+
+    tp = _run_tool(
+        sim,
+        "scan_abstracts",
+        {
+            "prompt": "Check rolling",
+            "schema": '{"relevant": "bool", "reason": "str"}',
+            "tags": ["roll"],
+            "filter_field": "relevant",
+            "tag_matches": "should_not_apply_on_cancel",
+        },
+        call_id="plan_roll",
+    )
+    assert not tp.error
+    plan_id = re.search(r"plan_id=(scanplan_[0-9a-f]+)", tp.result or "").group(1)
+
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=2),
+    )
+
+    tc = ToolCall(
+        id="exec_roll",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc, ts=100.0))
+    sim.run_until_idle()
+    assert len(held_llm) == 2
+
+    # Detach on deadline -> progress buffer is created & returned!
+    emitted: list[Any] = []
+    assert tc._owner.on_deadline(tc, sess.state, emitted.append) is True
+    m_buf = re.search(r"progress_buffer=(buf_[0-9a-f]+)", tc.result or "")
+    assert m_buf is not None
+    prog_buf_id = m_buf.group(1)
+    assert "job=scan_abstracts_1" in (tc.result or "")
+
+    bm = sess.state.buffer_manager
+    initial_text = bm.get(prog_buf_id).text
+    assert "status: running" in initial_text
+    assert "progress: 0/4" in initial_text
+    assert "## Currently In Flight (2)" in initial_text
+
+    # Complete 1st abstract + fail 2nd once (triggers retry) -> live progress buffer updates immediately!
+    op1, _ = held_llm[0]
+    op2, _ = held_llm[1]
+    sim.inject(IoCompleted(op_id=op1, value={"content": json.dumps({"relevant": True, "reason": "strong match"})}), delay=5.0)
+    sim.inject(IoFailed(op_id=op2, error="HTTP 429 rate limit"), delay=6.0)
+    sim.run_until_idle()
+
+    mid_text = bm.get(prog_buf_id).text
+    assert "progress: 1/4" in mid_text
+    assert "succeeded=1" in mid_text
+    assert "retries=1" in mid_text
+    assert "matches (relevant=true): 1/1" in mid_text
+    assert "rate:" in mid_text and "eta:" in mid_text
+    assert "HTTP 429 rate limit" in mid_text
+    assert "[src_01] (2026) [MATCH] Rolling Paper 1" in mid_text
+
+    # Now cancel mid-run via cancel_job -> partial result preserved in BOTH progress buffer and partial results buffer!
+    tc_cancel = _run_tool(sim, "scan_abstracts", {"cancel_job": "scan_abstracts_1"}, call_id="cancel_roll")
+    assert not tc_cancel.error
+    assert "Cancelled scan_abstracts_1" in (tc_cancel.result or "")
+    assert "1/4 succeeded" in (tc_cancel.result or "")
+    m_partial = re.search(r"Partial structured results saved in (buf_[0-9a-f]+)", tc_cancel.result or "")
+    assert m_partial is not None
+    partial_buf_id = m_partial.group(1)
+
+    final_prog_text = bm.get(prog_buf_id).text
+    assert "status: cancelled" in final_prog_text
+    assert f"results_buffer: {partial_buf_id}" in final_prog_text
+
+    partial_text = bm.get(partial_buf_id).text
+    assert "strong match" in partial_text
+    assert "Rolling Paper 1" in partial_text
+    # Auto-tagging must be skipped on cancelled scan.
+    assert "should_not_apply_on_cancel" not in workbench_state(sess.state).sources["src_01"]["tags"]
+    assert workbench_runtime(sess.state).scan_runs == {}
+    assert workbench_runtime(sess.state).background_status_active is False
