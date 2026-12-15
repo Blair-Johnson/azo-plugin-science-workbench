@@ -18,8 +18,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import copy
+import functools
 import hashlib
 import json
+import math
 import re
 from typing import Any
 
@@ -561,6 +563,7 @@ _METADATA_SORT_FIELDS: dict[str, str] = {
 _METADATA_GROUP_FIELDS: set[str] = {"year"}
 
 
+@functools.total_ordering
 class _RevOrd:
     """Invert comparison order for strings/tuples in multi-key sort tuples."""
 
@@ -580,19 +583,46 @@ class _RevOrd:
         return self.val == other.val
 
 
+def _sanitize_md_inline(value: Any, *, max_len: int = 120) -> str:
+    """Sanitize untrusted text for single-line Markdown headings and list items."""
+    text = re.sub(r"[\r\n\t]+", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = text.replace("`", "'").lstrip("#").strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text or "(empty)"
+
+
+def _normalize_scalar_bucket_key(val: Any) -> Any:
+    """Convert any scan value into a hashable, NaN-safe bucket key for breakdowns and grouping."""
+    if val is None or val == "":
+        return "(unset)"
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, float) and not math.isfinite(val):
+        return "(unset)"
+    if isinstance(val, (int, float, str)):
+        return val
+    try:
+        return json.dumps(val, sort_keys=True, ensure_ascii=False)
+    except Exception:
+        return str(val)
+
+
 def _schema_scalar_kind(field_schema: Any) -> str:
     """Return 'number', 'boolean', 'string', or '' (non-scalar / complex)."""
     if not isinstance(field_schema, Mapping):
         return ""
-    if "anyOf" in field_schema and isinstance(field_schema["anyOf"], list):
-        non_null = [
-            sub
-            for sub in field_schema["anyOf"]
-            if isinstance(sub, Mapping) and sub.get("type") != "null"
-        ]
-        if len(non_null) == 1:
-            return _schema_scalar_kind(non_null[0])
-        return ""
+    for comb in ("anyOf", "oneOf"):
+        if comb in field_schema and isinstance(field_schema[comb], list):
+            non_null = [
+                sub
+                for sub in field_schema[comb]
+                if isinstance(sub, Mapping) and sub.get("type") != "null"
+            ]
+            if len(non_null) == 1:
+                return _schema_scalar_kind(non_null[0])
+            return ""
     t = field_schema.get("type")
     if isinstance(t, list):
         non_null_t = [x for x in t if x != "null"]
@@ -604,14 +634,39 @@ def _schema_scalar_kind(field_schema: Any) -> str:
     if t == "string":
         return "string"
     if "enum" in field_schema and isinstance(field_schema["enum"], list) and field_schema["enum"]:
-        first = field_schema["enum"][0]
-        if isinstance(first, bool):
-            return "boolean"
-        if isinstance(first, (int, float)):
-            return "number"
-        if isinstance(first, str):
-            return "string"
+        non_null_opts = [opt for opt in field_schema["enum"] if opt is not None]
+        if not non_null_opts:
+            return ""
+        kinds: set[str] = set()
+        for opt in non_null_opts:
+            if isinstance(opt, bool):
+                kinds.add("boolean")
+            elif isinstance(opt, (int, float)):
+                kinds.add("number")
+            elif isinstance(opt, str):
+                kinds.add("string")
+            else:
+                # Dict/list in enum -> non-scalar
+                return ""
+        return next(iter(kinds)) if len(kinds) == 1 else "string"
     return ""
+
+
+def _schema_has_enum(field_schema: Any) -> bool:
+    if not isinstance(field_schema, Mapping):
+        return False
+    if isinstance(field_schema.get("enum"), list):
+        return True
+    for comb in ("anyOf", "oneOf"):
+        if comb in field_schema and isinstance(field_schema[comb], list):
+            non_null = [
+                sub
+                for sub in field_schema[comb]
+                if isinstance(sub, Mapping) and sub.get("type") != "null"
+            ]
+            if len(non_null) == 1 and _schema_has_enum(non_null[0]):
+                return True
+    return False
 
 
 def _normalize_sort_by(raw_sort_by: Any, json_schema: Mapping[str, Any]) -> str:
@@ -641,7 +696,10 @@ def _normalize_sort_by(raw_sort_by: Any, json_schema: Mapping[str, Any]) -> str:
     elif field in _METADATA_SORT_FIELDS:
         kind = _METADATA_SORT_FIELDS[field]
     else:
-        allowed = sorted(set(props.keys()) | set(_METADATA_SORT_FIELDS.keys()))
+        allowed = sorted(
+            {k for k, v in props.items() if _schema_scalar_kind(v)}
+            | set(_METADATA_SORT_FIELDS.keys())
+        )
         raise ValueError(
             f"Unknown sort_by field {field!r}. Allowed fields: {', '.join(allowed)}."
         )
@@ -704,7 +762,7 @@ def _sort_scan_results(
         if filter_field:
             match_rank = 0 if _is_truthy_match(it.get("data"), filter_field) else 1
 
-        if field == "source_id":
+        if field == "source_id" and field not in props:
             sk = _source_sort_key(str(it.get("source_id") or ""))
             primary: tuple[Any, ...] = (0, _RevOrd(sk) if descending else sk)
         elif field:
@@ -717,7 +775,10 @@ def _sort_scan_results(
             elif kind == "number":
                 try:
                     num_f = float(val) if not isinstance(val, bool) else (1.0 if val else 0.0)
-                    primary = (0, -num_f if descending else num_f)
+                    if not math.isfinite(num_f):
+                        primary = (1, 0)
+                    else:
+                        primary = (0, -num_f if descending else num_f)
                 except (TypeError, ValueError):
                     primary = (1, 0)
             else:
@@ -759,19 +820,14 @@ def _compute_scan_breakdown(
         kind = _schema_scalar_kind(fschema) if fschema is not None else _METADATA_SORT_FIELDS.get(field, "")
         if not kind:
             continue
-        is_enum = isinstance(fschema, Mapping) and isinstance(fschema.get("enum"), list)
+        is_enum = _schema_has_enum(fschema)
         counts: dict[Any, int] = {}
         max_str_len = 0
         for item in results:
             val = _extract_item_field(item, field, json_schema)
-            if val is None or val == "":
-                key: Any = "(unset)"
-            elif isinstance(val, bool):
-                key = "true" if val else "false"
-            else:
-                key = val
-                if isinstance(val, str):
-                    max_str_len = max(max_str_len, len(val))
+            key = _normalize_scalar_bucket_key(val)
+            if isinstance(key, str) and key != "(unset)":
+                max_str_len = max(max_str_len, len(key))
             counts[key] = counts.get(key, 0) + 1
 
         # Skip high-cardinality or free-text fields unless explicitly requested via group_by.
@@ -784,13 +840,19 @@ def _compute_scan_breakdown(
         if kind == "number":
             def _num_order(kv: tuple[Any, int]) -> tuple[int, float, str]:
                 k, _c = kv
-                if isinstance(k, (int, float)) and not isinstance(k, bool):
+                if isinstance(k, (int, float)) and not isinstance(k, bool) and math.isfinite(float(k)):
                     return (0, -float(k), "")
                 return (1, 0.0, str(k))
 
-            ordered = [(str(k), c) for k, c in sorted(counts.items(), key=_num_order)]
+            ordered = [(_sanitize_md_inline(k, max_len=60), c) for k, c in sorted(counts.items(), key=_num_order)]
         else:
-            ordered = [(str(k), c) for k, c in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]).casefold()))]
+            ordered = [
+                (_sanitize_md_inline(k, max_len=60), c)
+                for k, c in sorted(
+                    counts.items(),
+                    key=lambda kv: (1 if kv[0] == "(unset)" else 0, -kv[1], str(kv[0]).casefold()),
+                )
+            ]
         breakdowns.append((field, ordered))
         if len(breakdowns) >= 5:
             break
@@ -908,9 +970,11 @@ def _render_scan_markdown_table(
     props: Sequence[str],
     *,
     omit_col: str = "",
+    omit_year: bool = False,
 ) -> list[str]:
     shown_props = [p for p in props if p != omit_col]
-    cols = ["Source", "Year", "Cites", "Title", *shown_props]
+    meta_cols = ["Source", "Cites", "Title"] if omit_year else ["Source", "Year", "Cites", "Title"]
+    cols = [*meta_cols, *shown_props]
     out = [
         "| " + " | ".join(cols) + " |",
         "| " + " | ".join("---" for _ in cols) + " |",
@@ -921,7 +985,7 @@ def _render_scan_markdown_table(
         cites = str(item.get("citations") if item.get("citations") is not None else "—")
         title = _md_cell(item.get("title") or "", max_len=70)
         data = item.get("data") if isinstance(item.get("data"), Mapping) else {}
-        vals = [f"[{sid}]", yr, cites, title]
+        vals = [f"[{sid}]", cites, title] if omit_year else [f"[{sid}]", yr, cites, title]
         for p in shown_props:
             v = data.get(p)
             if isinstance(v, list):
@@ -951,14 +1015,16 @@ def _format_scan_results_buffer(
     tag_error: str = "",
     sort_by: str = "",
     group_by: str = "",
+    breakdowns: Sequence[tuple[str, Sequence[tuple[str, int]]]] | None = None,
 ) -> str:
     props = list((json_schema.get("properties") or {}).keys())
-    breakdowns = _compute_scan_breakdown(
-        results,
-        json_schema=json_schema,
-        group_by=group_by,
-        filter_field=filter_field,
-    )
+    if breakdowns is None:
+        breakdowns = _compute_scan_breakdown(
+            results,
+            json_schema=json_schema,
+            group_by=group_by,
+            filter_field=filter_field,
+        )
     lines = [
         f"# Abstract Scan Results ({plan_id})",
         f"- Scanner profile: `{scanner_profile or '(session default model)'}`",
@@ -987,9 +1053,7 @@ def _format_scan_results_buffer(
         grouped: dict[Any, list[Mapping[str, Any]]] = {}
         for item in results:
             gval = _extract_item_field(item, group_by, json_schema)
-            gkey: Any = "(unset)" if (gval is None or gval == "") else (
-                ("true" if gval else "false") if isinstance(gval, bool) else gval
-            )
+            gkey = _normalize_scalar_bucket_key(gval)
             grouped.setdefault(gkey, []).append(item)
 
         fschema = (json_schema.get("properties") or {}).get(group_by)
@@ -998,7 +1062,7 @@ def _format_scan_results_buffer(
         def _group_order(kv: tuple[Any, list[Mapping[str, Any]]]) -> tuple[Any, ...]:
             gk, gitems = kv
             if gkind == "number":
-                if isinstance(gk, (int, float)) and not isinstance(gk, bool):
+                if isinstance(gk, (int, float)) and not isinstance(gk, bool) and math.isfinite(float(gk)):
                     return (0, -float(gk), "")
                 return (1, 0.0, str(gk))
             match_cnt = (
@@ -1006,17 +1070,26 @@ def _format_scan_results_buffer(
                 if filter_field
                 else 0
             )
-            return (0 if match_cnt > 0 else 1, -match_cnt, -len(gitems), str(gk).casefold())
+            is_unset = 1 if gk == "(unset)" else 0
+            return (0 if match_cnt > 0 else 1, is_unset, -match_cnt, -len(gitems), str(gk).casefold())
 
         lines.extend(["", f"## Results by {group_by}"])
         for gkey, gitems in sorted(grouped.items(), key=_group_order):
+            safe_gkey = _sanitize_md_inline(gkey, max_len=100)
             if filter_field:
                 mc = sum(1 for it in gitems if _is_truthy_match(it.get("data"), filter_field))
-                sub_hdr = f"### {gkey} ({len(gitems)}; {mc} matched)"
+                sub_hdr = f"### {safe_gkey} ({len(gitems)}; {mc} matched)"
             else:
-                sub_hdr = f"### {gkey} ({len(gitems)})"
+                sub_hdr = f"### {safe_gkey} ({len(gitems)})"
             lines.extend(["", sub_hdr])
-            lines.extend(_render_scan_markdown_table(gitems, props, omit_col=group_by if group_by in props else ""))
+            lines.extend(
+                _render_scan_markdown_table(
+                    gitems,
+                    props,
+                    omit_col=group_by if group_by in props else "",
+                    omit_year=(group_by == "year" and "year" not in props),
+                )
+            )
     else:
         hdr = f"## Results Table (sorted by {sort_by})" if sort_by else "## Results Table"
         lines.extend(["", hdr])
@@ -1056,16 +1129,18 @@ def _format_scan_results_buffer(
     return "\n".join(lines) + "\n"
 
 
-def _create_scratch(state: State, *, name: str, content: str) -> str:
+def _create_scratch(state: State, *, name: str, content: str, readonly: bool = False) -> str:
     bm = getattr(state, "buffer_manager", None)
     if bm is None or not hasattr(bm, "create_scratch_buffer"):
         return ""
     try:
-        buf_id, _ = bm.create_scratch_buffer(
+        buf_id, buf = bm.create_scratch_buffer(
             content,
             path=name,
             turn=int(getattr(state, "step", 0) or 0),
         )
+        if readonly and buf is not None and hasattr(buf, "readonly"):
+            buf.readonly = True
         return str(buf_id)
     except Exception:
         return ""
@@ -1081,8 +1156,26 @@ def _update_scratch(state: State, buf_id: str, content: str) -> None:
         buf = bm.get(buf_id)
         if buf is not None:
             buf.text = content
+            if hasattr(buf, "initial_text"):
+                buf.initial_text = content
     except Exception:
         pass
+
+
+MAX_PROGRESS_ROLLING_ROWS = 30
+
+
+def _format_scan_preview_row(item: Mapping[str, Any], *, filter_field: str = "") -> str:
+    sid = str(item.get("source_id") or "")
+    yr = item.get("year") if item.get("year") is not None else "n.d."
+    match_tag = ""
+    if filter_field:
+        match_tag = " [MATCH]" if _is_truthy_match(item.get("data"), filter_field) else " [no]"
+    compact = json.dumps(item.get("data") or {}, ensure_ascii=False)
+    if len(compact) > 220:
+        compact = compact[:217] + "..."
+    title = _sanitize_md_inline(item.get("title") or "", max_len=75)
+    return f"- [{sid}] ({yr}){match_tag} {title} -> {compact}"
 
 
 def _format_duration_short(seconds: float) -> str:
@@ -1232,72 +1325,104 @@ def _render_scan_progress_buffer(
     if recent_errors:
         lines.extend(["", f"## Recent Errors / Retries ({len(recent_errors)})"])
         for err_rec in recent_errors[-15:]:
+            safe_err = _sanitize_md_inline(err_rec.get("error") or "", max_len=220)
             lines.append(
-                f"- [{err_rec.get('source_id', '')}] (attempt {err_rec.get('attempt', 1)}): "
-                f"{str(err_rec.get('error') or '')[:220]}"
+                f"- [{err_rec.get('source_id', '')}] (attempt {err_rec.get('attempt', 1)}): {safe_err}"
             )
 
     completed_order = list(run.get("completed_order") or ())
     if completed_order:
-        lines.extend(["", f"## Completed Results ({len(completed_order)} rolling)"])
-        for sid in completed_order:
-            item = results.get(sid)
-            if not isinstance(item, Mapping):
-                continue
-            yr = item.get("year") if item.get("year") is not None else "n.d."
-            match_tag = ""
-            if filter_field:
-                match_tag = " [MATCH]" if _is_truthy_match(item.get("data"), filter_field) else " [no]"
-            compact = json.dumps(item.get("data") or {}, ensure_ascii=False)
-            if len(compact) > 220:
-                compact = compact[:217] + "..."
-            title = str(item.get("title") or "").replace("\n", " ")[:75]
-            lines.append(f"- [{sid}] ({yr}){match_tag} {title} -> {compact}")
+        previews: Mapping[str, str] = run.get("completed_previews") or {}
+        total_completed = len(completed_order)
+        window = completed_order[-MAX_PROGRESS_ROLLING_ROWS:]
+        lines.extend(["", f"## Completed Results ({total_completed} total; showing latest {len(window)})"])
+        if total_completed > len(window):
+            lines.append(f"- ... (+{total_completed - len(window)} earlier completed)")
+        for sid in window:
+            row = previews.get(sid)
+            if not row:
+                item = results.get(sid)
+                if not isinstance(item, Mapping):
+                    continue
+                row = _format_scan_preview_row(item, filter_field=filter_field)
+            lines.append(row)
 
     return "\n".join(lines) + "\n"
 
 
+_SCIENCE_STATUS_PREFIXES: tuple[str, ...] = (
+    "scan_abstracts:",
+    "search_databases:",
+    "search_doi:",
+)
+
+
+def _foreground_work_active(state: State) -> bool:
+    if getattr(state, "active_llm", None) is not None:
+        return True
+    if bool(getattr(state, "pending_tool_calls", None)):
+        return True
+    if getattr(state, "await_request", None) is not None:
+        return True
+    return False
+
+
 def _sync_science_background_status(state: State, emit: EmitFn) -> None:
-    """Update or clear the TUI SetStatus bar for active background scans/database queries."""
+    """Update or clear the TUI SetStatus bar for detached background jobs without clobbering active turns."""
     rt = workbench_runtime(state)
     if rt.is_rlm_bridge or getattr(state, "shutdown", False):
         return
 
-    # Prioritize active abstract scans in status bar.
-    active_runs = list(rt.scan_runs.values())
-    if active_runs:
-        total_done = sum(len(r.get("results") or {}) + len(r.get("errors") or {}) for r in active_runs)
-        total_planned = sum(int(r.get("planned_count") or len(r.get("ordered_ids") or ())) for r in active_runs)
-        total_inflight = sum(len(r.get("in_flight") or {}) for r in active_runs)
-        total_failed = sum(len(r.get("errors") or {}) for r in active_runs)
+    detached_runs = [r for r in rt.scan_runs.values() if r.get("detached")]
+    detached_tag = False
+    detached_sync = False
+    detached_db_label = ""
+    for info in rt.corpus_ops.values():
+        if not isinstance(info, Mapping) or not info.get("detached"):
+            continue
+        op_type = str(info.get("op_type") or "")
+        if op_type.startswith("scan_tag:"):
+            detached_tag = True
+        elif op_type.startswith("scan_sync:"):
+            detached_sync = True
+        elif op_type.startswith("cas_mutate:search_") and not detached_db_label:
+            detached_db_label = op_type.split(":", 1)[1]
+
+    fg_active = _foreground_work_active(state)
+
+    if detached_runs:
+        if fg_active:
+            return
+        total_done = sum(len(r.get("results") or {}) + len(r.get("errors") or {}) for r in detached_runs)
+        total_planned = sum(int(r.get("planned_count") or len(r.get("ordered_ids") or ())) for r in detached_runs)
+        total_inflight = sum(len(r.get("in_flight") or {}) for r in detached_runs)
+        total_failed = sum(len(r.get("errors") or {}) for r in detached_runs)
         err_part = f", {total_failed} err" if total_failed else ""
         label = f"scan_abstracts: {total_done}/{total_planned} ({total_inflight} in flight{err_part})"
         rt.background_status_active = True
         emit(SetStatus(active=True, label=label, style="cyan"))
         return
 
-    # Next check detached scan sync/tag or detached database searches.
-    for info in rt.corpus_ops.values():
-        if not isinstance(info, Mapping) or not info.get("detached"):
-            continue
-        op_type = str(info.get("op_type") or "")
-        if op_type.startswith("scan_tag:"):
-            rt.background_status_active = True
-            emit(SetStatus(active=True, label="scan_abstracts: finalizing corpus tags...", style="cyan"))
+    if detached_tag or detached_sync or detached_db_label:
+        if fg_active:
             return
-        if op_type.startswith("scan_sync:"):
-            rt.background_status_active = True
-            emit(SetStatus(active=True, label="scan_abstracts: syncing corpus...", style="cyan"))
-            return
-        if op_type.startswith("cas_mutate:search_"):
-            tool_label = op_type.split(":", 1)[1]
-            rt.background_status_active = True
-            emit(SetStatus(active=True, label=f"{tool_label}: querying scholarly APIs...", style="cyan"))
-            return
+        if detached_tag:
+            label = "scan_abstracts: finalizing corpus tags..."
+        elif detached_sync:
+            label = "scan_abstracts: syncing corpus..."
+        else:
+            label = f"{detached_db_label}: querying scholarly APIs..."
+        rt.background_status_active = True
+        emit(SetStatus(active=True, label=label, style="cyan"))
+        return
 
     if rt.background_status_active:
         rt.background_status_active = False
-        emit(SetStatus(active=False))
+        if not fg_active:
+            spinner = getattr(state, "spinner", None)
+            cur_label = str(spinner.get("label") or "") if isinstance(spinner, Mapping) else ""
+            if not cur_label or cur_label.startswith(_SCIENCE_STATUS_PREFIXES):
+                emit(SetStatus(active=False))
 
 
 def _resolve_scanner_model_key(state: State, configured_profile: str) -> str | None:
@@ -1345,6 +1470,16 @@ def _validate_value_against_schema(value: Any, schema: Mapping[str, Any], path: 
             return False, f"Field {path} value {value!r} not in allowed enum {schema['enum']!r}."
 
     stype = schema.get("type")
+    if isinstance(stype, list):
+        branch_errors: list[str] = []
+        for branch_type in stype:
+            sub = dict(schema)
+            sub["type"] = branch_type
+            ok, err = _validate_value_against_schema(value, sub, path)
+            if ok:
+                return True, ""
+            branch_errors.append(err)
+        return False, f"Field {path} value {value!r} did not match any type in {stype!r}."
     if stype == "null":
         return (value is None, "" if value is None else f"Field {path} must be null.")
     if stype == "boolean":
@@ -1353,8 +1488,8 @@ def _validate_value_against_schema(value: Any, schema: Mapping[str, Any], path: 
         ok = isinstance(value, int) and not isinstance(value, bool)
         return (ok, "" if ok else f"Field {path} must be integer, got {type(value).__name__}.")
     if stype == "number":
-        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
-        return (ok, "" if ok else f"Field {path} must be number, got {type(value).__name__}.")
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+        return (ok, "" if ok else f"Field {path} must be finite number, got {value!r}.")
     if stype == "string":
         return (isinstance(value, str), "" if isinstance(value, str) else f"Field {path} must be string, got {type(value).__name__}.")
     if stype == "array":
@@ -1406,12 +1541,7 @@ def _next_async_job_id(rt: Any, prefix: str) -> str:
 def _queue_science_interrupt(state: State, message: str, *, source: str, emit: EmitFn) -> None:
     if getattr(state, "shutdown", False):
         return
-    pending = getattr(state, "pending_interrupts", None)
-    if not isinstance(pending, list):
-        pending = list(pending) if pending else []
-        state.pending_interrupts = pending
-    pending.append(message)
-    emit(InterruptQueued(source=source))
+    emit(InterruptQueued(message=message, source=source))
 
 
 # ---------------------------------------------------------------------------
@@ -1467,6 +1597,7 @@ class _DatabaseSearchBaseTool(Tool):
                         status="running",
                         args=pending.get("args") if isinstance(pending.get("args"), Mapping) else {},
                     ),
+                    readonly=True,
                 )
                 pending["progress_buffer_id"] = progress_buf_id
             buf_part = f" | progress_buffer={progress_buf_id}" if progress_buf_id else ""
@@ -1747,8 +1878,20 @@ class _DatabaseSearchBaseTool(Tool):
                     rt.corpus_ops.pop(op, None)
                     if isinstance(event, ShutdownRequested):
                         state.io.cancel(op)
-            if isinstance(event, SessionRestored):
-                rt.background_status_active = False
+                        prog_buf_id = str(info.get("progress_buffer_id") or "")
+                        if prog_buf_id:
+                            _update_scratch(
+                                state,
+                                prog_buf_id,
+                                _render_db_progress_buffer(
+                                    job_id=str(info.get("job_id") or ""),
+                                    tool_name=self.name,
+                                    status="interrupted",
+                                    args=info.get("args") if isinstance(info.get("args"), Mapping) else {},
+                                    error="Session shut down before this background database query completed.",
+                                ),
+                            )
+            rt.background_status_active = False
 
 
 class SearchDatabases(_DatabaseSearchBaseTool):
@@ -1880,7 +2023,7 @@ class ScanAbstracts(Tool):
         self,
         state: State,
         prompt: str = "",
-        schema: dict[str, Any] | str | None = None,
+        schema: dict[str, Any] | None = None,
         plan_id: str = "",
         cancel_job: str = "",
         source_ids: list[str] | None = None,
@@ -1937,9 +2080,23 @@ class ScanAbstracts(Tool):
         emit: EmitFn,
         error: bool = False,
         status_label: str = "",
+        progress_buffer_id: str = "",
     ) -> None:
+        label = status_label or ("failed" if error else "completed")
+        if progress_buffer_id:
+            _update_scratch(
+                state,
+                progress_buffer_id,
+                (
+                    f"# Live Progress — scan_abstracts ({job_id or plan_id})\n\n"
+                    f"status: {label}\n"
+                    + (f"job_id: {job_id}\n" if job_id else "")
+                    + (f"plan_id: {plan_id}\n" if plan_id else "")
+                    + f"\n## Outcome\n{text}\n"
+                ),
+            )
+        _sync_science_background_status(state, emit)
         if detached or tc is None:
-            label = status_label or ("failed" if error else "completed")
             parts = [f"scan_abstracts {label}"]
             if job_id:
                 parts.append(f"job={job_id}")
@@ -1956,6 +2113,62 @@ class ScanAbstracts(Tool):
             _complete_tc_text(tc, text, ts, emit, error=error)
 
     @staticmethod
+    def _save_partial_scan_results_buffer(
+        state: State,
+        run: Mapping[str, Any],
+        *,
+        ordered_results: Sequence[Mapping[str, Any]] | None = None,
+        ordered_errors: Sequence[Mapping[str, Any]] | None = None,
+        tag_error: str,
+        label_prefix: str = "cancelled",
+    ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+        filter_field = str(run.get("filter_field") or "")
+        if ordered_results is None or ordered_errors is None:
+            res_list: list[dict[str, Any]] = []
+            err_list: list[dict[str, Any]] = []
+            for sid in run.get("ordered_ids") or ():
+                if sid in (run.get("results") or {}):
+                    res_list.append(run["results"][sid])
+                elif sid in (run.get("errors") or {}):
+                    err_list.append({"source_id": sid, "error": run["errors"][sid]})
+            res_list = _sort_scan_results(
+                res_list,
+                filter_field=filter_field,
+                sort_by=str(run.get("sort_by") or ""),
+                json_schema=run.get("json_schema") or {},
+            )
+        else:
+            res_list = [dict(r) for r in ordered_results]
+            err_list = [dict(e) for e in ordered_errors]
+
+        if not res_list and not err_list:
+            return "", res_list, err_list
+
+        pid = str(run.get("plan_id") or "")
+        partial_text = _format_scan_results_buffer(
+            plan_id=pid,
+            prompt=str(run.get("prompt") or ""),
+            scanner_profile=str(run.get("scanner_profile") or ""),
+            json_schema=run.get("json_schema") or {},
+            results=res_list,
+            errors=err_list,
+            skipped_no_abstract=list(run.get("skipped_no_abstract") or ()),
+            removed_ids=list(run.get("removed_ids") or ()),
+            filter_field=filter_field,
+            tagged_ids=[],
+            tag_matches=str(run.get("tag_matches") or ""),
+            tag_error=tag_error,
+            sort_by=str(run.get("sort_by") or ""),
+            group_by=str(run.get("group_by") or ""),
+        )
+        buf_id = _create_scratch(
+            state,
+            name=f"<scan_abstracts:{label_prefix}:{pid}>",
+            content=partial_text,
+        )
+        return buf_id, res_list, err_list
+
+    @staticmethod
     def _ensure_progress_buffer(
         state: State,
         run: dict[str, Any],
@@ -1967,7 +2180,7 @@ class ScanAbstracts(Tool):
         rendered = _render_scan_progress_buffer(run, status=status, now_ts=now_ts)
         if not buf_id:
             label = str(run.get("job_id") or run.get("plan_id") or run.get("run_key") or "scan")
-            buf_id = _create_scratch(state, name=f"<progress:{label}>", content=rendered)
+            buf_id = _create_scratch(state, name=f"<progress:{label}>", content=rendered, readonly=True)
             run["progress_buffer_id"] = buf_id
         else:
             _update_scratch(state, buf_id, rendered)
@@ -2019,9 +2232,26 @@ class ScanAbstracts(Tool):
         state: State,
         tc: ToolCall,
         cancel_target: str,
+        args: Mapping[str, Any],
         ts: float,
         emit: EmitFn,
     ) -> None:
+        conflicting = [
+            k
+            for k, v in args.items()
+            if k != "cancel_job" and v not in (None, "", False, [], {})
+        ]
+        if conflicting:
+            _complete_tc_text(
+                tc,
+                f"ERROR: Do not pass other parameter(s) ({', '.join(sorted(conflicting))}) alongside cancel_job={cancel_target!r}. "
+                "Call scan_abstracts(cancel_job=...) alone to cancel a running scan.",
+                ts,
+                emit,
+                error=True,
+            )
+            return
+
         rt = workbench_runtime(state)
         target = cancel_target.strip()
         cancel_all = target.lower() == "all"
@@ -2036,43 +2266,12 @@ class ScanAbstracts(Tool):
             cancelled = self._cancel_run(state, rk)
             if cancelled is None:
                 continue
-            filter_field = str(cancelled.get("filter_field") or "")
-            ordered_results: list[dict[str, Any]] = []
-            ordered_errors: list[dict[str, Any]] = []
-            for sid in cancelled.get("ordered_ids") or ():
-                if sid in (cancelled.get("results") or {}):
-                    ordered_results.append(cancelled["results"][sid])
-                elif sid in (cancelled.get("errors") or {}):
-                    ordered_errors.append({"source_id": sid, "error": cancelled["errors"][sid]})
-            ordered_results = _sort_scan_results(
-                ordered_results,
-                filter_field=filter_field,
-                sort_by=str(cancelled.get("sort_by") or ""),
-                json_schema=cancelled.get("json_schema") or {},
+            partial_buf_id, ordered_results, ordered_errors = self._save_partial_scan_results_buffer(
+                state,
+                cancelled,
+                tag_error="Skipped auto-tagging because scan was cancelled before completion.",
+                label_prefix="cancelled",
             )
-            partial_buf_id = ""
-            if ordered_results or ordered_errors:
-                partial_text = _format_scan_results_buffer(
-                    plan_id=pid,
-                    prompt=str(cancelled.get("prompt") or ""),
-                    scanner_profile=str(cancelled.get("scanner_profile") or ""),
-                    json_schema=cancelled.get("json_schema") or {},
-                    results=ordered_results,
-                    errors=ordered_errors,
-                    skipped_no_abstract=list(cancelled.get("skipped_no_abstract") or ()),
-                    removed_ids=list(cancelled.get("removed_ids") or ()),
-                    filter_field=filter_field,
-                    tagged_ids=[],
-                    tag_matches=str(cancelled.get("tag_matches") or ""),
-                    tag_error="Skipped auto-tagging because scan was cancelled before completion.",
-                    sort_by=str(cancelled.get("sort_by") or ""),
-                    group_by=str(cancelled.get("group_by") or ""),
-                )
-                partial_buf_id = _create_scratch(
-                    state,
-                    name=f"<scan_abstracts:cancelled:{pid}>",
-                    content=partial_text,
-                )
             self._refresh_progress_buffer(
                 state,
                 cancelled,
@@ -2081,6 +2280,16 @@ class ScanAbstracts(Tool):
                 results_buffer=partial_buf_id,
                 note="Cancelled by request; partial results preserved (auto-tagging skipped).",
             )
+            fg_tc = cancelled.get("tc")
+            if fg_tc is not None and fg_tc is not tc and fg_tc.result is None:
+                _complete_tc_text(
+                    fg_tc,
+                    f"Cancelled by scan_abstracts(cancel_job={target!r})."
+                    + (f" Partial results saved in {partial_buf_id}." if partial_buf_id else ""),
+                    ts,
+                    emit,
+                    error=True,
+                )
             total_planned = int(cancelled.get("planned_count") or len(cancelled.get("ordered_ids") or ()))
             prog_buf_id = str(cancelled.get("progress_buffer_id") or "")
             parts = [
@@ -2093,7 +2302,7 @@ class ScanAbstracts(Tool):
                 parts.append(f"Progress buffer {prog_buf_id} updated to cancelled.")
             summaries.append(" ".join(parts))
 
-        # 2. Cancel matching pending sync/tag corpus_ops
+        # 2. Cancel matching pending sync/tag corpus_ops (preserving completed tag_op results!)
         for op, info in list(rt.corpus_ops.items()):
             if info.get("op_type") not in {self._sync_op_type, self._tag_op_type}:
                 continue
@@ -2105,21 +2314,50 @@ class ScanAbstracts(Tool):
                 continue
             rt.corpus_ops.pop(op, None)
             state.io.cancel(op)
+            partial_buf_id = ""
             if run_obj is not None:
+                partial_buf_id, ord_res, ord_err = self._save_partial_scan_results_buffer(
+                    state,
+                    run_obj,
+                    ordered_results=info.get("ordered_results"),
+                    ordered_errors=info.get("ordered_errors"),
+                    tag_error="Cancelled during corpus tagging; auto-tagging skipped.",
+                    label_prefix="cancelled",
+                )
                 self._refresh_progress_buffer(
                     state,
                     run_obj,
                     status="cancelled",
                     now_ts=ts,
-                    note="Cancelled during corpus tagging.",
+                    results_buffer=partial_buf_id,
+                    note="Cancelled during corpus tagging; all completed scan results preserved.",
                 )
-            elif info.get("progress_buffer_id"):
-                _update_scratch(
-                    state,
-                    str(info["progress_buffer_id"]),
-                    f"# Live Progress — scan_abstracts ({jid or pid})\n\nstatus: cancelled\n",
+                total_planned = int(run_obj.get("planned_count") or len(run_obj.get("ordered_ids") or ()))
+                part_msg = (
+                    f"Cancelled {jid or pid} during corpus tagging: "
+                    f"{len(ord_res)}/{total_planned} succeeded, {len(ord_err)} failed."
                 )
-            summaries.append(f"Cancelled pending scan stage {jid or pid} ({info.get('op_type')}).")
+                if partial_buf_id:
+                    part_msg += f" Completed structured results preserved in {partial_buf_id}."
+                summaries.append(part_msg)
+            else:
+                if info.get("progress_buffer_id"):
+                    _update_scratch(
+                        state,
+                        str(info["progress_buffer_id"]),
+                        f"# Live Progress — scan_abstracts ({jid or pid})\n\nstatus: cancelled\n",
+                    )
+                summaries.append(f"Cancelled pending scan stage {jid or pid} ({info.get('op_type')}).")
+            fg_tc = info.get("tc")
+            if fg_tc is not None and fg_tc is not tc and fg_tc.result is None:
+                _complete_tc_text(
+                    fg_tc,
+                    f"Cancelled by scan_abstracts(cancel_job={target!r})."
+                    + (f" Completed results saved in {partial_buf_id}." if partial_buf_id else ""),
+                    ts,
+                    emit,
+                    error=True,
+                )
 
         _sync_science_background_status(state, emit)
         if not summaries:
@@ -2127,6 +2365,13 @@ class ScanAbstracts(Tool):
                 f"{r.get('job_id') or rk} ({r.get('plan_id') or ''})"
                 for rk, r in rt.scan_runs.items()
             ]
+            for info in rt.corpus_ops.values():
+                if info.get("op_type") in {self._sync_op_type, self._tag_op_type}:
+                    run_obj = info.get("run") if isinstance(info.get("run"), Mapping) else {}
+                    args_obj = info.get("args") if isinstance(info.get("args"), Mapping) else {}
+                    jid = str(info.get("job_id") or "")
+                    pid = str(run_obj.get("plan_id") or args_obj.get("plan_id") or "")
+                    active_labels.append(f"{jid or info.get('op_type')} ({pid})")
             active_str = ", ".join(active_labels) if active_labels else "none"
             _complete_tc_text(
                 tc,
@@ -2172,6 +2417,7 @@ class ScanAbstracts(Tool):
                             f"# Live Progress — scan_abstracts ({job_id})\n\n"
                             f"status: syncing\njob_id: {job_id}\nplan_id: {plan_id}\n"
                         ),
+                        readonly=True,
                     )
                     info["progress_buffer_id"] = prog_buf_id
             phase_note = (
@@ -2254,6 +2500,7 @@ class ScanAbstracts(Tool):
         *,
         detached: bool = False,
         job_id: str = "",
+        progress_buffer_id: str = "",
     ) -> None:
         durable = workbench_state(state)
         rt = workbench_runtime(state)
@@ -2270,6 +2517,7 @@ class ScanAbstracts(Tool):
                 ts=ts,
                 emit=emit,
                 error=error,
+                progress_buffer_id=progress_buffer_id,
             )
 
         prompt = str(args.get("prompt") or "").strip()
@@ -2464,6 +2712,7 @@ class ScanAbstracts(Tool):
                 ts=ts,
                 emit=emit,
                 error=error,
+                progress_buffer_id=progress_buffer_id,
             )
 
         # Reject conflicting plan-phase parameters when executing a frozen plan_id.
@@ -2556,6 +2805,7 @@ class ScanAbstracts(Tool):
             "retries": 0,
             "results": {},
             "completed_order": [],
+            "completed_previews": {},
             "errors": {},
             "recent_errors": [],
             "skipped_no_abstract": skipped_no_abstract,
@@ -2623,18 +2873,35 @@ class ScanAbstracts(Tool):
                     response_format=rf,
                 )
             except Exception as exc:
-                # Profile/config error is systemic: cancel remaining calls and fail cleanly.
-                self._cancel_run(state, run["run_key"])
+                # Profile/config error is systemic: cancel remaining calls, preserve any partial results, and fail cleanly.
+                cancelled = self._cancel_run(state, run["run_key"]) or run
+                partial_buf_id, ord_res, _ord_err = self._save_partial_scan_results_buffer(
+                    state,
+                    cancelled,
+                    tag_error=f"Aborted due to scanner LLM request build error: {exc}",
+                    label_prefix="failed",
+                )
+                self._refresh_progress_buffer(
+                    state,
+                    cancelled,
+                    status="failed",
+                    now_ts=ts,
+                    results_buffer=partial_buf_id,
+                    note=f"Could not build scanner LLM request: {exc}",
+                )
+                err_text = (
+                    f"ERROR: Could not build scanner LLM request for profile {scanner_profile!r}: {exc}. "
+                    "Check science_workbench.profiles.scanner in /config."
+                )
+                if partial_buf_id:
+                    err_text += f" ({len(ord_res)} partial result(s) preserved in {partial_buf_id}.)"
                 self._deliver_scan_outcome(
                     state,
-                    tc=run.get("tc"),
-                    detached=bool(run.get("detached")),
-                    job_id=str(run.get("job_id") or ""),
-                    plan_id=str(run.get("plan_id") or ""),
-                    text=(
-                        f"ERROR: Could not build scanner LLM request for profile {scanner_profile!r}: {exc}. "
-                        "Check science_workbench.profiles.scanner in /config."
-                    ),
+                    tc=cancelled.get("tc"),
+                    detached=bool(cancelled.get("detached")),
+                    job_id=str(cancelled.get("job_id") or ""),
+                    plan_id=str(cancelled.get("plan_id") or ""),
+                    text=err_text,
                     ts=ts,
                     emit=emit,
                     error=True,
@@ -2759,6 +3026,12 @@ class ScanAbstracts(Tool):
         removed_ids = list(run.get("removed_ids") or ())
         circuit_reason = str(run.get("circuit_broken_reason") or "")
 
+        breakdowns = _compute_scan_breakdown(
+            ordered_results,
+            json_schema=run["json_schema"],
+            group_by=group_by,
+            filter_field=filter_field,
+        )
         buf_text = _format_scan_results_buffer(
             plan_id=plan_id,
             prompt=run["prompt"],
@@ -2774,15 +3047,10 @@ class ScanAbstracts(Tool):
             tag_error=tag_error,
             sort_by=sort_by,
             group_by=group_by,
+            breakdowns=breakdowns,
         )
         buf_id = _create_scratch(state, name=f"<scan_abstracts:{plan_id}>", content=buf_text)
 
-        breakdowns = _compute_scan_breakdown(
-            ordered_results,
-            json_schema=run["json_schema"],
-            group_by=group_by,
-            filter_field=filter_field,
-        )
         total_planned = int(run.get("planned_count") or len(run["ordered_ids"]))
         lines = [
             f"Completed scan_abstracts ({plan_id}): "
@@ -2861,7 +3129,7 @@ class ScanAbstracts(Tool):
             args = dict(tc.parsed_args or {})
             cancel_target = str(args.get("cancel_job") or "").strip()
             if cancel_target:
-                self._handle_cancel_job(state, tc, cancel_target, event.ts, emit)
+                self._handle_cancel_job(state, tc, cancel_target, args, event.ts, emit)
                 return
             self._submit_cas_sync(state, tc, args)
             return
@@ -2913,6 +3181,7 @@ class ScanAbstracts(Tool):
                         emit,
                         detached=detached,
                         job_id=job_id,
+                        progress_buffer_id=progress_buffer_id,
                     )
                 return
 
@@ -2996,15 +3265,19 @@ class ScanAbstracts(Tool):
 
             if parsed_obj is not None:
                 src = durable.sources.get(sid) or {}
-                run["results"][sid] = {
+                item_rec = {
                     "source_id": sid,
                     "title": str(src.get("title") or ""),
                     "year": src.get("year"),
                     "citations": src.get("citations"),
                     "data": parsed_obj,
                 }
+                run["results"][sid] = item_rec
                 if sid not in run["completed_order"]:
                     run["completed_order"].append(sid)
+                run.setdefault("completed_previews", {})[sid] = _format_scan_preview_row(
+                    item_rec, filter_field=str(run.get("filter_field") or "")
+                )
                 run["consecutive_failures"] = 0
             else:
                 run["recent_errors"].append(
@@ -3038,29 +3311,45 @@ class ScanAbstracts(Tool):
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") in {self._sync_op_type, self._tag_op_type}:
                 rt.corpus_ops.pop(event.op_id, None)
+                reason = (
+                    str(getattr(event, "reason", "") or "interrupted")
+                    if isinstance(event, IoInterrupted)
+                    else "background corpus operation was lost before completing"
+                )
+                # For tag_op, all scan results are already computed — preserve & deliver them with tag_error!
+                if pending.get("op_type") == self._tag_op_type and isinstance(pending.get("run"), dict):
+                    event.stop()
+                    self._complete_scan_output(
+                        state,
+                        run=pending["run"],
+                        ordered_results=pending["ordered_results"],
+                        ordered_errors=pending["ordered_errors"],
+                        matched_ids=pending["matched_ids"],
+                        tagged_ids=[],
+                        tag_error=f"Corpus tagging interrupted ({reason}); all scan results preserved.",
+                        ts=event.ts,
+                        emit=emit,
+                    )
+                    return
                 if pending.get("detached") or pending.get("tc") is None:
                     event.stop()
-                    reason = (
-                        str(getattr(event, "reason", "") or "interrupted")
-                        if isinstance(event, IoInterrupted)
-                        else "background corpus operation was lost before completing"
-                    )
-                    run_obj = pending.get("run") if isinstance(pending.get("run"), Mapping) else {}
                     args_obj = pending.get("args") if isinstance(pending.get("args"), Mapping) else {}
                     self._deliver_scan_outcome(
                         state,
                         tc=None,
                         detached=True,
                         job_id=str(pending.get("job_id") or ""),
-                        plan_id=str(run_obj.get("plan_id") or args_obj.get("plan_id") or ""),
+                        plan_id=str(args_obj.get("plan_id") or ""),
                         text=f"INTERRUPTED: scan_abstracts ({reason}).",
                         ts=event.ts,
                         emit=emit,
                         error=True,
                         status_label="interrupted",
+                        progress_buffer_id=str(pending.get("progress_buffer_id") or ""),
                     )
                 else:
                     tc = pending["tc"]
+                    _sync_science_background_status(state, emit)
                     if isinstance(event, IoLost):
                         event.stop()
                         _complete_tc_text(
@@ -3085,15 +3374,26 @@ class ScanAbstracts(Tool):
                         if isinstance(event, IoInterrupted)
                         else "background scanner LLM operation was lost before completing"
                     )
-                    tc = run.get("tc")
+                    partial_buf_id, ord_res, _ord_err = self._save_partial_scan_results_buffer(
+                        state,
+                        run,
+                        tag_error=f"Interrupted before completion ({reason}); auto-tagging skipped.",
+                        label_prefix="interrupted",
+                    )
                     self._refresh_progress_buffer(
                         state,
                         run,
                         status="interrupted",
                         now_ts=event.ts,
+                        results_buffer=partial_buf_id,
                         note=reason,
                     )
-                    _sync_science_background_status(state, emit)
+                    tc = run.get("tc")
+                    partial_suffix = (
+                        f" ({len(ord_res)} completed result(s) preserved in {partial_buf_id}.)"
+                        if partial_buf_id
+                        else ""
+                    )
                     if run.get("detached") or tc is None:
                         self._deliver_scan_outcome(
                             state,
@@ -3101,16 +3401,17 @@ class ScanAbstracts(Tool):
                             detached=True,
                             job_id=str(run.get("job_id") or ""),
                             plan_id=str(run.get("plan_id") or ""),
-                            text=f"INTERRUPTED: scan_abstracts ({reason}).",
+                            text=f"INTERRUPTED: scan_abstracts ({reason}).{partial_suffix}",
                             ts=event.ts,
                             emit=emit,
                             error=True,
                             status_label="interrupted",
                         )
                     elif tc.result is None:
+                        _sync_science_background_status(state, emit)
                         _complete_tc_text(
                             tc,
-                            f"ERROR: Tool 'scan_abstracts' interrupted ({reason}).",
+                            f"ERROR: Tool 'scan_abstracts' interrupted ({reason}).{partial_suffix}",
                             event.ts,
                             emit,
                             error=True,
@@ -3138,16 +3439,56 @@ class ScanAbstracts(Tool):
                     rt.corpus_ops.pop(op, None)
                     if isinstance(event, ShutdownRequested):
                         state.io.cancel(op)
+                        run_obj = info.get("run") if isinstance(info.get("run"), dict) else None
+                        if run_obj is not None:
+                            partial_buf_id, _r, _e = self._save_partial_scan_results_buffer(
+                                state,
+                                run_obj,
+                                ordered_results=info.get("ordered_results"),
+                                ordered_errors=info.get("ordered_errors"),
+                                tag_error="Session shut down during corpus tagging; completed results preserved.",
+                                label_prefix="interrupted",
+                            )
+                            self._refresh_progress_buffer(
+                                state,
+                                run_obj,
+                                status="interrupted",
+                                results_buffer=partial_buf_id,
+                                note="Session shut down before corpus tagging completed.",
+                            )
+                        elif info.get("progress_buffer_id"):
+                            _update_scratch(
+                                state,
+                                str(info["progress_buffer_id"]),
+                                (
+                                    f"# Live Progress — scan_abstracts ({info.get('job_id') or ''})\n\n"
+                                    "status: interrupted\n"
+                                    "note: Session shut down before this background scan started.\n"
+                                ),
+                            )
             for rk in list(rt.scan_runs.keys()):
                 if isinstance(event, ShutdownRequested):
-                    self._cancel_run(state, rk)
+                    cancelled = self._cancel_run(state, rk)
+                    if cancelled is not None:
+                        partial_buf_id, _r, _e = self._save_partial_scan_results_buffer(
+                            state,
+                            cancelled,
+                            tag_error="Session shut down before scan completed; partial results preserved.",
+                            label_prefix="interrupted",
+                        )
+                        self._refresh_progress_buffer(
+                            state,
+                            cancelled,
+                            status="interrupted",
+                            results_buffer=partial_buf_id,
+                            note="Session shut down before this background scan completed.",
+                        )
                 else:
                     run = rt.scan_runs.pop(rk, None)
                     if isinstance(run, Mapping):
                         for op in list(run.get("in_flight") or ()):
                             rt.scan_llm_ops.pop(op, None)
-            if isinstance(event, SessionRestored):
-                rt.background_status_active = False
+            rt.background_status_active = False
 
 
 __all__ = [

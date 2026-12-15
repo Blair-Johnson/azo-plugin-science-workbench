@@ -1330,3 +1330,244 @@ def test_scan_abstracts_sort_by_group_by_and_distribution_breakdown(tmp_path: Pa
     assert "### other (1; 0 matched)" in buf_text
     # Within ### search, High Score High Cites (src_03, 120 cites) must appear before High Score Low Cites (src_02, 5 cites).
     assert buf_text.index("| [src_03] |") < buf_text.index("| [src_02] |")
+
+
+def test_review_c1_m5_m6_list_type_validation_nan_safety_and_md_sanitization() -> None:
+    from science_workbench_lib.scanner import (
+        _compute_scan_breakdown,
+        _format_scan_results_buffer,
+        _sort_scan_results,
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "tag": {"type": ["string", "null"]},
+            "score": {"type": "number"},
+        },
+        "required": ["tag", "score"],
+        "additionalProperties": False,
+    }
+    # C1: list-typed schema rejects list/dict values instead of passing them into dict keys.
+    ok_list, _ = _validate_parsed_scan_output({"tag": ["unhashable"], "score": 5}, schema)
+    assert not ok_list
+    ok_str, _ = _validate_parsed_scan_output({"tag": "ok", "score": 5}, schema)
+    assert ok_str
+    ok_null, _ = _validate_parsed_scan_output({"tag": None, "score": 5}, schema)
+    assert ok_null
+
+    # M5: NaN / Infinity rejected by number validator.
+    ok_nan, _ = _validate_parsed_scan_output({"tag": "x", "score": float("nan")}, schema)
+    assert not ok_nan
+    ok_inf, _ = _validate_parsed_scan_output({"tag": "x", "score": float("inf")}, schema)
+    assert not ok_inf
+
+    # Defensive safety: even if untrusted/legacy dicts hold list/NaN/newlines, sorting/breakdown/grouping never crash or inject headings.
+    tricky = [
+        {"source_id": "src_01", "title": "A", "year": 2026, "citations": 10, "data": {"tag": "Cat A\n## Fake Heading\n```", "score": float("nan")}},
+        {"source_id": "src_02", "title": "B", "year": None, "citations": 5, "data": {"tag": ["x"], "score": 4.0}},
+        {"source_id": "src_03", "title": "C", "year": 2025, "citations": 1, "data": {"tag": None, "score": 5.0}},
+    ]
+    sorted_items = _sort_scan_results(tricky, filter_field="", sort_by="-score", json_schema=schema)
+    assert [it["source_id"] for it in sorted_items] == ["src_03", "src_02", "src_01"]  # NaN sorts last!
+    bd = _compute_scan_breakdown(sorted_items, json_schema=schema, group_by="tag")
+    assert bd
+    buf = _format_scan_results_buffer(
+        plan_id="scanplan_test",
+        prompt="p",
+        scanner_profile="m",
+        json_schema=schema,
+        results=sorted_items,
+        errors=[],
+        skipped_no_abstract=[],
+        removed_ids=[],
+        filter_field="",
+        tagged_ids=[],
+        tag_matches="",
+        sort_by="-score",
+        group_by="tag",
+        breakdowns=bd,
+    )
+    assert "\n## Fake Heading" not in buf
+    assert "### Cat A ## Fake Heading '''" in buf
+    # group_by="year" omits redundant Year column and sorts (unset) last!
+    buf_yr = _format_scan_results_buffer(
+        plan_id="scanplan_test",
+        prompt="p",
+        scanner_profile="m",
+        json_schema=schema,
+        results=sorted_items,
+        errors=[],
+        skipped_no_abstract=[],
+        removed_ids=[],
+        filter_field="",
+        tagged_ids=[],
+        tag_matches="",
+        sort_by="-score",
+        group_by="year",
+    )
+    assert "| Source | Cites | Title |" in buf_yr
+    assert buf_yr.index("### 2026") < buf_yr.index("### 2025") < buf_yr.index("### (unset)")
+
+
+def test_review_c2_c3_m7_m8_detached_sync_tag_cancel_iolost_and_shutdown(tmp_path: Path) -> None:
+    from agent_utils.core.events import IoLost
+    from science_workbench_lib.corpus_driver import CorpusCasSyncRequest
+
+    held_sync: list[tuple[Any, CorpusCasSyncRequest]] = []
+    held_tag: list[tuple[Any, CorpusCasMutateRequest]] = []
+    real_corpus = ScienceCorpusDriver()
+
+    def _llm_ok(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        return {"content": json.dumps({"relevant": True, "relevance_score": 5, "reason": "match"})}
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_llm_ok)
+    _run_tool(
+        sim,
+        "register_source",
+        {"title": "Paper 1", "year": 2026, "abstract": "Good abstract.", "tags": ["s"]},
+        call_id="r_c2",
+    )
+
+    # C2: Detach during plan-phase sync_op -> completing sync_op MUST clear background_status_active and update progress buffer!
+    def _hold_sync(op_id: Any, req: CorpusCasSyncRequest, sim: SimulationRuntime) -> Any:
+        held_sync.append((op_id, req))
+        return SimPending
+
+    sim.register_handler(CorpusCasSyncRequest, _hold_sync)
+    tc_plan = ToolCall(
+        id="tc_sync_detach",
+        name="scan_abstracts",
+        raw_args=json.dumps({"prompt": "Check", "tags": ["s"], "tag_matches": "shortlist"}),
+        parsed_args={"prompt": "Check", "tags": ["s"], "tag_matches": "shortlist"},
+    )
+    sim.inject(RunToolCall(tc_plan))
+    sim.run_until_idle()
+    assert len(held_sync) == 1
+    assert tc_plan._owner.on_deadline(tc_plan, sess.state, lambda _e: None) is True
+    m_prog = re.search(r"progress_buffer=(buf_[0-9a-f]+)", tc_plan.result or "")
+    assert m_prog is not None
+    prog_id = m_prog.group(1)
+    assert sess.state.buffer_manager.get(prog_id).readonly is True
+    assert workbench_runtime(sess.state).background_status_active is True
+
+    # Complete sync_op -> plan finishes, progress buffer moves to completed, status clears!
+    op_s, req_s = held_sync.pop(0)
+    sim.inject(IoCompleted(op_id=op_s, value=real_corpus.execute(req_s)))
+    sim.run_until_idle()
+    assert workbench_runtime(sess.state).background_status_active is False
+    assert "status: completed" in sess.state.buffer_manager.get(prog_id).text
+
+    # Restore normal sync handler and hold batch_tag_sources!
+    sim.register_handler(CorpusCasSyncRequest, lambda op_id, req, sim: real_corpus.execute(req))
+    plan_id = next(iter(workbench_state(sess.state).scan_plans.keys()))
+
+    def _hold_tag(op_id: Any, req: CorpusCasMutateRequest, sim: SimulationRuntime) -> Any:
+        if req.op == "batch_tag_sources":
+            held_tag.append((op_id, req))
+            return SimPending
+        return real_corpus.execute(req)
+
+    sim.register_handler(CorpusCasMutateRequest, _hold_tag)
+    workbench_runtime(sess.state).config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=2),
+    )
+
+    # M8: cancel_job rejects conflicting args!
+    tc_bad_cancel = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"cancel_job": "all", "plan_id": plan_id},
+        call_id="bad_cancel",
+    )
+    assert tc_bad_cancel.error and "Do not pass other parameter" in (tc_bad_cancel.result or "")
+
+    # C3: Execute plan -> reaches batch_tag_sources -> detach on deadline -> cancel_job during tag_op MUST preserve all completed results!
+    tc_exec = ToolCall(
+        id="tc_tag_cancel",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc_exec))
+    sim.run_until_idle()
+    assert len(held_tag) == 1
+    assert tc_exec._owner.on_deadline(tc_exec, sess.state, lambda _e: None) is True
+    tag_job_id = re.search(r"job=(scan_abstracts_\d+)", tc_exec.result or "").group(1)
+
+    tc_c = _run_tool(sim, "scan_abstracts", {"cancel_job": tag_job_id}, call_id="cancel_during_tag")
+    assert not tc_c.error
+    assert "1/1 succeeded" in (tc_c.result or "")
+    m_saved = re.search(r"Completed structured results preserved in (buf_[0-9a-f]+)", tc_c.result or "")
+    assert m_saved is not None
+    assert "Paper 1" in sess.state.buffer_manager.get(m_saved.group(1)).text
+    assert workbench_runtime(sess.state).background_status_active is False
+
+    # C3: Execute plan again -> detach during tag_op -> IoLost on tag_op preserves completed results via _complete_scan_output!
+    held_tag.clear()
+    tc_exec2 = ToolCall(
+        id="tc_tag_lost",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc_exec2))
+    sim.run_until_idle()
+    assert len(held_tag) == 1
+    assert tc_exec2._owner.on_deadline(tc_exec2, sess.state, lambda _e: None) is True
+    op_tag2, _ = held_tag.pop(0)
+    sim.inject(IoLost(op_id=op_tag2))
+    sim.run_until_idle()
+    delivered = [str(m.get("content") or "") for e in sess.state.entries for m in e.messages]
+    assert any("Completed scan_abstracts" in txt and "Corpus tagging interrupted" in txt for txt in delivered)
+
+    # M7: ShutdownRequested updates active durable progress buffer to status: interrupted!
+    held_tag.clear()
+    tc_exec3 = ToolCall(
+        id="tc_tag_shutdown",
+        name="scan_abstracts",
+        raw_args=json.dumps({"plan_id": plan_id}),
+        parsed_args={"plan_id": plan_id},
+    )
+    sim.inject(RunToolCall(tc_exec3))
+    sim.run_until_idle()
+    assert tc_exec3._owner.on_deadline(tc_exec3, sess.state, lambda _e: None) is True
+    prog_id3 = re.search(r"progress_buffer=(buf_[0-9a-f]+)", tc_exec3.result or "").group(1)
+    sim.inject(ShutdownRequested())
+    sim.run_until_idle()
+    assert "status: interrupted" in sess.state.buffer_manager.get(prog_id3).text
+    assert workbench_runtime(sess.state).background_status_active is False
+
+
+def test_review_m4_set_status_does_not_clobber_active_foreground_llm(tmp_path: Path) -> None:
+    from agent_zoo.events import SetStatus
+    from science_workbench_lib.scanner import _sync_science_background_status
+
+    sess, _sim, _ = _build_test_session(tmp_path)
+    rt = workbench_runtime(sess.state)
+    rt.scan_runs["r1"] = {
+        "detached": True,
+        "results": {},
+        "errors": {},
+        "in_flight": {"op1": "src_01"},
+        "ordered_ids": ["src_01"],
+        "planned_count": 1,
+    }
+    # When active_llm is set (main agent is thinking), _sync_science_background_status MUST NOT emit SetStatus!
+    sess.state.active_llm = object()
+    emitted: list[Any] = []
+    _sync_science_background_status(sess.state, emitted.append)
+    assert not any(isinstance(e, SetStatus) for e in emitted)
+
+    # Once foreground work finishes, detached background job shows cyan status bar cleanly.
+    sess.state.active_llm = None
+    _sync_science_background_status(sess.state, emitted.append)
+    assert any(isinstance(e, SetStatus) and e.active and "scan_abstracts: 0/1" in e.label for e in emitted)
+
+    # When detached job clears while foreground work IS active, it MUST NOT blank the foreground spinner!
+    rt.scan_runs.clear()
+    sess.state.active_llm = object()
+    emitted.clear()
+    _sync_science_background_status(sess.state, emitted.append)
+    assert not any(isinstance(e, SetStatus) for e in emitted)
