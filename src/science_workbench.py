@@ -31,6 +31,11 @@ from science_workbench_lib.components import (
 from science_workbench_lib.corpus_driver import (
     ScienceCorpusDriver,
 )
+from science_workbench_lib.scanner import (
+    ScanAbstracts,
+    SearchDatabases,
+    SearchDoi,
+)
 from science_workbench_lib.settings import (
     science_settings,
 )
@@ -80,6 +85,9 @@ def science_workbench_feature() -> Feature:
             SciencePromptAddendum(),
             ScienceBufferSync(),
             RegisterSource(),
+            SearchDatabases(),
+            SearchDoi(),
+            ScanAbstracts(),
             UpdateSource(),
             SetSourceText(),
             VerifySource(),

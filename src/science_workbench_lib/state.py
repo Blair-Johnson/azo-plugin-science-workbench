@@ -189,6 +189,7 @@ class ScienceWorkbenchState:
     span_buffers: dict[str, str] = field(default_factory=dict)
     corpus_key: str = ""
     active_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scan_plans: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_view: str = "split"
     last_docked_view: str = "split"
     active_sources_tab: str = "sources"
@@ -204,6 +205,7 @@ def _fork_science_workbench_state(durable: ScienceWorkbenchState) -> ScienceWork
     """Copy durable corpus state on fork while clearing parent-owned live/queued worker jobs."""
     copied = copy.deepcopy(durable)
     copied.active_jobs = {}
+    copied.scan_plans = {}
     return copied
 
 
@@ -247,6 +249,8 @@ class ScienceWorkbenchRuntime:
     pending_buffer_reads: dict[OpId, Any] = field(default_factory=dict)
     verifier_pool_ops: dict[OpId, dict[str, Any]] = field(default_factory=dict)
     verifier_drain_timer: OpId | None = None
+    scan_runs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scan_llm_ops: dict[OpId, tuple[str, str]] = field(default_factory=dict)
 
 
 def workbench_state(state: State) -> ScienceWorkbenchState:

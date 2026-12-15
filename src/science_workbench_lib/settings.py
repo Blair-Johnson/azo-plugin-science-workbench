@@ -116,6 +116,41 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
             ),
         ),
         Setting(
+            key="science_workbench.profiles.scanner",
+            label="Abstract scanner profile / model",
+            kind="choice",
+            group=_GROUP,
+            choices=_profile_and_model_choices(ctx, cfg.profiles.scanner),
+            empty_label="Same as session model",
+            help="Cheap/fast profile or model used exclusively by scan_abstracts (never overridable by the agent).",
+            get=lambda c: workbench_config(c.state).profiles.scanner,
+            set=lambda c, v: _apply_config_update(
+                c,
+                lambda old: replace(
+                    old,
+                    profiles=replace(old.profiles, scanner=str(v or "").strip()),
+                ),
+            ),
+        ),
+        Setting(
+            key="science_workbench.databases.contact_email",
+            label="Scholarly API polite-pool email",
+            kind="text",
+            group=_GROUP,
+            help=(
+                "Optional email sent in User-Agent for Crossref and OpenAlex polite pools. "
+                "OpenAlex API keys are read exclusively from the OPENALEX_API_KEY environment variable."
+            ),
+            get=lambda c: workbench_config(c.state).databases.contact_email,
+            set=lambda c, v: _apply_config_update(
+                c,
+                lambda old: replace(
+                    old,
+                    databases=replace(old.databases, contact_email=str(v or "").strip()),
+                ),
+            ),
+        ),
+        Setting(
             key="science_workbench.local_tools.pdf_text_command",
             label="PDF text extractor command",
             kind="text",
@@ -214,6 +249,40 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
             ),
             get=lambda c: workbench_config(c.state).limits.max_concurrent_verifiers,
             set=lambda c, v: _set_max_concurrent_verifiers(c, v),
+        ),
+        Setting(
+            key="science_workbench.limits.max_concurrent_scanners",
+            label="Max concurrent abstract scanners",
+            kind="int",
+            min=1,
+            max=64,
+            group=_GROUP,
+            help="Maximum concurrent single-abstract LLM calls executed in parallel by scan_abstracts.",
+            get=lambda c: workbench_config(c.state).limits.max_concurrent_scanners,
+            set=lambda c, v: _apply_config_update(
+                c,
+                lambda old: replace(
+                    old,
+                    limits=replace(old.limits, max_concurrent_scanners=max(1, min(64, int(v)))),
+                ),
+            ),
+        ),
+        Setting(
+            key="science_workbench.limits.max_scan_sources",
+            label="Max sources per scan_abstracts call",
+            kind="int",
+            min=1,
+            max=2000,
+            group=_GROUP,
+            help="Hard ceiling on how many abstracts can be planned/scanned in a single scan_abstracts call.",
+            get=lambda c: workbench_config(c.state).limits.max_scan_sources,
+            set=lambda c, v: _apply_config_update(
+                c,
+                lambda old: replace(
+                    old,
+                    limits=replace(old.limits, max_scan_sources=max(1, min(2000, int(v)))),
+                ),
+            ),
         ),
     ]
 

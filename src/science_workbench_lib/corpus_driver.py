@@ -29,6 +29,8 @@ from science_workbench_lib.cas_ops import (
     apply_add_research_note,
     apply_append_reader_log,
     apply_attribute_span,
+    apply_batch_ingest_sources,
+    apply_batch_tag_sources,
     apply_import_manifest_cas,
     apply_ingest_verification,
     apply_panel_mutation,
@@ -39,6 +41,13 @@ from science_workbench_lib.cas_ops import (
     apply_update_source,
     durable_from_manifest,
     manifest_from_durable,
+)
+from science_workbench_lib.databases import (
+    HttpGetFn,
+    default_http_get,
+    lookup_doi,
+    run_database_search,
+    search_crossref,
 )
 from science_workbench_lib.config import (
     CONFIG_PLUGIN_NAME,
@@ -951,11 +960,160 @@ def _run_cas_sync(req: CorpusCasSyncRequest) -> dict[str, Any]:
         }
 
 
-def _run_cas_mutate(req: CorpusCasMutateRequest) -> dict[str, Any]:
+def _run_cas_mutate(
+    req: CorpusCasMutateRequest,
+    *,
+    http_get: HttpGetFn = default_http_get,
+    arxiv_delay_s: float = 3.0,
+) -> dict[str, Any]:
     payload = dict(req.payload or {})
 
-    # Pre-lock file reads so disk validation never holds .corpus.lock.
-    if req.op == "set_source_text" and payload.get("path"):
+    # Pre-lock file reads / HTTP calls so slow external IO never holds .corpus.lock.
+    if req.op == "search_databases":
+        cdir_pre = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
+        seed_ids = [str(s).strip() for s in (payload.get("snowball_from") or ()) if str(s or "").strip()]
+        snowball_seeds: list[dict[str, Any]] = []
+        missing_seeds: list[str] = []
+        if seed_ids:
+            cdir_pre.mkdir(parents=True, exist_ok=True)
+            with file_lock(cdir_pre / ".corpus.lock"):
+                pre_manifest = _load_or_migrate_manifest_unlocked(
+                    cdir_pre,
+                    corpus_key=req.corpus_key,
+                    project_name=req.project_name,
+                    seed_manifest=req.seed_manifest,
+                    seed_blobs=req.seed_blobs,
+                )
+                pre_sources = (
+                    pre_manifest.get("sources")
+                    if isinstance(pre_manifest, dict) and isinstance(pre_manifest.get("sources"), dict)
+                    else {}
+                )
+                for sid in seed_ids:
+                    raw_seed = pre_sources.get(sid)
+                    if isinstance(raw_seed, dict):
+                        snowball_seeds.append(dict(raw_seed))
+                    else:
+                        missing_seeds.append(sid)
+
+        raw_queries = payload.get("queries")
+        if isinstance(raw_queries, str):
+            queries = [raw_queries]
+        elif isinstance(raw_queries, list):
+            queries = [str(q) for q in raw_queries if str(q or "").strip()]
+        else:
+            queries = []
+        if payload.get("query"):
+            q_single = str(payload["query"]).strip()
+            if q_single and q_single not in queries:
+                queries.insert(0, q_single)
+
+        if not queries and not snowball_seeds:
+            err_msg = "Provide query/queries or valid snowball_from source IDs."
+            if missing_seeds:
+                err_msg = f"Unknown snowball_from source_id(s): {', '.join(missing_seeds)}."
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": f"ERROR: {err_msg}",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {},
+            }
+
+        try:
+            candidates, search_meta = run_database_search(
+                queries=queries,
+                sources=payload.get("sources") or ("openalex", "arxiv"),
+                max_results_per_source=int(payload.get("max_results_per_source") or 50),
+                year_from=payload.get("year_from"),
+                year_to=payload.get("year_to"),
+                sort=str(payload.get("sort") or "relevance"),
+                snowball_seeds=snowball_seeds,
+                snowball_direction=str(payload.get("snowball_direction") or "both"),
+                snowball_max_per_seed=int(payload.get("snowball_max_per_seed") or 25),
+                contact_email=str(payload.get("contact_email") or ""),
+                http_get=http_get,
+                arxiv_delay_s=arxiv_delay_s,
+            )
+        except Exception as exc:
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": f"ERROR: Database search failed: {exc}",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {},
+            }
+        warnings = list(search_meta.get("warnings") or ())
+        if missing_seeds:
+            warnings.append(f"Ignored unknown snowball_from source_id(s): {', '.join(missing_seeds)}.")
+        payload = {
+            "candidates": candidates,
+            "tags": payload.get("tags"),
+            "ingest": bool(payload.get("ingest", True)),
+            "search_meta": search_meta,
+            "warnings": warnings,
+        }
+    elif req.op == "search_doi":
+        doi_val = str(payload.get("doi") or "").strip()
+        query_val = str(payload.get("query") or "").strip()
+        contact_email = str(payload.get("contact_email") or "")
+        if not doi_val and not query_val:
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": "ERROR: search_doi requires either 'doi' or 'query'.",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {},
+            }
+        try:
+            if doi_val:
+                rec, meta = lookup_doi(doi_val, contact_email=contact_email, http_get=http_get)
+                candidates = [rec] if rec is not None else []
+            else:
+                candidates, meta = search_crossref(
+                    query_val,
+                    max_results=int(payload.get("max_results") or 10),
+                    year_from=payload.get("year_from"),
+                    year_to=payload.get("year_to"),
+                    contact_email=contact_email,
+                    http_get=http_get,
+                )
+        except Exception as exc:
+            return {
+                "status": "complete",
+                "mutated": False,
+                "is_error": True,
+                "result_text": f"ERROR: DOI search failed: {exc}",
+                "corpus_key": req.corpus_key,
+                "cas_version": 0,
+                "manifest": None,
+                "blobs": {},
+                "removed_buffers": [],
+                "extra": {},
+            }
+        payload = {
+            "candidates": candidates,
+            "tags": payload.get("tags"),
+            "ingest": bool(payload.get("ingest", True)),
+            "search_meta": meta,
+            "warnings": list(meta.get("warnings") or ()),
+        }
+    elif req.op == "set_source_text" and payload.get("path"):
         file_res = _read_text_file_validated(
             str(payload["path"]),
             cwd=str(payload.get("cwd") or ""),
@@ -1056,6 +1214,10 @@ def _run_cas_mutate(req: CorpusCasMutateRequest) -> dict[str, Any]:
             outcome = apply_append_reader_log(durable, mem_rt, payload)
         elif req.op == "panel_mutation":
             outcome = apply_panel_mutation(durable, mem_rt, payload)
+        elif req.op in {"search_databases", "search_doi", "batch_ingest_sources"}:
+            outcome = apply_batch_ingest_sources(durable, mem_rt, payload)
+        elif req.op == "batch_tag_sources":
+            outcome = apply_batch_tag_sources(durable, mem_rt, payload)
         elif req.op == "apply_import":
             outcome = apply_import_manifest_cas(
                 durable,
@@ -1476,8 +1638,16 @@ class ScienceCorpusDriver(ThreadPoolDriver):
     max_workers = MAX_WORKERS
     worker_prefix = "science-corpus"
 
-    def __init__(self, *, max_workers: int = MAX_WORKERS) -> None:
+    def __init__(
+        self,
+        *,
+        max_workers: int = MAX_WORKERS,
+        http_get: HttpGetFn = default_http_get,
+        arxiv_delay_s: float = 3.0,
+    ) -> None:
         super().__init__(max_workers=max_workers)
+        self._http_get = http_get
+        self._arxiv_delay_s = arxiv_delay_s
 
     def execute(self, req: IoRequest) -> dict[str, Any]:
         if isinstance(req, LoadScienceConfigRequest):
@@ -1503,7 +1673,7 @@ class ScienceCorpusDriver(ThreadPoolDriver):
         if isinstance(req, CorpusCasSyncRequest):
             return _run_cas_sync(req)
         if isinstance(req, CorpusCasMutateRequest):
-            return _run_cas_mutate(req)
+            return _run_cas_mutate(req, http_get=self._http_get, arxiv_delay_s=self._arxiv_delay_s)
         if isinstance(req, VerifierPoolRequest):
             return _run_verifier_pool(req)
         if isinstance(req, ClipScienceSpanRequest):

@@ -1,0 +1,725 @@
+"""Offline unit & Sans-I/O integration tests for search_databases, search_doi, and scan_abstracts."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+import pytest
+
+from agent_utils.core.events import IoCompleted, IoFailed, RunToolCall
+from agent_utils.core.session import Session
+from agent_utils.core.state import ToolCall
+from agent_utils.runtime.drivers.fs import FsDriver
+from agent_utils.runtime.simulation import SimPending, SimulationRuntime
+
+from agent_zoo.config.loader import load_layered_config
+from agent_zoo.core.feature_state import session_state
+from agent_zoo.events import LLMChat, SessionReady
+from agent_zoo.pipelines import build_default_builder
+from agent_zoo.testing import assert_pipeline_sans_io
+from agent_zoo.testing.fakes import FakeFrontend
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from science_workbench import ScienceCorpusDriver, science_workbench_feature  # noqa: E402
+from science_workbench_lib.config import (  # noqa: E402
+    ScienceDatabasesConfig,
+    ScienceLimitsConfig,
+    ScienceProfilesConfig,
+    ScienceWorkbenchConfig,
+    materialize_and_load_config,
+    save_config,
+)
+from science_workbench_lib.databases import (  # noqa: E402
+    dedupe_and_merge_candidates,
+    lookup_doi,
+    reconstruct_openalex_abstract,
+    search_arxiv,
+    search_openalex,
+    snowball_openalex,
+    strip_jats_xml,
+    titles_match_conservatively,
+)
+from science_workbench_lib.scanner import (  # noqa: E402
+    ScanAbstracts,
+    normalize_scan_schema,
+)
+from science_workbench_lib.settings import science_settings  # noqa: E402
+from science_workbench_lib.state import (  # noqa: E402
+    ref_abstract_buffer_id,
+    workbench_config,
+    workbench_runtime,
+    workbench_state,
+)
+
+
+_ARXIV_ATOM_SAMPLE = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"
+      xmlns:arxiv="http://arxiv.org/schemas/atom"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <opensearch:totalResults>2</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/2611.41869v1</id>
+    <published>2026-11-30T12:00:00Z</published>
+    <title>MExAS: Measuring Exhaustive Agentic Search</title>
+    <summary>Frontier search agents struggle with exhaustive retrieval over large corpora.</summary>
+    <author><name>Lyuxin David Zhang</name></author>
+    <author><name>Dan Roth</name></author>
+    <arxiv:primary_category term="cs.AI" />
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2401.00001v1</id>
+    <published>2024-01-10T00:00:00Z</published>
+    <title>Old Paper From 2024</title>
+    <summary>An older paper that should be filtered out by year_from=2025.</summary>
+    <author><name>Jane Doe</name></author>
+    <arxiv:primary_category term="cs.CL" />
+  </entry>
+</feed>
+"""
+
+
+def _openalex_works_payload() -> bytes:
+    return json.dumps(
+        {
+            "meta": {"count": 2},
+            "results": [
+                {
+                    "id": "https://openalex.org/W1000001",
+                    "doi": "https://doi.org/10.48550/arXiv.2611.41869",
+                    "display_name": "MExAS: Measuring Exhaustive Agentic Search",
+                    "publication_year": 2026,
+                    "cited_by_count": 42,
+                    "authorships": [
+                        {"author": {"display_name": "Lyuxin David Zhang"}},
+                        {"author": {"display_name": "Dan Roth"}},
+                    ],
+                    "primary_location": {
+                        "source": {"display_name": "arXiv"},
+                        "landing_page_url": "https://arxiv.org/abs/2611.41869",
+                    },
+                    "open_access": {"oa_url": "https://arxiv.org/pdf/2611.41869"},
+                    "abstract_inverted_index": {
+                        "Frontier": [0],
+                        "search": [1],
+                        "agents": [2],
+                        "struggle": [3],
+                        "on": [4],
+                        "exhaustive": [5],
+                        "corpora.": [6],
+                    },
+                    "referenced_works": ["https://openalex.org/W2000001"],
+                },
+                {
+                    "id": "https://openalex.org/W1000002",
+                    "doi": "https://doi.org/10.18653/2026.emnlp-main.1681",
+                    "display_name": "Who is the Agent to Blame?",
+                    "publication_year": 2026,
+                    "cited_by_count": 15,
+                    "authorships": [{"author": {"display_name": "Eran Hirsch"}}],
+                    "primary_location": {
+                        "source": {"display_name": "EMNLP 2026"},
+                        "landing_page_url": "https://aclanthology.org/2026.emnlp-main.1681/",
+                    },
+                    "open_access": {"oa_url": "https://arxiv.org/pdf/2608.24306"},
+                    "abstract_inverted_index": {
+                        "Orchestrators": [0],
+                        "introduce": [1],
+                        "most": [2],
+                        "citation": [3],
+                        "errors.": [4],
+                    },
+                    "referenced_works": [],
+                },
+            ],
+        }
+    ).encode("utf-8")
+
+
+def _make_fake_http(captured_calls: list[tuple[str, dict[str, str]]]):
+    def _fake_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        del timeout
+        captured_calls.append((url, dict(headers)))
+        if url.startswith("https://export.arxiv.org/api/query"):
+            return 200, _ARXIV_ATOM_SAMPLE, {}
+        if "api.openalex.org/works/W1000001" in url or "10.48550%2Farxiv.2611.41869" in url.lower():
+            return (
+                200,
+                json.dumps(
+                    {
+                        "id": "https://openalex.org/W1000001",
+                        "doi": "https://doi.org/10.48550/arXiv.2611.41869",
+                        "display_name": "MExAS: Measuring Exhaustive Agentic Search",
+                        "publication_year": 2026,
+                        "referenced_works": ["https://openalex.org/W2000001"],
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        if "api.openalex.org/works?" in url and "cites%3AW1000001" in url:
+            return (
+                200,
+                json.dumps(
+                    {
+                        "meta": {"count": 1},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W3000001",
+                                "doi": "https://doi.org/10.48550/arXiv.2612.99999",
+                                "display_name": "Follow-up Paper Citing MExAS",
+                                "publication_year": 2026,
+                                "cited_by_count": 3,
+                                "authorships": [{"author": {"display_name": "Alice Followup"}}],
+                                "primary_location": {"source": {"display_name": "arXiv"}},
+                                "open_access": {},
+                                "abstract_inverted_index": {"Builds": [0], "on": [1], "MExAS.": [2]},
+                                "referenced_works": [],
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        if "api.openalex.org/works?" in url and "openalex%3AW2000001" in url:
+            return (
+                200,
+                json.dumps(
+                    {
+                        "meta": {"count": 1},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W2000001",
+                                "doi": "https://doi.org/10.48550/arXiv.2505.11111",
+                                "display_name": "Foundational Exhaustive Search Paper",
+                                "publication_year": 2025,
+                                "cited_by_count": 120,
+                                "authorships": [{"author": {"display_name": "Bob Foundation"}}],
+                                "primary_location": {"source": {"display_name": "NeurIPS 2025"}},
+                                "open_access": {},
+                                "abstract_inverted_index": {"Earlier": [0], "exhaustive": [1], "benchmark.": [2]},
+                                "referenced_works": [],
+                            }
+                        ],
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        if "api.openalex.org/works?" in url:
+            return 200, _openalex_works_payload(), {}
+        if "api.crossref.org/works/10.48550" in url.lower():
+            return 404, b"Resource not found.", {}
+        if "api.datacite.org/dois/10.48550" in url.lower():
+            return (
+                200,
+                json.dumps(
+                    {
+                        "data": {
+                            "id": "10.48550/arxiv.2611.41869",
+                            "attributes": {
+                                "doi": "10.48550/arxiv.2611.41869",
+                                "titles": [{"title": "MExAS: Measuring Exhaustive Agentic Search"}],
+                                "creators": [{"givenName": "Lyuxin David", "familyName": "Zhang"}],
+                                "publicationYear": 2026,
+                                "publisher": "arXiv",
+                                "url": "https://arxiv.org/abs/2611.41869",
+                                "descriptions": [
+                                    {
+                                        "descriptionType": "Abstract",
+                                        "description": "DataCite abstract for MExAS.",
+                                    }
+                                ],
+                            },
+                        }
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        if "api.crossref.org/works/10.18653" in url.lower():
+            return (
+                200,
+                json.dumps(
+                    {
+                        "message": {
+                            "DOI": "10.18653/2026.emnlp-main.1681",
+                            "title": ["Who is the Agent to Blame?"],
+                            "author": [{"given": "Eran", "family": "Hirsch"}],
+                            "issued": {"date-parts": [[2026, 10]]},
+                            "container-title": ["Proceedings of EMNLP 2026"],
+                            "URL": "https://aclanthology.org/2026.emnlp-main.1681/",
+                            "is-referenced-by-count": 7,
+                            "abstract": "<jats:p>Abstract: Orchestrators cause most errors.</jats:p>",
+                            "reference-count": 2,
+                            "reference": [{"DOI": "10.1000/ref1"}, {"DOI": "10.1000/ref2"}],
+                        }
+                    }
+                ).encode("utf-8"),
+                {},
+            )
+        return 404, b"not found", {}
+
+    return _fake_http
+
+
+def _build_test_session(
+    tmp_path: Path,
+    *,
+    http_get: Any = None,
+    llm_handler: Any = None,
+) -> tuple[Session, SimulationRuntime, ScienceCorpusDriver]:
+    cfg = dict(load_layered_config())
+    cfg["state_root"] = str(tmp_path / "state_root")
+    # Provide a deterministic fake model profile in llm.models so build_llm_chat resolves cleanly in tests.
+    llm_cfg = dict(cfg.get("llm") or {})
+    models_map = dict(llm_cfg.get("models") or {})
+    models_map["cheap-scanner"] = {"openai": {"request": {"model": "gpt-6-luna"}}}
+    llm_cfg["models"] = models_map
+    llm_cfg["default"] = "cheap-scanner"
+    cfg["llm"] = llm_cfg
+
+    sess = Session(system_prompt="Science workbench test.", cwd=str(tmp_path))
+    sess.state.config = cfg
+    smeta = session_state(sess.state)
+    smeta.session_id = "sess-db-scan-test"
+    smeta.project_name = "proj-scan"
+
+    builder = build_default_builder(
+        sess,
+        config=cfg,
+        extra_features=[science_workbench_feature()],
+        include_plugins=False,
+        include_llm_drivers=False,
+    )
+    pipe = builder.build(suppress_warnings=True)
+    assert_pipeline_sans_io(pipe)
+    sess.pipeline = pipe
+    sess.ensure_initialized()
+
+    sim = SimulationRuntime(sess)
+    FakeFrontend(session_id="sess-db-scan-test", validate_wire=True).register(sim)
+
+    corpus_driver = ScienceCorpusDriver(
+        http_get=http_get if http_get is not None else _make_fake_http([]),
+        arxiv_delay_s=0.0,
+    )
+    corpus_driver.register_sim(sim)
+    FsDriver().register_sim(sim)
+
+    if llm_handler is not None:
+        sim.register_handler(LLMChat, llm_handler)
+
+    sim.inject(SessionReady(restored=False))
+    sim.run_until_idle()
+    return sess, sim, corpus_driver
+
+
+def _run_tool(sim: SimulationRuntime, name: str, args: dict[str, Any], call_id: str = "tc_1") -> ToolCall:
+    tc = ToolCall(id=call_id, name=name, raw_args=json.dumps(args), parsed_args=dict(args))
+    sim.inject(RunToolCall(tc))
+    sim.run_until_idle()
+    return tc
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: databases.py helpers & clients
+# ---------------------------------------------------------------------------
+
+
+def test_openalex_abstract_and_jats_cleaning() -> None:
+    text = reconstruct_openalex_abstract({"world.": [1], "Hello": [0]})
+    assert text == "Hello world."
+    assert strip_jats_xml("<jats:title>Abstract</jats:title><jats:p>A &amp; B</jats:p>") == "A & B"
+
+
+def test_conservative_dedup_with_numeral_veto() -> None:
+    assert titles_match_conservatively("Llama 2: Open Foundation Models", "Llama 2 — Open Foundation Models")
+    assert not titles_match_conservatively("Llama 2: Open Foundation Models", "Llama 3: Open Foundation Models")
+    assert not titles_match_conservatively("Survey Part II", "Survey Part III")
+
+    merged = dedupe_and_merge_candidates(
+        [
+            {
+                "title": "Llama 2: Open Foundation Models",
+                "doi": "",
+                "abstract": "Short",
+                "provider": "arxiv",
+                "tags": ["db:arxiv"],
+            },
+            {
+                "title": "Llama 3: Open Foundation Models",
+                "doi": "",
+                "abstract": "Different paper",
+                "provider": "arxiv",
+                "tags": ["db:arxiv"],
+            },
+            {
+                "title": "Llama 2: Open Foundation Models",
+                "doi": "10.1000/llama2",
+                "abstract": "Much longer abstract from OpenAlex",
+                "citations": 500,
+                "provider": "openalex",
+                "tags": ["db:openalex"],
+            },
+        ]
+    )
+    assert len(merged) == 2
+    llama2 = next(m for m in merged if "2" in m["title"])
+    assert llama2["doi"] == "10.1000/llama2"
+    assert llama2["abstract"] == "Much longer abstract from OpenAlex"
+    assert llama2["citations"] == 500
+    assert set(llama2["tags"]) == {"db:arxiv", "db:openalex"}
+
+
+def test_openalex_env_api_key_and_arxiv_year_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    fake_http = _make_fake_http(calls)
+
+    monkeypatch.setenv("OPENALEX_API_KEY", "oa-secret-test-key")
+    oa_recs, oa_meta = search_openalex(
+        "exhaustive search",
+        contact_email="researcher@example.edu",
+        http_get=fake_http,
+    )
+    assert len(oa_recs) == 2
+    assert oa_meta["api_key_used"] is True
+    assert calls[0][1]["Authorization"] == "Bearer oa-secret-test-key"
+    assert "mailto:researcher@example.edu" in calls[0][1]["User-Agent"]
+
+    arx_recs, _ = search_arxiv("exhaustive search", year_from=2025, http_get=fake_http)
+    assert len(arx_recs) == 1
+    assert arx_recs[0]["arxiv_id"] == "2611.41869"
+
+
+def test_lookup_doi_crossref_and_datacite_fallback() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    fake_http = _make_fake_http(calls)
+
+    rec1, meta1 = lookup_doi("10.18653/2026.emnlp-main.1681", contact_email="a@b.org", http_get=fake_http)
+    assert rec1 is not None
+    assert meta1["provider"] == "crossref"
+    assert rec1["venue"] == "Proceedings of EMNLP 2026"
+    assert rec1["abstract"] == "Orchestrators cause most errors."
+    assert rec1["reference_count"] == 2
+
+    rec2, meta2 = lookup_doi("10.48550/arXiv.2611.41869", http_get=fake_http)
+    assert rec2 is not None
+    assert meta2["provider"] == "datacite"
+    assert rec2["arxiv_id"] == "2611.41869"
+
+
+def test_snowball_openalex_backward_and_forward() -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    recs, meta = snowball_openalex(
+        [{"id": "src_01", "doi": "10.48550/arXiv.2611.41869", "title": "MExAS: Measuring Exhaustive Agentic Search"}],
+        direction="both",
+        http_get=_make_fake_http(calls),
+    )
+    assert meta["seeds_resolved"] == 1
+    titles = {r["title"] for r in recs}
+    assert "Follow-up Paper Citing MExAS" in titles
+    assert "Foundational Exhaustive Search Paper" in titles
+
+
+# ---------------------------------------------------------------------------
+# Integration tests: search_databases, search_doi, scan_abstracts, /config
+# ---------------------------------------------------------------------------
+
+
+def test_search_databases_ingests_unverified_and_supports_snowballing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+    calls: list[tuple[str, dict[str, str]]] = []
+    sess, sim, _ = _build_test_session(tmp_path, http_get=_make_fake_http(calls))
+
+    tc = _run_tool(
+        sim,
+        "search_databases",
+        {
+            "query": "exhaustive agentic search",
+            "sources": ["openalex", "arxiv"],
+            "year_from": 2025,
+            "tags": ["harvest_1"],
+        },
+        call_id="tc_search_1",
+    )
+    assert not tc.error
+    assert "+2 new unverified source(s)" in (tc.result or "")
+    assert "OPENALEX_API_KEY" in (tc.result or "")  # keyless hint shown
+
+    durable = workbench_state(sess.state)
+    rt = workbench_runtime(sess.state)
+    assert len(durable.sources) == 2
+    for sid, src in durable.sources.items():
+        assert src["verification_status"] == "unverified"
+        assert src["access_tier"] == "abstract_only"
+        assert "harvest_1" in src["tags"]
+        assert rt.ref_texts[ref_abstract_buffer_id(sid)]
+
+    # Mark src_01 as verified and re-run search_databases: must NOT downgrade src_01!
+    durable.sources["src_01"]["verification_status"] = "verified"
+    tc2 = _run_tool(
+        sim,
+        "search_databases",
+        {
+            "snowball_from": ["src_01"],
+            "snowball_direction": "both",
+            "tags": ["snowball_round"],
+        },
+        call_id="tc_snowball",
+    )
+    assert not tc2.error
+    assert "+2 new unverified source(s)" in (tc2.result or "")
+    assert len(durable.sources) == 4
+
+
+def test_search_doi_tool_crossref_and_datacite(tmp_path: Path) -> None:
+    calls: list[tuple[str, dict[str, str]]] = []
+    sess, sim, _ = _build_test_session(tmp_path, http_get=_make_fake_http(calls))
+
+    tc = _run_tool(
+        sim,
+        "search_doi",
+        {"doi": "10.48550/arXiv.2611.41869", "tags": ["doi_hit"]},
+        call_id="tc_doi_1",
+    )
+    assert not tc.error
+    assert "Provider: datacite" in (tc.result or "")
+    durable = workbench_state(sess.state)
+    assert len(durable.sources) == 1
+    src = durable.sources["src_01"]
+    assert src["verification_status"] == "unverified"
+    assert src["access_tier"] == "abstract_only"
+    assert "doi_hit" in src["tags"]
+
+
+def test_scan_abstracts_excludes_profile_arg_and_normalizes_schemas() -> None:
+    params = inspect.signature(ScanAbstracts.call).parameters
+    assert "profile" not in params
+    assert "plan_id" in params
+
+    s1 = normalize_scan_schema(
+        {"relevant": "bool", "models": "list[str]", "category": ["empirical", "survey"], "reason": "str: brief"}
+    )
+    assert s1["type"] == "object"
+    assert s1["additionalProperties"] is False
+    assert set(s1["required"]) == {"relevant", "models", "category", "reason"}
+    assert s1["properties"]["category"] == {"type": "string", "enum": ["empirical", "survey"]}
+    assert s1["properties"]["reason"] == {"type": "string", "description": "brief"}
+
+    s2 = normalize_scan_schema(
+        {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}, "score": {"type": "number"}},
+        }
+    )
+    assert s2["additionalProperties"] is False
+    assert set(s2["required"]) == {"ok", "score"}
+
+
+def test_scan_abstracts_two_phase_plan_and_one_abstract_per_call_execution(tmp_path: Path) -> None:
+    llm_calls: list[LLMChat] = []
+    fail_once_done = {"done": False}
+
+    def _fake_llm_handler(op_id: Any, req: LLMChat, sim: SimulationRuntime) -> Any:
+        llm_calls.append(req)
+        user_content = str(req.messages[-1]["content"])
+        m = re.search(r"Source ID:\s*(src_\d+)", user_content)
+        sid = m.group(1) if m else "unknown"
+        # Verify strictly 1 abstract per call (only one "Source ID:" marker!)
+        assert user_content.count("Source ID:") == 1
+        assert list(req.tools) == []
+        assert req.call_kind == "aux"
+        assert isinstance(req.response_format, dict)
+        assert req.response_format.get("type") == "json_schema"
+
+        # Simulate one malformed JSON error on first attempt for src_02 to test single retry.
+        if sid == "src_02" and not fail_once_done["done"]:
+            fail_once_done["done"] = True
+            return {"content": "not valid json at all"}
+
+        is_rel = sid in {"src_01", "src_02"}
+        return {
+            "content": json.dumps(
+                {
+                    "relevant": is_rel,
+                    "models": ["GPT-6.1-Sol"] if sid == "src_01" else [],
+                    "note": f"Evaluated {sid}",
+                }
+            ),
+            "usage": {"input_tokens": 200, "output_tokens": 40},
+        }
+
+    sess, sim, _ = _build_test_session(tmp_path, llm_handler=_fake_llm_handler)
+
+    # Register 4 sources: 3 with abstracts (2 matching tag/year, 1 excluded), 1 without abstract.
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "MExAS Paper",
+            "year": 2026,
+            "citations": 50,
+            "abstract": "Evaluates GPT-6.1-Sol and Claude Opus 5.5 on exhaustive search.",
+            "tags": ["harvest"],
+        },
+        call_id="r1",
+    )
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Orchestrator Blame Paper",
+            "year": 2026,
+            "citations": 15,
+            "abstract": "Localizes citation mistakes in multi-agent deep research.",
+            "tags": ["harvest"],
+        },
+        call_id="r2",
+    )
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Old 2022 Paper",
+            "year": 2022,
+            "citations": 100,
+            "abstract": "An older paper outside year_from=2025.",
+            "tags": ["harvest"],
+        },
+        call_id="r3",
+    )
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Missing Abstract 2026 Paper",
+            "year": 2026,
+            "tags": ["harvest"],
+        },
+        call_id="r4",
+    )
+    _run_tool(
+        sim,
+        "register_source",
+        {
+            "title": "Unrelated 2026 Paper",
+            "year": 2026,
+            "citations": 5,
+            "abstract": "Cooking recipes with sourdough starter.",
+            "tags": ["harvest"],
+        },
+        call_id="r5",
+    )
+
+    # Phase 1: Dry-run plan (must make 0 LLM calls!).
+    tc_plan = _run_tool(
+        sim,
+        "scan_abstracts",
+        {
+            "prompt": "Identify 2026 papers about deep research agents and list frontier models evaluated.",
+            "schema": {"relevant": "bool", "models": "list[str]", "note": "str"},
+            "tags": ["harvest"],
+            "year_from": 2025,
+            "filter_field": "relevant",
+            "tag_matches": "shortlist_v1",
+        },
+        call_id="tc_plan",
+    )
+    assert not tc_plan.error
+    assert len(llm_calls) == 0
+    plan_out = tc_plan.result or ""
+    assert "DRY RUN — 0 LLM calls executed" in plan_out
+    assert "3 scannable abstract(s)" in plan_out
+    assert "Skipped (no abstract): 1" in plan_out
+    assert "budget / fast tier" in plan_out
+    assert "WARNING: science_workbench.profiles.scanner is unset" in plan_out
+
+    m_pid = re.search(r"plan_id=(scanplan_[0-9a-f]+)", plan_out)
+    assert m_pid is not None
+    plan_id = m_pid.group(1)
+
+    m_buf = re.search(r"scratch buffer (buf_[0-9a-zA-Z_]+)", plan_out)
+    assert m_buf is not None
+    plan_buf_text = sess.state.buffer_manager.resolve_for_read(sess.state, m_buf.group(1)).text
+    assert "[src_01]" in plan_buf_text
+    assert "[src_02]" in plan_buf_text
+    assert "[src_05]" in plan_buf_text
+    assert "[src_03]" not in plan_buf_text  # excluded by year_from=2025
+    assert "## Skipped (No Abstract)" in plan_buf_text and "[src_04]" in plan_buf_text
+
+    # Configure scanner profile in runtime config (as /config does) and execute Phase 2.
+    rt = workbench_runtime(sess.state)
+    rt.config = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="cheap-scanner"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=2),
+    )
+
+    tc_exec = _run_tool(
+        sim,
+        "scan_abstracts",
+        {"plan_id": plan_id},
+        call_id="tc_exec",
+    )
+    assert not tc_exec.error
+    # 3 papers + 1 retry on src_02 = 4 isolated LLM calls
+    assert len(llm_calls) == 4
+    exec_out = tc_exec.result or ""
+    assert "3/3 succeeded, 0 failed, 1 skipped (no abstract)" in exec_out
+    assert "Matches (relevant=true): 2/3" in exec_out
+    assert "Auto-tagged 2 matched source(s) with 'shortlist_v1'" in exec_out
+
+    # Verify CAS auto-tagging applied ONLY to matched sources (src_01, src_02).
+    durable = workbench_state(sess.state)
+    assert "shortlist_v1" in durable.sources["src_01"]["tags"]
+    assert "shortlist_v1" in durable.sources["src_02"]["tags"]
+    assert "shortlist_v1" not in durable.sources["src_05"]["tags"]
+
+    # Verify results scratch buffer contains full JSON & table.
+    m_res_buf = re.search(r"scratch buffer (buf_[0-9a-zA-Z_]+)", exec_out)
+    assert m_res_buf is not None
+    res_buf_text = sess.state.buffer_manager.resolve_for_read(sess.state, m_res_buf.group(1)).text
+    assert "GPT-6.1-Sol" in res_buf_text
+    assert "## Full Structured JSON" in res_buf_text
+
+
+def test_config_and_settings_exclude_api_key_and_expose_scanner_profile(tmp_path: Path) -> None:
+    state_root = tmp_path / "sr"
+    cfg, _path, created, warn = materialize_and_load_config(state_root)
+    assert created is True
+    assert warn == ""
+    assert cfg.profiles.scanner == ""
+    assert cfg.databases.contact_email == ""
+    assert cfg.limits.max_concurrent_scanners == 16
+    assert cfg.limits.max_scan_sources == 200
+
+    updated = ScienceWorkbenchConfig(
+        profiles=ScienceProfilesConfig(scanner="fast-mini"),
+        databases=ScienceDatabasesConfig(contact_email="lab@gtri.gatech.edu"),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=8, max_scan_sources=150),
+    )
+    save_config(updated, state_root)
+    reloaded, _, _, _ = materialize_and_load_config(state_root)
+    assert reloaded.profiles.scanner == "fast-mini"
+    assert reloaded.databases.contact_email == "lab@gtri.gatech.edu"
+    assert reloaded.limits.max_concurrent_scanners == 8
+    assert reloaded.limits.max_scan_sources == 150
+
+    # Check /config setting provider keys (no api key setting!).
+    providers = science_settings()
+    sess, _sim, _ = _build_test_session(tmp_path)
+    from agent_zoo.features.settings import SettingsContext
+
+    ctx = SettingsContext(state=sess.state, config=sess.state.config)
+    setting_keys = [s.key for s in providers[0].build(ctx)]
+    assert "science_workbench.profiles.scanner" in setting_keys
+    assert "science_workbench.databases.contact_email" in setting_keys
+    assert "science_workbench.limits.max_concurrent_scanners" in setting_keys
+    assert "science_workbench.limits.max_scan_sources" in setting_keys
+    assert not any("api_key" in k for k in setting_keys)

@@ -35,6 +35,8 @@ DEFAULT_MAX_BATCH_QUESTIONS = 12
 DEFAULT_MAX_SPAN_CHARS = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 1500
 DEFAULT_MAX_CONCURRENT_VERIFIERS = 4
+DEFAULT_MAX_CONCURRENT_SCANNERS = 16
+DEFAULT_MAX_SCAN_SOURCES = 200
 
 DEFAULT_CONFIG_YAML = """\
 # Science Workbench Configuration
@@ -49,6 +51,13 @@ profiles:
   verifier: ""
   reader: ""
   interactive_reader: ""
+  # Cheap/fast profile or model used exclusively by scan_abstracts (managed here or in /config).
+  scanner: ""
+
+databases:
+  # Optional contact email sent in User-Agent / mailto for Crossref and OpenAlex polite pools.
+  # OpenAlex API keys are never stored here — set OPENALEX_API_KEY in your environment if desired.
+  contact_email: ""
 
 local_tools:
   # Local PDF-to-Markdown OCR tool installed on this machine (e.g. marker_single, nougat, docling).
@@ -79,6 +88,10 @@ limits:
   tool_preview_chars: 1500
   # Maximum concurrent science-verifier workers within a single root science session tree (0 = unlimited).
   max_concurrent_verifiers: 4
+  # Maximum concurrent single-abstract LLM calls executed by scan_abstracts.
+  max_concurrent_scanners: 16
+  # Hard ceiling on the number of abstracts planned/scanned in a single scan_abstracts call.
+  max_scan_sources: 200
 """
 
 
@@ -97,6 +110,12 @@ class ScienceProfilesConfig:
     verifier: str = ""
     reader: str = ""
     interactive_reader: str = ""
+    scanner: str = ""
+
+
+@dataclass(frozen=True)
+class ScienceDatabasesConfig:
+    contact_email: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,6 +138,8 @@ class ScienceLimitsConfig:
     max_span_chars: int = DEFAULT_MAX_SPAN_CHARS
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
     max_concurrent_verifiers: int = DEFAULT_MAX_CONCURRENT_VERIFIERS
+    max_concurrent_scanners: int = DEFAULT_MAX_CONCURRENT_SCANNERS
+    max_scan_sources: int = DEFAULT_MAX_SCAN_SOURCES
 
 
 @dataclass(frozen=True)
@@ -126,6 +147,7 @@ class ScienceWorkbenchConfig:
     """Validated user configuration for Science Workbench."""
 
     profiles: ScienceProfilesConfig = field(default_factory=ScienceProfilesConfig)
+    databases: ScienceDatabasesConfig = field(default_factory=ScienceDatabasesConfig)
     local_tools: ScienceLocalToolsConfig = field(default_factory=ScienceLocalToolsConfig)
     corpus: ScienceCorpusConfig = field(default_factory=ScienceCorpusConfig)
     limits: ScienceLimitsConfig = field(default_factory=ScienceLimitsConfig)
@@ -136,6 +158,10 @@ class ScienceWorkbenchConfig:
                 "verifier": self.profiles.verifier,
                 "reader": self.profiles.reader,
                 "interactive_reader": self.profiles.interactive_reader,
+                "scanner": self.profiles.scanner,
+            },
+            "databases": {
+                "contact_email": self.databases.contact_email,
             },
             "local_tools": {
                 "ocr_command": self.local_tools.ocr_command,
@@ -152,6 +178,8 @@ class ScienceWorkbenchConfig:
                 "max_span_chars": self.limits.max_span_chars,
                 "tool_preview_chars": self.limits.tool_preview_chars,
                 "max_concurrent_verifiers": self.limits.max_concurrent_verifiers,
+                "max_concurrent_scanners": self.limits.max_concurrent_scanners,
+                "max_scan_sources": self.limits.max_scan_sources,
             },
         }
 
@@ -159,6 +187,7 @@ class ScienceWorkbenchConfig:
     def from_dict(cls, data: Mapping[str, Any] | None) -> ScienceWorkbenchConfig:
         raw = data if isinstance(data, Mapping) else {}
         prof = raw.get("profiles") if isinstance(raw.get("profiles"), Mapping) else {}
+        dbs = raw.get("databases") if isinstance(raw.get("databases"), Mapping) else {}
         tools = raw.get("local_tools") if isinstance(raw.get("local_tools"), Mapping) else {}
         corpus = raw.get("corpus") if isinstance(raw.get("corpus"), Mapping) else {}
         limits = raw.get("limits") if isinstance(raw.get("limits"), Mapping) else {}
@@ -176,6 +205,10 @@ class ScienceWorkbenchConfig:
                 verifier=str(prof.get("verifier") or "").strip(),
                 reader=str(prof.get("reader") or "").strip(),
                 interactive_reader=str(prof.get("interactive_reader") or "").strip(),
+                scanner=str(prof.get("scanner") or "").strip(),
+            ),
+            databases=ScienceDatabasesConfig(
+                contact_email=str(dbs.get("contact_email") or "").strip(),
             ),
             local_tools=ScienceLocalToolsConfig(
                 ocr_command=ocr_cmd,
@@ -216,6 +249,16 @@ class ScienceWorkbenchConfig:
                     limits.get("max_concurrent_verifiers"),
                     DEFAULT_MAX_CONCURRENT_VERIFIERS,
                     minimum=0,
+                ),
+                max_concurrent_scanners=_positive_int(
+                    limits.get("max_concurrent_scanners"),
+                    DEFAULT_MAX_CONCURRENT_SCANNERS,
+                    minimum=1,
+                ),
+                max_scan_sources=_positive_int(
+                    limits.get("max_scan_sources"),
+                    DEFAULT_MAX_SCAN_SOURCES,
+                    minimum=1,
                 ),
             ),
         )

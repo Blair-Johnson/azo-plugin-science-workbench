@@ -49,6 +49,11 @@ from science_workbench_lib.corpus_driver import (
     ResolveScienceBindingRequest,
     ScienceCorpusDriver,
 )
+from science_workbench_lib.scanner import (
+    ScanAbstracts,
+    SearchDatabases,
+    SearchDoi,
+)
 from science_workbench_lib.state import (
     SCIENCE_WORKBENCH_DURABLE_SPEC,
     apply_cas_snapshot,
@@ -265,7 +270,7 @@ class ScienceRlmPromptAddendum(RenderTransformRegistrar):
                 "## Shared Science Workbench Corpus (Read-Only Access)\n\n"
                 "You were launched from a **Science Workbench** research tree and have live read-only access "
                 "to the shared corpus:\n"
-                "- **Search & inspect:** `search_corpus`, `list_sources`, `get_source`, `list_corpora`.\n"
+                "- **Search & inspect:** `search_corpus`, `list_sources`, `get_source`, `list_corpora`, `scan_abstracts`.\n"
                 "- **Live readonly buffers (`view` / `grep`):** `science_sources`, `science_spans`, `science_notes`, "
                 "`ref_<src_id>_fulltext`, `ref_<src_id>_abstract`, `scispan_<span_id>`, `scinote_<note_id>`.\n"
                 "- Cite registered items as bare tokens (`[src_01]`, `[span_01]`, `[note_01]`); never fabricate IDs."
@@ -280,7 +285,9 @@ class ScienceRlmPromptAddendum(RenderTransformRegistrar):
                 "- **Search first to avoid duplicates:** `search_corpus`, `list_sources`, `get_source`, and live "
                 "readonly buffers (`science_sources`, `science_spans`, `science_notes`, `ref_<src_id>_fulltext`, "
                 "`ref_<src_id>_abstract`, `scispan_<span_id>`, `scinote_<note_id>`).\n"
-                "- **Register & verify rigorously:** use `register_source` for new candidate sources and "
+                "- **Discover, triage & register:** use `search_databases` (OpenAlex/arXiv/Crossref + citation snowballing), "
+                "`search_doi` (Crossref/DataCite), and `scan_abstracts` (two-phase plan -> execute single-abstract triage) "
+                "to harvest and shortlist candidates; use `register_source` for ad-hoc sources and "
                 "`verify_source(source_id)` for independent verification + full-text acquisition (never self-certify; "
                 "verifiers queue automatically under the tree concurrency cap).\n"
                 "- **Full-text reading & provenance:** use `ask_source(source_id, questions=[...])` for deep full-text "
@@ -310,6 +317,9 @@ def science_rlm_bridge_feature() -> Feature:
             ScienceJobHandler(),
             ScienceBufferSync(),
             _bridge_tool(RegisterSource()),
+            _bridge_tool(SearchDatabases()),
+            _bridge_tool(SearchDoi()),
+            _bridge_tool(ScanAbstracts()),
             _bridge_tool(UpdateSource()),
             _bridge_tool(SetSourceText()),
             _bridge_tool(VerifySource()),

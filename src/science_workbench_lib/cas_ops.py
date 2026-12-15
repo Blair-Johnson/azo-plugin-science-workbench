@@ -14,6 +14,11 @@ from pathlib import PurePath
 import re
 from typing import Any
 
+from science_workbench_lib.databases import (
+    extract_arxiv_id,
+    normalize_doi,
+    titles_match_conservatively,
+)
 from science_workbench_lib.span_driver import encode_json
 from science_workbench_lib.state import (
     ScienceWorkbenchRuntime,
@@ -1378,4 +1383,236 @@ def apply_import_manifest_cas(
         "written_blobs": written_blobs,
         "removed_buffers": removed_buffers,
         "extra": {"added_sources": added_sources, "added_spans": added_spans, "added_notes": added_notes},
+    }
+
+
+def _find_duplicate_source_conservative(
+    durable: ScienceWorkbenchState,
+    *,
+    title: str,
+    doi: str,
+    arxiv_id: str = "",
+) -> dict[str, Any] | None:
+    """Conservative duplicate match: normalized DOI -> base arXiv ID -> title with numeral veto."""
+    ndoi = normalize_doi(doi)
+    narxiv = extract_arxiv_id(arxiv_id) or extract_arxiv_id(ndoi)
+    for src in durable.sources.values():
+        existing_doi = normalize_doi(str(src.get("doi") or ""))
+        if ndoi and existing_doi and ndoi == existing_doi:
+            return src
+        existing_arxiv = (
+            extract_arxiv_id(existing_doi)
+            or extract_arxiv_id(str(src.get("url") or ""))
+            or extract_arxiv_id(str(src.get("venue") or ""))
+            or extract_arxiv_id(str(src.get("notes") or ""))
+        )
+        if narxiv and existing_arxiv and narxiv == existing_arxiv:
+            return src
+        existing_title = str(src.get("title") or "")
+        if title and existing_title and titles_match_conservatively(title, existing_title):
+            return src
+    return None
+
+
+def apply_batch_ingest_sources(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically ingest normalized database records as ``unverified`` sources.
+
+    Existing duplicates are never overwritten or downgraded; non-substantive tags
+    and missing citation counts are merged cleanly.
+    """
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, list):
+        candidates = []
+    extra_tags = normalize_tags(payload.get("tags"))
+    ingest_enabled = bool(payload.get("ingest", True))
+
+    ingested_ids: list[str] = []
+    existing_ids: list[str] = []
+    abstracts_added = 0
+    written_blobs: dict[str, str] = {}
+    mutated = False
+    summary_rows: list[dict[str, Any]] = []
+
+    for raw in candidates:
+        if not isinstance(raw, Mapping):
+            continue
+        title = str(raw.get("title") or "").strip()
+        if not title:
+            continue
+        doi = normalize_doi(str(raw.get("doi") or ""))
+        arxiv_id = extract_arxiv_id(str(raw.get("arxiv_id") or "")) or extract_arxiv_id(doi) or extract_arxiv_id(str(raw.get("url") or ""))
+        rec_tags = normalize_tags([*(raw.get("tags") or ()), *extra_tags])
+        abstract_text = str(raw.get("abstract") or "").strip()
+        citations_val = raw.get("citations")
+        if isinstance(citations_val, bool):
+            citations_val = None
+        elif citations_val is not None:
+            try:
+                citations_val = int(citations_val)
+            except (TypeError, ValueError):
+                citations_val = None
+
+        year_val = raw.get("year")
+        if isinstance(year_val, bool):
+            year_val = None
+        elif year_val is not None:
+            try:
+                year_val = int(year_val)
+            except (TypeError, ValueError):
+                year_val = None
+
+        dup = _find_duplicate_source_conservative(
+            durable, title=title, doi=doi, arxiv_id=arxiv_id
+        )
+        if dup is not None:
+            sid = str(dup["id"])
+            if sid not in existing_ids:
+                existing_ids.append(sid)
+            if ingest_enabled:
+                # Non-substantive enrichment only (never downgrades verification_status).
+                merged_tags = normalize_tags([*(dup.get("tags") or ()), *rec_tags])
+                if merged_tags != list(dup.get("tags") or ()):
+                    dup["tags"] = merged_tags
+                    mutated = True
+                if dup.get("citations") is None and citations_val is not None:
+                    dup["citations"] = citations_val
+                    mutated = True
+            summary_rows.append(
+                {
+                    "source_id": sid,
+                    "status": "existing",
+                    "verification_status": str(dup.get("verification_status") or "unverified"),
+                    "access_tier": str(dup.get("access_tier") or "none"),
+                    "year": dup.get("year"),
+                    "citations": dup.get("citations"),
+                    "has_abstract": bool(dup.get("abstract_sha256") or str(dup.get("abstract") or "").strip()),
+                    "title": str(dup.get("title") or title),
+                    "doi": str(dup.get("doi") or doi),
+                    "venue": str(dup.get("venue") or ""),
+                    "url": str(dup.get("url") or ""),
+                    "providers": list(raw.get("providers") or ()),
+                }
+            )
+            continue
+
+        if not ingest_enabled:
+            summary_rows.append(
+                {
+                    "source_id": "",
+                    "status": "not_ingested",
+                    "verification_status": "unverified",
+                    "access_tier": "abstract_only" if abstract_text else "none",
+                    "year": year_val,
+                    "citations": citations_val,
+                    "has_abstract": bool(abstract_text),
+                    "title": title,
+                    "doi": doi,
+                    "venue": str(raw.get("venue") or ""),
+                    "url": str(raw.get("url") or ""),
+                    "providers": list(raw.get("providers") or ()),
+                }
+            )
+            continue
+
+        src = create_source_record(
+            durable,
+            title=title,
+            authors=str(raw.get("authors") or ""),
+            year=year_val,
+            venue=str(raw.get("venue") or ""),
+            doi=doi,
+            url=str(raw.get("url") or ""),
+            abstract=abstract_text,
+            citations=citations_val,
+            tags=rec_tags,
+            notes=str(raw.get("notes") or ""),
+        )
+        sid = str(src["id"])
+        durable.sources[sid] = src
+        if abstract_text:
+            abs_buf, _ = set_source_buffer_metadata(src, rt, kind="abstract", text=abstract_text)
+            written_blobs[abs_buf] = abstract_text
+            abstracts_added += 1
+        src["access_tier"] = compute_access_tier(src)
+        ingested_ids.append(sid)
+        mutated = True
+        summary_rows.append(
+            {
+                "source_id": sid,
+                "status": "new",
+                "verification_status": "unverified",
+                "access_tier": str(src.get("access_tier") or "none"),
+                "year": year_val,
+                "citations": citations_val,
+                "has_abstract": bool(abstract_text),
+                "title": title,
+                "doi": doi,
+                "venue": str(src.get("venue") or ""),
+                "url": str(src.get("url") or ""),
+                "providers": list(raw.get("providers") or ()),
+            }
+        )
+
+    return {
+        "mutated": mutated,
+        "is_error": False,
+        "result_text": (
+            f"Ingested {len(ingested_ids)} new unverified source(s) "
+            f"({abstracts_added} with abstracts), {len(existing_ids)} already in corpus."
+        ),
+        "written_blobs": written_blobs,
+        "removed_buffers": [],
+        "extra": {
+            "ingested_ids": ingested_ids,
+            "existing_ids": existing_ids,
+            "abstracts_added": abstracts_added,
+            "rows": summary_rows,
+            "search_meta": dict(payload.get("search_meta") or {}),
+            "warnings": list(payload.get("warnings") or ()),
+        },
+    }
+
+
+def apply_batch_tag_sources(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Atomically add non-substantive tag(s) to multiple sources without downgrading verification."""
+    del rt
+    source_ids = [str(s).strip() for s in (payload.get("source_ids") or ()) if str(s or "").strip()]
+    add_tags = normalize_tags(payload.get("add_tags"))
+    if not add_tags:
+        return {
+            "mutated": False,
+            "is_error": False,
+            "result_text": "No tags specified.",
+            "written_blobs": {},
+            "removed_buffers": [],
+            "extra": {"tagged_ids": []},
+        }
+
+    tagged_ids: list[str] = []
+    mutated = False
+    for sid in source_ids:
+        src = durable.sources.get(sid)
+        if not isinstance(src, dict):
+            continue
+        merged = normalize_tags([*(src.get("tags") or ()), *add_tags])
+        if merged != list(src.get("tags") or ()):
+            src["tags"] = merged
+            mutated = True
+        tagged_ids.append(sid)
+
+    return {
+        "mutated": mutated,
+        "is_error": False,
+        "result_text": f"Tagged {len(tagged_ids)} source(s) with {', '.join(add_tags)}.",
+        "written_blobs": {},
+        "removed_buffers": [],
+        "extra": {"tagged_ids": tagged_ids, "tags": add_tags},
     }
