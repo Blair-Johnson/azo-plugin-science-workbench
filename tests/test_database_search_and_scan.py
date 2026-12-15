@@ -1770,3 +1770,190 @@ def test_scan_abstracts_large_dry_run_surfaces_corpus_calibration_anchors(tmp_pa
     assert "known positive anchors ([src_01])" in out
     assert "known negative/excluded examples ([src_02])" in out
     assert "save_fields=False" in out
+
+
+def test_review_d8bab5b_self_overlap_rocchio_balance_doi_batch_and_arxiv_only() -> None:
+    from science_workbench_lib.databases import score_and_rerank_candidates
+
+    # 1. Self-matching verified paper MUST NOT count its own references as shared_refs or self-citation links!
+    pos = [
+        {"id": "src_01", "title": "Seed Paper", "abstract": "Agentic literature review harness.", "openalex_id": "W100"},
+    ]
+    cands = [
+        {"title": "Seed Paper", "abstract": "Agentic literature review harness.", "openalex_id": "W100", "referenced_works": ["W1", "W2", "W3", "W100"]},
+        {"title": "Unrelated Paper", "abstract": "Quantum optics lattice cooling.", "openalex_id": "W200", "referenced_works": ["W99"]},
+    ]
+    oa_calls: list[str] = []
+
+    def _oa(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        oa_calls.append(url)
+        return (
+            200,
+            json.dumps(
+                {
+                    "results": [
+                        {"id": "https://openalex.org/W100", "referenced_works": ["https://openalex.org/W1", "https://openalex.org/W2", "https://openalex.org/W3", "https://openalex.org/W100"]}
+                    ]
+                }
+            ).encode("utf-8"),
+            {},
+        )
+
+    scored, meta = score_and_rerank_candidates(
+        cands,
+        corpus_positives=pos,
+        sort="corpus",
+        fetch_citation_graph=True,
+        http_get=_oa,
+    )
+    seed_hit = next(c for c in scored if c["openalex_id"] == "W100")
+    assert "shared_refs" not in seed_hit
+    assert "corpus_links" not in seed_hit
+    assert meta["any_citation_signal"] is False
+
+    # 2. Rocchio balance: 15 diverse positives + 1 overlapping negative still yields positive corpus_affinity!
+    diverse_pos = [
+        {"id": f"src_{i}", "title": f"Topic {i}", "abstract": f"Scientific literature review benchmark topic_{i} alpha_{i} citation verification."}
+        for i in range(1, 16)
+    ]
+    one_neg = [{"id": "src_neg", "title": "Neg", "abstract": "Scientific literature review robotics grasping torque."}]
+    cand_test = [{"title": "Target", "abstract": "Citation verification benchmark for scientific literature review."}]
+    scored_r, meta_r = score_and_rerank_candidates(
+        cand_test,
+        corpus_positives=diverse_pos,
+        corpus_negatives=one_neg,
+        sort="corpus",
+        fetch_citation_graph=False,
+    )
+    assert meta_r["reranked"] is True
+    assert scored_r[0]["corpus_affinity"] > 0.1
+
+    # 3. OpenAlex DOI batch skips SICI DOIs containing ',' or '|' and deduplicates duplicate OpenAlex works across batches!
+    pos_sici = [
+        {"id": "src_a", "title": "A", "abstract": "x", "openalex_id": "W100"},
+        {"id": "src_b", "title": "B", "abstract": "x", "doi": "10.1002/(SICI)1097-0258(1999)18,1:1<1::AID>3.0.CO;2-X"},
+        {"id": "src_c", "title": "C", "abstract": "x", "doi": "10.48550/arXiv.2601.00001"},
+    ]
+    batch_urls: list[str] = []
+
+    def _oa_sici(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        batch_urls.append(url)
+        # Return W100 in BOTH wid and doi batches -> must NOT double-count W999!
+        return (
+            200,
+            json.dumps({"results": [{"id": "https://openalex.org/W100", "referenced_works": ["https://openalex.org/W999"]}]}).encode("utf-8"),
+            {},
+        )
+
+    scored_s, _ = score_and_rerank_candidates(
+        [{"title": "Cand", "abstract": "y", "openalex_id": "W999", "referenced_works": []}],
+        corpus_positives=pos_sici,
+        sort="relevance",
+        fetch_citation_graph=True,
+        http_get=_oa_sici,
+    )
+    assert all("SICI" not in u for u in batch_urls)
+    assert scored_s[0]["corpus_links"] == 1  # deduplicated (not 2)!
+
+    # 4. arXiv-only sort="corpus" makes ZERO OpenAlex HTTP calls, and 0-hit sort="corpus" emits no false empty-corpus warning!
+    arxiv_http_urls: list[str] = []
+
+    def _arxiv_only_http(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes, dict[str, str]]:
+        arxiv_http_urls.append(url)
+        return 200, b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>', {}
+
+    recs_empty, meta_empty = run_database_search(
+        queries=["nothing_here"],
+        sources=["arxiv"],
+        sort="corpus",
+        corpus_positives=pos,
+        http_get=_arxiv_only_http,
+        arxiv_delay_s=0.0,
+    )
+    assert recs_empty == []
+    assert not any("api.openalex.org" in u for u in arxiv_http_urls)
+    assert not any("no verified/pinned papers" in w for w in meta_empty["warnings"])
+
+
+def test_review_d8bab5b_duplicate_non_regression_calibration_pilot_and_reload_backend(tmp_path: Path) -> None:
+    from agent_utils.core.events import BeforeLLM
+    from agent_zoo.events import ReloadRequested
+    from science_workbench_lib.cas_ops import apply_batch_ingest_sources
+
+    sess, sim, _ = _build_test_session(tmp_path)
+    durable = workbench_state(sess.state)
+    rt = workbench_runtime(sess.state)
+
+    # 1. Duplicate re-ingestion must NOT regress monotonic counts or overwrite abstract affinity with no-abstract hit!
+    apply_batch_ingest_sources(
+        durable,
+        rt,
+        {
+            "candidates": [
+                {
+                    "title": "High Signal Paper",
+                    "doi": "10.1234/high",
+                    "abstract": "Rich abstract text.",
+                    "seed_overlap": 3,
+                    "corpus_links": 4,
+                    "shared_refs": 6,
+                    "corpus_affinity": 0.78,
+                }
+            ],
+            "ingest": True,
+        },
+    )
+    apply_batch_ingest_sources(
+        durable,
+        rt,
+        {
+            "candidates": [
+                {
+                    "title": "High Signal Paper",
+                    "doi": "10.1234/high",
+                    "abstract": "",  # Crossref hit without abstract!
+                    "seed_overlap": 1,
+                    "corpus_links": 1,
+                    "shared_refs": 2,
+                    "corpus_affinity": 0.08,
+                }
+            ],
+            "ingest": True,
+        },
+    )
+    f = durable.sources["src_01"]["fields"]
+    assert f["seed_overlap"] == 3
+    assert f["corpus_links"] == 4
+    assert f["shared_refs"] == 6
+    assert f["corpus_affinity"] == 0.78
+
+    # 2. Calibration pilot with 0 positive/negative anchors produces 8 candidates (not 2!) and mentions omitting scope filters.
+    sess2, sim2, _ = _build_test_session(tmp_path / "c2")
+    for i in range(1, 22):
+        _run_tool(
+            sim2,
+            "register_source",
+            {"title": f"Fresh {i}", "year": 2026, "abstract": f"Fresh abstract {i}.", "tags": ["batch1"]},
+            call_id=f"rf_{i}",
+        )
+    tp = _run_tool(sim2, "scan_abstracts", {"prompt": "Screen fresh", "tags": ["batch1"]}, call_id="pf_21")
+    assert not tp.error
+    m_ids = re.search(r"source_ids=(\[[^\]]+\])", tp.result or "")
+    assert m_ids is not None
+    pilot_list = json.loads(m_ids.group(1).replace("'", '"'))
+    assert len(pilot_list) == 8
+    assert "omitting scope filters" in (tp.result or "")
+
+    # 3. reload_backend schedules reload and ScienceDevReloadGate emits ReloadRequested + InterruptQueued on BeforeLLM!
+    tr = _run_tool(sim2, "reload_backend", {"note": "continue testing"}, call_id="dev_rel_1")
+    assert not tr.error
+    assert workbench_runtime(sess2.state).pending_dev_reload is True
+    # Trigger BeforeLLM -> ScienceDevReloadGate intercepts and initiates ReloadRequested (sets state.shutdown=True)!
+    sim2.inject(BeforeLLM())
+    sim2.run_until_idle()
+    assert workbench_runtime(sess2.state).pending_dev_reload is False
+    assert sess2.state.shutdown is True
+    saved_ints = list(getattr(sess2.state, "pending_interrupts", None) or ()) + list(
+        (getattr(sess2.state, "features", None) or {}).get("core.startup_interrupts") or ()
+    )
+    assert any("[Backend reloaded] continue testing" in str(m) for m in saved_ints)

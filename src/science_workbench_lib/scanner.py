@@ -59,7 +59,7 @@ from science_workbench_lib.corpus_driver import (
     CorpusCasSyncRequest,
     DatabaseSearchMutateRequest,
 )
-from science_workbench_lib.databases import _coerce_str_list, _safe_int
+from science_workbench_lib.databases import _coerce_str_list, _safe_int, classify_corpus_polarity
 from science_workbench_lib.panels import publish_active_panels
 from science_workbench_lib.query_expr import compile_where_expr, validate_field_prefix
 from science_workbench_lib.state import (
@@ -2766,54 +2766,73 @@ class ScanAbstracts(Tool):
         if buf_id:
             lines.append(f"- Full target paper list written to scratch buffer {buf_id} (inspect with view/grep to review or narrow scope).")
         if len(scannable_ids) >= 20:
-            pos_anchors: list[str] = []
-            neg_anchors: list[str] = []
-            _neg_tags = {"excluded", "screened_out", "irrelevant", "rejected"}
-            for cand_sid in sorted(
-                durable.sources.keys(),
-                key=lambda s: (
-                    0 if durable.sources[s].get("pinned") else 1,
-                    0 if durable.sources[s].get("verification_status") == "verified" else 1,
-                    _source_sort_key(s),
-                ),
-            ):
-                csrc = durable.sources.get(cand_sid)
-                if not isinstance(csrc, Mapping) or not _abstract_text_for_source(durable, rt, cand_sid):
-                    continue
-                ctags = {str(t).lower() for t in (csrc.get("tags") or ())}
-                cf = csrc.get("fields") if isinstance(csrc.get("fields"), Mapping) else {}
-                is_neg = bool(ctags & _neg_tags) or any(
-                    str(cf.get(k) or "").lower() in {"exclude", "drop"}
-                    for k in ("focus_area", "priority_tier", "idea_category", "category")
-                )
-                is_pos = (bool(csrc.get("pinned")) or csrc.get("verification_status") == "verified") and not is_neg
-                if is_pos and len(pos_anchors) < 5:
-                    pos_anchors.append(cand_sid)
-                elif is_neg and len(neg_anchors) < 3:
-                    neg_anchors.append(cand_sid)
-            sample_unverified = [s for s in scannable_ids if s not in pos_anchors and s not in neg_anchors][:3]
-            pilot_ids = [*pos_anchors[:4], *(neg_anchors[:2] or sample_unverified[:2]), *sample_unverified[:2]]
-            pilot_ids = list(dict.fromkeys(pilot_ids))[:8]
-            anchor_note_parts: list[str] = []
-            if pos_anchors:
-                anchor_note_parts.append(f"known positive anchors ({', '.join(f'[{s}]' for s in pos_anchors)})")
-            if neg_anchors:
-                anchor_note_parts.append(f"known negative/excluded examples ({', '.join(f'[{s}]' for s in neg_anchors)})")
-            elif sample_unverified:
-                anchor_note_parts.append(f"sample candidates ({', '.join(f'[{s}]' for s in sample_unverified)})")
-            anchor_summary = " + ".join(anchor_note_parts) if anchor_note_parts else "a small sample of ~6-10 papers"
-            pilot_arg = f"source_ids={pilot_ids!r}, save_fields=False" if pilot_ids else "limit=8, save_fields=False"
-            lines.append(
-                f"Calibration tip ({len(scannable_ids)} abstracts is a classifier deployment — Stage-1 false negatives are irreversible): "
-                f"before executing the full plan, consider testing your prompt and schema on {anchor_summary} "
-                f"via scan_abstracts(..., {pilot_arg}) to check whether known relevant papers pass and whether graded scores or "
-                "per-criterion exclusion flags separate borderline cases cleanly."
-            )
+            lines.append(self._build_calibration_tip(durable, rt, scannable_ids))
         lines.append(
             f"To execute this exact plan, call scan_abstracts(plan_id={plan_id!r}). "
             "Or adjust your filters (tags, exclude_tags, where, year_from, year_to, min_citations, query, limit, source_ids) to create a tighter plan."
         )
         _finish("\n".join(lines), error=False, plan_id=plan_id)
+
+    @staticmethod
+    def _build_calibration_tip(
+        durable: ScienceWorkbenchState,
+        rt: ScienceWorkbenchRuntime,
+        scannable_ids: Sequence[str],
+    ) -> str:
+        pos_anchors: list[str] = []
+        neg_anchors: list[str] = []
+        for cand_sid in sorted(
+            durable.sources.keys(),
+            key=lambda s: (
+                0 if durable.sources[s].get("pinned") else 1,
+                0 if durable.sources[s].get("verification_status") == "verified" else 1,
+                _source_sort_key(s),
+            ),
+        ):
+            if len(pos_anchors) >= 4 and len(neg_anchors) >= 2:
+                break
+            csrc = durable.sources.get(cand_sid)
+            if not isinstance(csrc, Mapping):
+                continue
+            pol = classify_corpus_polarity(csrc)
+            if pol == "neutral":
+                continue
+            if pol == "positive" and len(pos_anchors) < 4 and _abstract_text_for_source(durable, rt, cand_sid):
+                pos_anchors.append(cand_sid)
+            elif pol == "negative" and len(neg_anchors) < 2 and _abstract_text_for_source(durable, rt, cand_sid):
+                neg_anchors.append(cand_sid)
+
+        # Pick genuine neutral/unverified candidates from scannable_ids (never recycling verified/pinned anchors).
+        needed_samples = max(2, 8 - len(pos_anchors) - len(neg_anchors))
+        sample_candidates: list[str] = []
+        for sid in scannable_ids:
+            if sid in pos_anchors or sid in neg_anchors:
+                continue
+            csrc = durable.sources.get(sid)
+            if isinstance(csrc, Mapping) and classify_corpus_polarity(csrc) == "neutral":
+                sample_candidates.append(sid)
+                if len(sample_candidates) >= needed_samples:
+                    break
+        # Fallback if all scannable_ids are already positive/negative (e.g., re-scanning verified pool):
+        if not sample_candidates and not pos_anchors and not neg_anchors:
+            sample_candidates = list(scannable_ids[:8])
+
+        pilot_ids = list(dict.fromkeys([*pos_anchors, *neg_anchors, *sample_candidates]))[:8]
+        parts: list[str] = []
+        if pos_anchors:
+            parts.append(f"known positive anchors ({', '.join(f'[{s}]' for s in pos_anchors)})")
+        if neg_anchors:
+            parts.append(f"known negative/excluded examples ({', '.join(f'[{s}]' for s in neg_anchors)})")
+        if sample_candidates:
+            parts.append(f"sample candidates ({', '.join(f'[{s}]' for s in sample_candidates)})")
+        anchor_summary = " + ".join(parts) if parts else "a small sample of ~6-8 papers"
+        return (
+            f"Calibration tip ({len(scannable_ids)} abstracts is a classifier deployment — Stage-1 false negatives are irreversible): "
+            f"before executing the full plan, consider testing your prompt and schema on {anchor_summary} "
+            f"via scan_abstracts(prompt=..., schema=..., source_ids={pilot_ids!r}, save_fields=False) "
+            "(omitting scope filters like tags/exclude_tags/verification_status/where so anchors are not filtered out) "
+            "to verify that known relevant papers pass and whether graded scores or per-criterion exclusion flags separate borderline cases cleanly."
+        )
 
     def _start_execute_phase(
         self,

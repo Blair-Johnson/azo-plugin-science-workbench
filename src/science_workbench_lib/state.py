@@ -253,6 +253,8 @@ class ScienceWorkbenchRuntime:
     scan_llm_ops: dict[OpId, tuple[str, str]] = field(default_factory=dict)
     async_job_seq: int = 0
     background_status_active: bool = False
+    pending_dev_reload: bool = False
+    pending_dev_reload_note: str = ""
     parent_transcript_sha: str = ""
     parent_transcript_inflight_op: OpId | None = None
     parent_transcript_inflight_sha: str = ""

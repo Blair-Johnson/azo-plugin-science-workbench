@@ -46,6 +46,7 @@ from science_workbench_lib.databases import (
     HttpGetFn,
     _coerce_str_list,
     _safe_int,
+    classify_corpus_polarity,
     default_http_get,
     lookup_doi,
     run_database_search,
@@ -1020,11 +1021,11 @@ def _run_cas_mutate(
         seed_ids = _coerce_str_list(payload.get("snowball_from"))
         snowball_seeds: list[dict[str, Any]] = []
         missing_seeds: list[str] = []
-        corpus_positives: list[dict[str, Any]] = []
-        corpus_negatives: list[dict[str, Any]] = []
-        _neg_tags = {"excluded", "screened_out", "irrelevant", "rejected"}
+        pos_meta: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        neg_meta: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
         cdir_pre.mkdir(parents=True, exist_ok=True)
+        # Hold .corpus.lock ONLY to snapshot lightweight source metadata (no blob reads under lock!).
         with file_lock(cdir_pre / ".corpus.lock"):
             pre_manifest = _load_or_migrate_manifest_unlocked(
                 cdir_pre,
@@ -1045,43 +1046,53 @@ def _run_cas_mutate(
                 else:
                     missing_seeds.append(sid)
 
-            # Hydrate verified/pinned positive pool and excluded negative pool (including tracked abstract blobs!)
             for sid, raw_src in pre_sources.items():
                 if not isinstance(raw_src, dict):
                     continue
-                vstat = str(raw_src.get("verification_status") or "unverified")
-                is_pinned = bool(raw_src.get("pinned"))
-                src_tags = {str(t).lower() for t in (raw_src.get("tags") or ())}
-                fmap = raw_src.get("fields") if isinstance(raw_src.get("fields"), dict) else {}
-                is_neg = bool(src_tags & _neg_tags) or any(
-                    str(fmap.get(k) or "").lower() in {"exclude", "drop"}
-                    for k in ("focus_area", "priority_tier", "idea_category", "category")
-                )
-                is_pos = (vstat == "verified" or is_pinned) and not is_neg
-                if not is_pos and not is_neg:
+                pol = classify_corpus_polarity(raw_src)
+                if pol == "neutral":
                     continue
-                abs_text = str(raw_src.get("abstract") or "").strip()
-                if not abs_text:
-                    abs_rel = str(raw_src.get("abstract_blob_rel") or "").strip()
-                    if abs_rel:
-                        blob_path = cdir_pre / abs_rel
-                        try:
-                            if blob_path.is_file():
-                                abs_text = blob_path.read_text(encoding="utf-8").strip()
-                        except OSError:
-                            pass
+                has_abs_hint = bool(
+                    str(raw_src.get("abstract") or "").strip() or str(raw_src.get("abstract_blob_rel") or "").strip()
+                )
+                has_id_hint = bool(str(raw_src.get("doi") or "").strip() or "OpenAlex:" in str(raw_src.get("notes") or ""))
+                m_num = re.search(r"(\d+)$", str(sid))
+                snum = int(m_num.group(1)) if m_num else 10**9
                 entry = {
                     "id": sid,
                     "title": str(raw_src.get("title") or ""),
-                    "abstract": abs_text,
+                    "abstract": str(raw_src.get("abstract") or "").strip(),
+                    "abstract_blob_rel": str(raw_src.get("abstract_blob_rel") or "").strip(),
                     "findings": str(raw_src.get("findings") or ""),
                     "doi": str(raw_src.get("doi") or ""),
                     "notes": str(raw_src.get("notes") or ""),
                 }
-                if is_pos and len(corpus_positives) < 50:
-                    corpus_positives.append(entry)
-                elif is_neg and len(corpus_negatives) < 50:
-                    corpus_negatives.append(entry)
+                if pol == "positive":
+                    rank_key = (
+                        0 if raw_src.get("pinned") else 1,
+                        0 if has_abs_hint else 1,
+                        0 if has_id_hint else 1,
+                        snum,
+                        str(sid),
+                    )
+                    pos_meta.append((rank_key, entry))
+                else:
+                    rank_key = (0 if has_abs_hint else 1, snum, str(sid))
+                    neg_meta.append((rank_key, entry))
+
+        # Sort, cap to <=50 each, and hydrate immutable content-addressed blobs safely via _read_blob OUTSIDE lock.
+        pos_meta.sort(key=lambda kv: kv[0])
+        neg_meta.sort(key=lambda kv: kv[0])
+        corpus_positives: list[dict[str, Any]] = []
+        corpus_negatives: list[dict[str, Any]] = []
+        for target_list, src_pairs in ((corpus_positives, pos_meta[:50]), (corpus_negatives, neg_meta[:50])):
+            for _rk, entry in src_pairs:
+                abs_rel = entry.pop("abstract_blob_rel", "")
+                if not entry["abstract"] and abs_rel:
+                    blob_txt = _read_blob(cdir_pre, abs_rel)
+                    if blob_txt is not None:
+                        entry["abstract"] = blob_txt.strip()
+                target_list.append(entry)
 
         queries = _coerce_str_list(payload.get("queries"))
         if payload.get("query"):

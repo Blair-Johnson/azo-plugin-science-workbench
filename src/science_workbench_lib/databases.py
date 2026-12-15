@@ -1326,7 +1326,26 @@ _LEXICAL_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _WORD_RE = re.compile(r"[a-z0-9][a-z0-9_-]{1,}")
-_OA_NOTE_ID_RE = re.compile(r"\bOpenAlex:\s*(W\d+)\b", re.IGNORECASE)
+_OA_NOTE_ID_RE = re.compile(r"(?:^|\|\s*)OpenAlex:\s*(W\d+)\b", re.IGNORECASE)
+_NEGATIVE_CORPUS_TAGS: frozenset[str] = frozenset({"excluded", "screened_out", "irrelevant", "rejected"})
+_NEGATIVE_FIELD_KEYS: tuple[str, ...] = ("focus_area", "priority_tier", "idea_category", "category")
+_NEGATIVE_FIELD_VALUES: frozenset[str] = frozenset({"exclude", "drop"})
+
+
+def classify_corpus_polarity(src: Mapping[str, Any]) -> str:
+    """Classify a corpus source record as ``'positive'``, ``'negative'``, or ``'neutral'``."""
+    vstat = str(src.get("verification_status") or "unverified")
+    is_pinned = bool(src.get("pinned"))
+    src_tags = {str(t).lower() for t in (src.get("tags") or ())}
+    fmap = src.get("fields") if isinstance(src.get("fields"), Mapping) else {}
+    is_neg = bool(src_tags & _NEGATIVE_CORPUS_TAGS) or any(
+        str(fmap.get(k) or "").lower() in _NEGATIVE_FIELD_VALUES for k in _NEGATIVE_FIELD_KEYS
+    )
+    if is_neg:
+        return "negative"
+    if is_pinned or vstat == "verified":
+        return "positive"
+    return "neutral"
 
 
 def _stem_token(tok: str) -> str:
@@ -1361,25 +1380,28 @@ def _extract_weighted_doc_features(
     title: str = "",
     abstract: str = "",
     findings: str = "",
-) -> tuple[dict[str, float], int, bool]:
-    """Extract unigram + bigram term weights emphasizing abstracts (not title-only)."""
+) -> tuple[dict[str, float], dict[str, float], bool]:
+    """Extract separate unigram and bigram term weights emphasizing abstracts (not title-only).
+
+    Separating unigrams and bigrams prevents sparse bigrams from compressing unigram cosine similarity.
+    Returns ``(unigram_tf, bigram_tf, has_abstract_text)``.
+    """
     title_toks = _tokenize_field_text(title)
     abs_toks = _tokenize_field_text(abstract)
     find_toks = _tokenize_field_text(findings)
     has_abs = bool(abs_toks or find_toks)
 
-    weights: dict[str, float] = {}
+    uni: dict[str, float] = {}
+    bi: dict[str, float] = {}
     for toks, base_w in ((abs_toks, 1.0), (find_toks, 1.0), (title_toks, 1.2)):
         for t in toks:
-            weights[t] = weights.get(t, 0.0) + base_w
-        # Adjacent content-word bigrams sharpen technical phrase matching on short abstracts.
+            uni[t] = uni.get(t, 0.0) + base_w
         for a, b in zip(toks, toks[1:]):
             if a != b:
                 bg = f"{a}__{b}"
-                weights[bg] = weights.get(bg, 0.0) + (base_w * 1.4)
+                bi[bg] = bi.get(bg, 0.0) + base_w
 
-    doc_len = len(abs_toks) + len(find_toks) + len(title_toks)
-    return weights, max(1, doc_len), has_abs
+    return uni, bi, has_abs
 
 
 def _fetch_corpus_citation_graph(
@@ -1388,20 +1410,21 @@ def _fetch_corpus_citation_graph(
     contact_email: str = "",
     http_get: HttpGetFn = default_http_get,
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
-) -> tuple[set[str], Counter[str], set[str]]:
+) -> tuple[set[str], Counter[str], dict[str, set[str]], list[str]]:
     """Fetch OpenAlex work IDs and outgoing reference sets for verified/pinned corpus positives in <=2 batched calls."""
     pos_wids: set[str] = set()
     dois_to_lookup: list[str] = []
     wids_to_fetch: list[str] = []
     seen_dois: set[str] = set()
     seen_wids: set[str] = set()
+    warnings: list[str] = []
 
     for src in list(corpus_positives)[:50]:
         if not isinstance(src, Mapping):
             continue
         notes = str(src.get("notes") or "")
         m_oa = _OA_NOTE_ID_RE.search(notes)
-        wid = str(src.get("openalex_id") or (m_oa.group(1) if m_oa else "")).strip()
+        wid = str(src.get("openalex_id") or (m_oa.group(1) if m_oa else "")).strip().upper()
         if wid and _OPENALEX_WORK_ID_RE.match(wid):
             pos_wids.add(wid)
             if wid not in seen_wids:
@@ -1409,12 +1432,12 @@ def _fetch_corpus_citation_graph(
                 wids_to_fetch.append(wid)
             continue
         doi = normalize_doi(str(src.get("doi") or ""))
-        if doi and doi not in seen_dois:
+        if doi and doi not in seen_dois and not any(ch in doi for ch in (",", "|", " ", "\t", "\n")):
             seen_dois.add(doi)
             dois_to_lookup.append(doi)
 
     if not wids_to_fetch and not dois_to_lookup:
-        return pos_wids, Counter(), set()
+        return pos_wids, Counter(), {}, warnings
 
     headers = {"User-Agent": _user_agent(contact_email, env_var="OPENALEX_EMAIL")}
     api_key = str(os.environ.get("OPENALEX_API_KEY") or "").strip()
@@ -1422,19 +1445,24 @@ def _fetch_corpus_citation_graph(
         headers["Authorization"] = f"Bearer {api_key}"
 
     ref_to_pos_count: Counter[str] = Counter()
-    all_pos_refs: set[str] = set()
+    pos_refs_by_wid: dict[str, set[str]] = {}
+    consumed_wids: set[str] = set()
 
     def _consume_results(items: Sequence[Any]) -> None:
         for item in items:
             if not isinstance(item, Mapping):
                 continue
-            wid_item = str(item.get("id") or "").rsplit("/", 1)[-1].strip()
-            if wid_item and _OPENALEX_WORK_ID_RE.match(wid_item):
-                pos_wids.add(wid_item)
-            refs = _extract_valid_oa_refs(item.get("referenced_works"))
-            for r in set(refs):
+            wid_item = str(item.get("id") or "").rsplit("/", 1)[-1].strip().upper()
+            if not wid_item or not _OPENALEX_WORK_ID_RE.match(wid_item):
+                continue
+            pos_wids.add(wid_item)
+            if wid_item in consumed_wids:
+                continue
+            consumed_wids.add(wid_item)
+            refs = set(_extract_valid_oa_refs(item.get("referenced_works")))
+            pos_refs_by_wid[wid_item] = refs
+            for r in refs:
                 ref_to_pos_count[r] += 1
-                all_pos_refs.add(r)
 
     if wids_to_fetch:
         params = urllib.parse.urlencode(
@@ -1445,13 +1473,17 @@ def _fetch_corpus_citation_graph(
             }
         )
         st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, min(timeout, 12.0))
-        if not err and st == 200:
+        if err:
+            warnings.append(f"OpenAlex corpus citation lookup error: {err}")
+        elif st == 200:
             try:
                 data = json.loads(body.decode("utf-8"))
                 if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")):
                     _consume_results(data["results"])
             except Exception:
                 pass
+        elif st == 429:
+            warnings.append("OpenAlex corpus citation lookup hit HTTP 429; citation-overlap signals may be partial.")
 
     if dois_to_lookup:
         doi_filter = "|".join(f"https://doi.org/{d}" for d in dois_to_lookup[:50])
@@ -1463,15 +1495,90 @@ def _fetch_corpus_citation_graph(
             }
         )
         st, body, _, err = _safe_http_get(http_get, f"{OPENALEX_BASE}/works?{params}", headers, min(timeout, 12.0))
-        if not err and st == 200:
+        if err:
+            warnings.append(f"OpenAlex corpus DOI citation lookup error: {err}")
+        elif st == 200:
             try:
                 data = json.loads(body.decode("utf-8"))
                 if isinstance(data, Mapping) and _is_non_str_sequence(data.get("results")):
                     _consume_results(data["results"])
             except Exception:
                 pass
+        elif st == 429:
+            warnings.append("OpenAlex corpus DOI citation lookup hit HTTP 429; citation-overlap signals may be partial.")
 
-    return pos_wids, ref_to_pos_count, all_pos_refs
+    return pos_wids, ref_to_pos_count, pos_refs_by_wid, warnings
+
+
+def _build_rocchio_centroid(
+    pos_maps: Sequence[Mapping[str, float]],
+    neg_maps: Sequence[Mapping[str, float]],
+    all_maps: Sequence[Mapping[str, float]],
+    *,
+    beta: float = 0.35,
+) -> tuple[dict[str, float], Callable[[Mapping[str, float]], dict[str, float]]]:
+    """Build a unit-L2 Rocchio centroid from unit-normalized positive and negative mean vectors."""
+    n_docs = max(1, len(all_maps))
+    df: Counter[str] = Counter()
+    for wmap in all_maps:
+        for term in wmap:
+            df[term] += 1
+
+    def _vec(wmap: Mapping[str, float]) -> dict[str, float]:
+        vec: dict[str, float] = {}
+        norm_sq = 0.0
+        for term, raw_tf in wmap.items():
+            idf = math.log(1.0 + (n_docs + 1.0) / (df[term] + 1.0))
+            val = (1.0 + math.log(max(1.0, raw_tf))) * idf
+            vec[term] = val
+            norm_sq += val * val
+        if norm_sq <= 0.0:
+            return {}
+        inv_norm = 1.0 / math.sqrt(norm_sq)
+        return {t: v * inv_norm for t, v in vec.items()}
+
+    def _unit_mean(maps: Sequence[Mapping[str, float]]) -> dict[str, float]:
+        if not maps:
+            return {}
+        acc: dict[str, float] = {}
+        for m in maps:
+            v = _vec(m)
+            for t, w in v.items():
+                acc[t] = acc.get(t, 0.0) + w
+        n_sq = sum(w * w for w in acc.values())
+        if n_sq <= 0.0:
+            return {}
+        inv = 1.0 / math.sqrt(n_sq)
+        return {t: w * inv for t, w in acc.items()}
+
+    pos_unit = _unit_mean(pos_maps)
+    if not pos_unit:
+        return {}, _vec
+    neg_unit = _unit_mean(neg_maps)
+    centroid: dict[str, float] = {}
+    for t, w in pos_unit.items():
+        adj = w - beta * neg_unit.get(t, 0.0)
+        if adj > 0.0:
+            centroid[t] = adj
+    c_sq = sum(w * w for w in centroid.values())
+    if c_sq <= 0.0:
+        return {}, _vec
+    inv_c = 1.0 / math.sqrt(c_sq)
+    return {t: w * inv_c for t, w in centroid.items()}, _vec
+
+
+def _competition_ranks(ordered_indices: Sequence[int], key_fn: Callable[[int], Any]) -> dict[int, int]:
+    """Assign standard competition ranks (1, 1, 3, ...) so tied scores share the exact same RRF rank."""
+    ranks: dict[int, int] = {}
+    prev_key: Any = object()
+    cur_rank = 1
+    for pos, idx in enumerate(ordered_indices, 1):
+        k = key_fn(idx)
+        if pos == 1 or k != prev_key:
+            cur_rank = pos
+            prev_key = k
+        ranks[idx] = cur_rank
+    return ranks
 
 
 def score_and_rerank_candidates(
@@ -1481,6 +1588,7 @@ def score_and_rerank_candidates(
     corpus_negatives: Sequence[Mapping[str, Any]] = (),
     sort: str = "relevance",
     has_snowball: bool = False,
+    has_queries: bool = True,
     fetch_citation_graph: bool = False,
     contact_email: str = "",
     http_get: HttpGetFn = default_http_get,
@@ -1488,7 +1596,12 @@ def score_and_rerank_candidates(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute deterministic citation-graph overlap and abstract-rich lexical corpus affinity on candidates."""
     if not candidates:
-        return candidates, {"reranked": False, "positive_pool": len(corpus_positives), "negative_pool": len(corpus_negatives)}
+        return candidates, {
+            "reranked": False,
+            "positive_pool": len(corpus_positives),
+            "negative_pool": len(corpus_negatives),
+            "warnings": [],
+        }
 
     pos_list = [p for p in corpus_positives if isinstance(p, Mapping)]
     neg_list = [n for n in corpus_negatives if isinstance(n, Mapping)]
@@ -1502,9 +1615,10 @@ def score_and_rerank_candidates(
 
     pos_wids: set[str] = set()
     ref_to_pos_count: Counter[str] = Counter()
-    pos_refs_union: set[str] = set()
+    pos_refs_by_wid: dict[str, set[str]] = {}
+    cit_warnings: list[str] = []
     if fetch_citation_graph and pos_list:
-        pos_wids, ref_to_pos_count, pos_refs_union = _fetch_corpus_citation_graph(
+        pos_wids, ref_to_pos_count, pos_refs_by_wid, cit_warnings = _fetch_corpus_citation_graph(
             pos_list,
             contact_email=contact_email,
             http_get=http_get,
@@ -1513,12 +1627,22 @@ def score_and_rerank_candidates(
 
     any_citation_signal = False
     for rec in candidates:
-        oa_id = str(rec.get("openalex_id") or "").strip()
+        oa_id = str(rec.get("openalex_id") or "").strip().upper()
         cand_refs = set(rec.get("referenced_works") or ())
-        direct_citing_pos = int(ref_to_pos_count.get(oa_id, 0)) if oa_id else 0
-        direct_cited_pos = len(cand_refs & pos_wids) if (cand_refs and pos_wids) else 0
+        own_refs = pos_refs_by_wid.get(oa_id, set()) if oa_id else set()
+        other_pos_wids = (pos_wids - {oa_id}) if oa_id else pos_wids
+        direct_citing_pos = (
+            max(0, int(ref_to_pos_count.get(oa_id, 0)) - (1 if oa_id in own_refs else 0))
+            if oa_id
+            else 0
+        )
+        direct_cited_pos = len((cand_refs - {oa_id}) & other_pos_wids) if (cand_refs and other_pos_wids) else 0
         corpus_links = direct_citing_pos + direct_cited_pos
-        shared_refs = len(cand_refs & pos_refs_union) if (cand_refs and pos_refs_union) else 0
+        shared_refs = (
+            sum(1 for r in cand_refs if int(ref_to_pos_count.get(r, 0)) > (1 if r in own_refs else 0))
+            if (cand_refs and ref_to_pos_count)
+            else 0
+        )
         if corpus_links > 0:
             rec["corpus_links"] = corpus_links
         if shared_refs > 0:
@@ -1544,8 +1668,8 @@ def score_and_rerank_candidates(
     ]
     neg_feats = [f for f in neg_feats if f[0]]
 
-    has_lexical_model = bool(pos_feats)
-    if has_lexical_model:
+    has_lexical_model = False
+    if pos_feats:
         cand_feats = [
             _extract_weighted_doc_features(
                 title=str(c.get("title") or ""),
@@ -1553,87 +1677,64 @@ def score_and_rerank_candidates(
             )
             for c in candidates
         ]
-        all_docs = [*pos_feats, *neg_feats, *cand_feats]
-        n_docs = len(all_docs)
-        avg_len = sum(d[1] for d in all_docs) / max(1, n_docs)
-        df: Counter[str] = Counter()
-        for wmap, _dlen, _ha in all_docs:
-            for term in wmap:
-                df[term] += 1
-
-        def _vectorize(wmap: Mapping[str, float], doc_len: int) -> dict[str, float]:
-            len_norm = 1.0 / (0.5 + 0.5 * (doc_len / max(1.0, avg_len)))
-            vec: dict[str, float] = {}
-            norm_sq = 0.0
-            for term, raw_tf in wmap.items():
-                idf = math.log(1.0 + (n_docs + 1.0) / (df[term] + 1.0))
-                val = (1.0 + math.log(max(1.0, raw_tf))) * len_norm * idf
-                vec[term] = val
-                norm_sq += val * val
-            if norm_sq <= 0.0:
-                return {}
-            inv_norm = 1.0 / math.sqrt(norm_sq)
-            return {t: v * inv_norm for t, v in vec.items()}
-
-        pos_vecs = [_vectorize(w, dl) for w, dl, _ha in pos_feats]
-        neg_vecs = [_vectorize(w, dl) for w, dl, _ha in neg_feats]
-
-        centroid: dict[str, float] = {}
-        inv_pos = 1.0 / max(1, len(pos_vecs))
-        for pv in pos_vecs:
-            for t, v in pv.items():
-                centroid[t] = centroid.get(t, 0.0) + v * inv_pos
-        if neg_vecs:
-            neg_weight = 0.35 / len(neg_vecs)
-            for nv in neg_vecs:
-                for t, v in nv.items():
-                    if t in centroid:
-                        centroid[t] = max(0.0, centroid[t] - v * neg_weight)
-        c_norm_sq = sum(v * v for v in centroid.values() if v > 0.0)
-        if c_norm_sq > 0.0:
-            inv_cn = 1.0 / math.sqrt(c_norm_sq)
-            centroid = {t: v * inv_cn for t, v in centroid.items() if v > 0.0}
-        else:
-            centroid = {}
-
-        if centroid:
-            for rec, (cw, cdl, c_has_abs) in zip(candidates, cand_feats):
-                cvec = _vectorize(cw, cdl)
-                dot = sum(v * centroid.get(t, 0.0) for t, v in cvec.items())
+        all_uni = [f[0] for f in pos_feats] + [f[0] for f in neg_feats] + [f[0] for f in cand_feats]
+        all_bi = [f[1] for f in pos_feats] + [f[1] for f in neg_feats] + [f[1] for f in cand_feats]
+        uni_centroid, uni_vec_fn = _build_rocchio_centroid(
+            [f[0] for f in pos_feats], [f[0] for f in neg_feats], all_uni
+        )
+        bi_centroid, bi_vec_fn = _build_rocchio_centroid(
+            [f[1] for f in pos_feats], [f[1] for f in neg_feats], all_bi
+        )
+        has_lexical_model = bool(uni_centroid or bi_centroid)
+        if has_lexical_model:
+            for rec, (c_uni, c_bi, c_has_abs) in zip(candidates, cand_feats):
+                u_dot = sum(v * uni_centroid.get(t, 0.0) for t, v in uni_vec_fn(c_uni).items()) if uni_centroid else 0.0
+                b_dot = sum(v * bi_centroid.get(t, 0.0) for t, v in bi_vec_fn(c_bi).items()) if bi_centroid else 0.0
+                if uni_centroid and bi_centroid:
+                    score = 0.70 * u_dot + 0.30 * b_dot
+                elif uni_centroid:
+                    score = u_dot
+                else:
+                    score = b_dot
                 if not c_has_abs:
-                    dot *= 0.75
-                rec["corpus_affinity"] = round(max(0.0, min(1.0, dot)), 3)
+                    score *= 0.75
+                rec["corpus_affinity"] = round(max(0.0, min(1.0, score)), 3)
 
     reranked = False
     clean_sort = str(sort or "relevance").strip().lower()
-    if clean_sort == "corpus" and (has_lexical_model or any_citation_signal):
+    use_rrf = (
+        (clean_sort == "corpus" and (has_lexical_model or any_citation_signal))
+        or (has_snowball and has_queries and clean_sort == "relevance" and (has_lexical_model or any_citation_signal))
+    )
+    if use_rrf:
         n = len(candidates)
         idx_list = list(range(n))
         rrf_scores: dict[int, float] = {i: 0.45 / (60.0 + i + 1.0) for i in idx_list}
 
         if any_citation_signal:
-            cit_ranked = sorted(
-                idx_list,
-                key=lambda i: (
-                    -int(candidates[i].get("seed_overlap") or 0),
-                    -int(candidates[i].get("corpus_links") or 0),
-                    -int(candidates[i].get("shared_refs") or 0),
-                    i,
-                ),
+            cit_key = lambda i: (
+                -int(candidates[i].get("seed_overlap") or 0),
+                -int(candidates[i].get("corpus_links") or 0),
+                -int(candidates[i].get("shared_refs") or 0),
             )
-            for rank, idx in enumerate(cit_ranked, 1):
+            cit_ordered = sorted(idx_list, key=lambda i: (*cit_key(i), i))
+            cit_ranks = _competition_ranks(cit_ordered, cit_key)
+            for idx in idx_list:
                 c = candidates[idx]
-                if (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0 or (c.get("shared_refs") or 0) > 0:
-                    rrf_scores[idx] += 1.35 / (60.0 + rank)
+                strong_cit = (c.get("seed_overlap") or 0) > 0 or (c.get("corpus_links") or 0) > 0 or (c.get("shared_refs") or 0) >= 2
+                weak_cit = (c.get("shared_refs") or 0) == 1
+                if strong_cit:
+                    rrf_scores[idx] += 1.35 / (60.0 + cit_ranks[idx])
+                elif weak_cit:
+                    rrf_scores[idx] += 0.35 / (60.0 + cit_ranks[idx])
 
         if has_lexical_model:
-            lex_ranked = sorted(
-                idx_list,
-                key=lambda i: (-float(candidates[i].get("corpus_affinity") or 0.0), i),
-            )
-            for rank, idx in enumerate(lex_ranked, 1):
+            lex_key = lambda i: -float(candidates[i].get("corpus_affinity") or 0.0)
+            lex_ordered = sorted(idx_list, key=lambda i: (lex_key(i), i))
+            lex_ranks = _competition_ranks(lex_ordered, lex_key)
+            for idx in idx_list:
                 if float(candidates[idx].get("corpus_affinity") or 0.0) > 0.0:
-                    rrf_scores[idx] += 1.0 / (60.0 + rank)
+                    rrf_scores[idx] += 1.0 / (60.0 + lex_ranks[idx])
 
         order = sorted(
             idx_list,
@@ -1647,7 +1748,7 @@ def score_and_rerank_candidates(
         )
         candidates = [candidates[i] for i in order]
         reranked = True
-    elif has_snowball and clean_sort == "relevance":
+    elif has_snowball and not has_queries and clean_sort == "relevance":
         candidates = sorted(
             candidates,
             key=lambda rec: (
@@ -1667,6 +1768,7 @@ def score_and_rerank_candidates(
         "negative_pool": len(neg_feats),
         "positive_citation_nodes": len(pos_wids),
         "any_citation_signal": any_citation_signal,
+        "warnings": cit_warnings,
     }
 
 
@@ -1780,8 +1882,8 @@ def run_database_search(
         warnings.extend(sb_meta.get("warnings") or ())
 
     merged = dedupe_and_merge_candidates(raw_hits)
-    fetch_cit_graph = bool(corpus_positives) and (
-        "openalex" in clean_sources or bool(seeds_list) or clean_sort == "corpus"
+    fetch_cit_graph = bool(corpus_positives) and any(
+        c.get("openalex_id") or c.get("referenced_works") for c in merged
     )
     merged, corpus_rank_meta = score_and_rerank_candidates(
         merged,
@@ -1789,12 +1891,14 @@ def run_database_search(
         corpus_negatives=corpus_negatives,
         sort=clean_sort,
         has_snowball=bool(seeds_list),
+        has_queries=bool(clean_queries),
         fetch_citation_graph=fetch_cit_graph,
         contact_email=contact_email,
         http_get=http_get,
         timeout=timeout,
     )
-    if clean_sort == "corpus" and not corpus_rank_meta.get("reranked"):
+    warnings.extend(corpus_rank_meta.pop("warnings", ()))
+    if merged and clean_sort == "corpus" and not corpus_rank_meta.get("reranked"):
         warnings.append(
             "sort='corpus' requested, but no verified/pinned papers with abstracts or citation links exist in the corpus yet; "
             "keeping provider relevance order."
@@ -1812,6 +1916,7 @@ def run_database_search(
 __all__ = [
     "DEFAULT_HTTP_TIMEOUT_S",
     "HttpGetFn",
+    "classify_corpus_polarity",
     "dedupe_and_merge_candidates",
     "default_http_get",
     "extract_arxiv_id",

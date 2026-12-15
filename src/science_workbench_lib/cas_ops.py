@@ -15,6 +15,7 @@ import re
 from typing import Any
 
 from science_workbench_lib.databases import (
+    classify_corpus_polarity,
     extract_arxiv_id,
     normalize_doi,
     titles_match_conservatively,
@@ -1921,11 +1922,13 @@ def apply_batch_ingest_sources(
         retrieval_fields: dict[str, Any] = {}
         for rk in ("seed_overlap", "corpus_links", "shared_refs", "corpus_affinity"):
             rv = raw.get(rk)
-            if rv is not None:
-                if rk == "corpus_affinity":
-                    retrieval_fields[rk] = rv
-                elif isinstance(rv, int) and not isinstance(rv, bool) and rv > 0:
-                    retrieval_fields[rk] = rv
+            if rv is None or isinstance(rv, bool):
+                continue
+            if rk == "corpus_affinity":
+                if isinstance(rv, (int, float)) and rv == rv and abs(float(rv)) != float("inf"):
+                    retrieval_fields[rk] = round(float(rv), 3)
+            elif isinstance(rv, int) and rv > 0:
+                retrieval_fields[rk] = rv
 
         dup = _find_duplicate_source_conservative(
             durable, title=title, doi=doi, arxiv_id=arxiv_id
@@ -1943,8 +1946,22 @@ def apply_batch_ingest_sources(
                 if dup.get("citations") is None and citations_val is not None:
                     dup["citations"] = citations_val
                     mutated = True
-                if retrieval_fields and merge_source_fields(dup, retrieval_fields):
-                    mutated = True
+                # Avoid polluting positive-pool verified/pinned sources with self-retrieval noise,
+                # and merge counts monotonically (max) without letting no-abstract hits overwrite affinity.
+                if retrieval_fields and classify_corpus_polarity(dup) != "positive":
+                    existing_f = dup.get("fields") if isinstance(dup.get("fields"), Mapping) else {}
+                    safe_updates: dict[str, Any] = {}
+                    for rk in ("seed_overlap", "corpus_links", "shared_refs"):
+                        if rk in retrieval_fields:
+                            prev = existing_f.get(rk)
+                            prev_int = prev if isinstance(prev, int) and not isinstance(prev, bool) else 0
+                            if retrieval_fields[rk] > prev_int:
+                                safe_updates[rk] = retrieval_fields[rk]
+                    if "corpus_affinity" in retrieval_fields:
+                        if abstract_text or "corpus_affinity" not in existing_f:
+                            safe_updates["corpus_affinity"] = retrieval_fields["corpus_affinity"]
+                    if safe_updates and merge_source_fields(dup, safe_updates):
+                        mutated = True
             summary_rows.append(
                 {
                     "source_id": sid,
