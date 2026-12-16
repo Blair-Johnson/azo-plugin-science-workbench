@@ -173,7 +173,11 @@ def _source_detail_node(
     if src.get("citations") is not None:
         meta_parts.append(f"{cites} cites")
     meta_parts.append(vstatus)
-    meta_parts.append(access)
+    access_display = {
+        "full_text": "full text",
+        "abstract_only": "abstract only",
+    }.get(access, access)
+    meta_parts.append(access_display)
     if src.get("pinned"):
         meta_parts.append("★")
 
@@ -200,68 +204,12 @@ def _source_detail_node(
         divider=True,
     )
 
+    # Human-first section order:
+    # 1. Reading & synthesis content (URL, Abstract, Key Findings, Spans, Linked Notes, Notes)
+    # 2. Audit & internal plumbing below a divider (Verification Provenance, Reader Runs, Tracked Buffers, BibTeX)
     lines: list[str] = []
     if src.get("url"):
         lines.append(f"**URL:** [{src['url']}]({src['url']})")
-    if src.get("local_path") and not is_ephemeral_temp_path(str(src["local_path"])):
-        lines.append(f"**Local file:** `{src['local_path']}`")
-
-    # Tracked readonly buffers summary
-    buf_lines: list[str] = []
-    if src.get("fulltext_sha256"):
-        fmt = f" ({src['source_format']})" if src.get("source_format") else ""
-        buf_lines.append(
-            f"- **Full text:** `{ref_fulltext_buffer_id(sid)}`{fmt} — "
-            f"{int(src.get('fulltext_chars') or 0):,} chars, {int(src.get('fulltext_lines') or 0):,} lines"
-        )
-    if src.get("abstract_sha256") or src.get("abstract"):
-        buf_lines.append(
-            f"- **Abstract:** `{ref_abstract_buffer_id(sid)}` — "
-            f"{int(src.get('abstract_chars') or len(str(src.get('abstract') or ''))):,} chars"
-        )
-    if buf_lines:
-        if lines:
-            lines.append("")
-        lines.append("### Tracked Text Buffers")
-        lines.extend(buf_lines)
-
-    if src.get("verification_summary") or src.get("verification_sources") or src.get("verification_log"):
-        if lines:
-            lines.append("")
-        lines.append("### Verification Provenance")
-        if src.get("verification_summary"):
-            lines.append(str(src["verification_summary"]))
-        vsources = src.get("verification_sources") or []
-        if vsources:
-            lines.append(
-                "**Independent sources checked:** "
-                + ", ".join(f"[{u}]({u})" if str(u).startswith("http") else f"`{u}`" for u in vsources)
-            )
-        vlog = src.get("verification_log") or []
-        if vlog:
-            for entry in reversed(vlog):
-                ts = str(entry.get("timestamp") or "")
-                actor = str(entry.get("actor") or "")
-                st = str(entry.get("status") or "")
-                reason = str(entry.get("reason") or "")
-                lines.append(f"- `{ts}` · `{st}` ({actor})" + (f": {reason}" if reason else ""))
-
-    rlog = src.get("reader_log") or []
-    if rlog:
-        if lines:
-            lines.append("")
-        lines.append(f"### Reader Runs ({len(rlog)})")
-        for entry in reversed(rlog):
-            ts = str(entry.get("timestamp") or "")
-            st = str(entry.get("status") or "")
-            jid = str(entry.get("job_id") or "")
-            buf_id = str(entry.get("buffer_id") or "")
-            summary = str(entry.get("summary") or entry.get("error") or "")
-            parts = [f"`{ts}`" if ts else "", f"`{st}`" if st else "", f"`{jid}`" if jid else ""]
-            head = " · ".join(p for p in parts if p)
-            if buf_id:
-                head += f" · buffer `{buf_id}`"
-            lines.append(f"- {head}" + (f": {summary}" if summary else ""))
 
     if src.get("abstract"):
         if lines:
@@ -271,17 +219,11 @@ def _source_detail_node(
         if lines:
             lines.append("")
         lines.extend(["### Key Findings", _link_citations(durable, str(src["findings"]))])
-    if src.get("notes"):
+
+    if spans:
         if lines:
             lines.append("")
-        lines.extend(["### Notes", _link_citations(durable, str(src["notes"]))])
-
-    if lines:
-        lines.append("")
-    lines.append(f"### Attributed Claims & Spans ({len(spans)})")
-    if not spans:
-        lines.append("*No spans attributed to this source yet.*")
-    else:
+        lines.append(f"### Attributed Claims & Spans ({len(spans)})")
         for sp in spans:
             sp_id = str(sp["id"])
             sp_status = str(sp.get("verification_status") or "unverified")
@@ -295,12 +237,84 @@ def _source_detail_node(
                     lines.append(quote_lines)
 
     if notes:
-        lines.extend(["", f"### Linked Notes ({len(notes)})"])
+        if lines:
+            lines.append("")
+        lines.append(f"### Linked Notes ({len(notes)})")
         for nt in notes:
             lines.append(f"- {note_link(str(nt['id']))} — {nt.get('title', '')}")
 
+    if src.get("notes"):
+        if lines:
+            lines.append("")
+        lines.extend(["### Notes", _link_citations(durable, str(src["notes"]))])
+
+    # Audit, verification provenance, reader history, and tracked buffers at the bottom
+    audit_lines: list[str] = []
+    if src.get("verification_summary") or src.get("verification_sources") or src.get("verification_log"):
+        audit_lines.append("### Verification Provenance")
+        if src.get("verification_summary"):
+            audit_lines.append(str(src["verification_summary"]))
+        vsources = src.get("verification_sources") or []
+        if vsources:
+            audit_lines.append(
+                "**Independent sources checked:** "
+                + ", ".join(f"[{u}]({u})" if str(u).startswith("http") else f"`{u}`" for u in vsources)
+            )
+        vlog = src.get("verification_log") or []
+        if vlog:
+            for entry in reversed(vlog):
+                ts = str(entry.get("timestamp") or "")
+                actor = str(entry.get("actor") or "")
+                st = str(entry.get("status") or "")
+                reason = str(entry.get("reason") or "")
+                audit_lines.append(f"- `{ts}` · `{st}` ({actor})" + (f": {reason}" if reason else ""))
+
+    rlog = src.get("reader_log") or []
+    if rlog:
+        if audit_lines:
+            audit_lines.append("")
+        audit_lines.append(f"### Reader Runs ({len(rlog)})")
+        for entry in reversed(rlog):
+            ts = str(entry.get("timestamp") or "")
+            st = str(entry.get("status") or "")
+            jid = str(entry.get("job_id") or "")
+            buf_id = str(entry.get("buffer_id") or "")
+            summary = str(entry.get("summary") or entry.get("error") or "")
+            parts = [f"`{ts}`" if ts else "", f"`{st}`" if st else "", f"`{jid}`" if jid else ""]
+            head = " · ".join(p for p in parts if p)
+            if buf_id:
+                head += f" · buffer `{buf_id}`"
+            audit_lines.append(f"- {head}" + (f": {summary}" if summary else ""))
+
+    buf_lines: list[str] = []
+    if src.get("fulltext_sha256"):
+        fmt = f" ({src['source_format']})" if src.get("source_format") else ""
+        buf_lines.append(
+            f"- **Full text:** `{ref_fulltext_buffer_id(sid)}`{fmt} — "
+            f"{int(src.get('fulltext_chars') or 0):,} chars, {int(src.get('fulltext_lines') or 0):,} lines"
+        )
+    if src.get("abstract_sha256") or src.get("abstract"):
+        buf_lines.append(
+            f"- **Abstract:** `{ref_abstract_buffer_id(sid)}` — "
+            f"{int(src.get('abstract_chars') or len(str(src.get('abstract') or ''))):,} chars"
+        )
+    if src.get("local_path") and not is_ephemeral_temp_path(str(src["local_path"])):
+        buf_lines.append(f"- **Local file:** `{src['local_path']}`")
+    if buf_lines:
+        if audit_lines:
+            audit_lines.append("")
+        audit_lines.append("### Tracked Text Buffers")
+        audit_lines.extend(buf_lines)
+
     if detailed:
-        lines.extend(["", "### BibTeX", "```bibtex", format_bibtex_entry(src), "```"])
+        if audit_lines:
+            audit_lines.append("")
+        audit_lines.extend(["### BibTeX", "```bibtex", format_bibtex_entry(src), "```"])
+
+    if audit_lines:
+        if lines:
+            lines.extend(["", "---", ""])
+        lines.extend(audit_lines)
 
     row_actions: tuple[ActionBarItem, ...] = (
         ActionBarItem(
@@ -386,10 +400,15 @@ def _claim_detail_node(
         quote_block = "\n".join(f"> {ln}" for ln in str(sp.get("quote") or "").splitlines())
         lines.append(quote_block or "> *(empty)*")
 
+    if sp.get("verifier_notes"):
+        lines.extend(["", "### Verifier Notes", _link_citations(durable, str(sp["verifier_notes"]))])
+
     if mode == "regex_buffer":
         tbuf = str(sp.get("target_buffer") or "fulltext")
         lines.extend(
             [
+                "",
+                "---",
                 "",
                 "### Regex Anchor Provenance",
                 f"- **Buffer:** `{ref_fulltext_buffer_id(sid) if tbuf == 'fulltext' else ref_abstract_buffer_id(sid)}`",
@@ -405,15 +424,14 @@ def _claim_detail_node(
         lines.extend(
             [
                 "",
+                "---",
+                "",
                 "### File Provenance",
                 f"- **Path:** `{sp.get('file_path')}`",
                 f"- **Lines:** `L{sp.get('line_start')}-L{sp.get('line_end')}`",
                 f"- **Readonly Buffer:** `{span_buffer_id(sp_id)}`",
             ]
         )
-
-    if sp.get("verifier_notes"):
-        lines.extend(["", "### Verifier Notes", _link_citations(durable, str(sp["verifier_notes"]))])
 
     action_items: list[ActionBarItem] = [
         ActionBarItem(

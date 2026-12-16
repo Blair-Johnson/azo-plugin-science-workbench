@@ -3353,3 +3353,70 @@ def test_pass7_review_regressions_crlf_formfeed_validation_citations_and_extract
     finally:
         drv.close()
         fs_drv.close()
+
+
+def test_source_and_span_detail_cards_prioritize_reading_content_over_audit_plumbing() -> None:
+    """Source detail cards must place Abstract/Findings/Spans/Notes above Verification Provenance,
+    Reader Runs, and Tracked Text Buffers; span cards must place Verbatim Span & Verifier Notes above Regex Provenance."""
+    from science_workbench_lib.panels import _claim_detail_node, _source_detail_node
+    from science_workbench_lib.state import ScienceWorkbenchState
+
+    durable = ScienceWorkbenchState()
+    src = {
+        "id": "src_01",
+        "title": "Human-First Card Layout Paper",
+        "authors": "Alice Smith, Bob Jones",
+        "year": 2026,
+        "venue": "ACL 2026",
+        "citations": 42,
+        "verification_status": "verified",
+        "access_tier": "full_text",
+        "url": "https://example.org/paper",
+        "abstract": "This abstract explains the core contribution clearly.",
+        "findings": "Main empirical finding here.",
+        "notes": "Researcher takeaway.",
+        "fulltext_sha256": "abc123",
+        "fulltext_chars": 50000,
+        "fulltext_lines": 800,
+        "verification_summary": "Cross-checked across OpenAlex and Crossref.",
+        "verification_sources": ["https://openalex.org/W1"],
+        "verification_log": [{"timestamp": "2026-12-16", "actor": "science-verifier", "status": "verified", "reason": "ok"}],
+        "reader_log": [{"timestamp": "2026-12-16", "status": "completed", "job_id": "sciask_1", "buffer_id": "buf_1", "summary": "Read."}],
+    }
+    sp = {
+        "id": "span_01",
+        "source_id": "src_01",
+        "claim": "Core quantitative claim.",
+        "quote": "Verbatim paragraph proving the claim in full.",
+        "location": "Section 3",
+        "mode": "regex_buffer",
+        "target_buffer": "fulltext",
+        "start_regex": "Verbatim",
+        "end_regex": "full\\.",
+        "line_start": 10,
+        "line_end": 12,
+        "verification_status": "supported",
+        "verifier_notes": "Confirmed directly against Table 1.",
+    }
+    nt = {"id": "note_01", "title": "Cross-Paper Note", "body": "Links [src_01].", "source_ids": ["src_01"]}
+    durable.sources["src_01"] = src
+    durable.spans["span_01"] = sp
+    durable.notes["note_01"] = nt
+
+    src_card = _source_detail_node(durable, src, detailed=True)
+    md = src_card.children[1].content
+    assert "full text" in (src_card.children[0].meta or "")
+    pos_abs = md.index("### Abstract")
+    pos_find = md.index("### Key Findings")
+    pos_spans = md.index("### Attributed Claims & Spans")
+    pos_lnotes = md.index("### Linked Notes")
+    pos_notes = md.index("### Notes")
+    pos_prov = md.index("### Verification Provenance")
+    pos_runs = md.index("### Reader Runs")
+    pos_bufs = md.index("### Tracked Text Buffers")
+    pos_bib = md.index("### BibTeX")
+    assert pos_abs < pos_find < pos_spans < pos_lnotes < pos_notes < pos_prov < pos_runs < pos_bufs < pos_bib
+
+    sp_card = _claim_detail_node(durable, sp, detailed=True)
+    sp_md = sp_card.children[1].content
+    assert sp_md.index("### Verbatim Span") < sp_md.index("### Verifier Notes") < sp_md.index("### Regex Anchor Provenance")
