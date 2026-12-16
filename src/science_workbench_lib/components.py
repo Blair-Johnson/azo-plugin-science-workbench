@@ -309,7 +309,7 @@ class ScienceSetup:
             if not rt.is_rlm_bridge:
                 publish_active_panels(state)
             emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
-        if not isinstance(event, (RunToolCall, ToolBatchCompleted)) and not rt.is_rlm_bridge:
+        if not isinstance(event, RunToolCall) and not rt.is_rlm_bridge:
             submit_parent_transcript_mirror(state)
         if isinstance(event, TurnSettled) and not rt.is_rlm_bridge:
             _submit_bg_cas_sync(state)

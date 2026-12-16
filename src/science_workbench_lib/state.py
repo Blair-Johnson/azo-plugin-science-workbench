@@ -231,7 +231,8 @@ class ScienceWorkbenchRuntime:
     reobserve_attempts: dict[str, int] = field(default_factory=dict)
     # Ephemeral citation-rendering cache (keyed by exact registered ID frozensets; never serialized).
     citation_cache_sets: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
-    citation_cache: dict[str, str] = field(default_factory=dict)
+    citation_cache: dict[str, tuple[str, frozenset[str]]] = field(default_factory=dict)
+    citation_cache_chars: int = 0
     # Set when mid-batch CAS mutations defer panel publish / RenderRequested until the last op settles.
     cas_render_deferred: bool = False
     reconciled_key: tuple[str, int] | None = None

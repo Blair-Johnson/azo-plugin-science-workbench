@@ -2268,3 +2268,123 @@ def test_cas_tools_detach_cleanly_on_deadline_and_coalesce_mid_batch_renders(tmp
     finally:
         tools_mod.publish_active_panels = orig_tools_pub
         comp_mod.publish_active_panels = orig_comp_pub
+
+
+def test_review_pass5_m1_through_m4_and_minors(tmp_path: Path) -> None:
+    from agent_utils.core.events import IoLost, IoInterrupted, RenderRequested, RunToolCall, SessionRestored, ToolBatchCompleted
+    from agent_utils.core.state import ToolCall
+    from agent_utils.runtime.simulation import SimPending
+    from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+    from agent_zoo.events import ShutdownRequested
+    from science_workbench_lib.corpus_driver import (
+        CorpusCasMutateRequest,
+        CorpusCasSyncRequest,
+        _hydrate_blobs_for_op_unlocked,
+        _write_blob_if_missing,
+    )
+    from science_workbench_lib.databases import parse_rerank_weights, score_and_rerank_candidates
+    from science_workbench_lib.scanner import filter_sources_for_scan
+    from science_workbench_lib.state import ScienceWorkbenchRuntime, ScienceWorkbenchState, workbench_runtime
+
+    # M2 + m5: Multi-query _provider_rank must NOT suffer pooled competition-rank cliff,
+    # snowball-only candidates without _provider_rank get prov=0, weights capped <= 100 and not all-zero.
+    for bad in ('{"lexical": 1e308}', '{"citation": 0, "coupling": 0, "lexical": 0, "provider": 0}'):
+        with pytest.raises(ValueError):
+            parse_rerank_weights(bad)
+
+    cands = [
+        {"title": f"Query {q} Rank 1", "abstract": "unrelated topic", "_provider_rank": 1}
+        for q in range(5)
+    ] + [
+        {"title": "Query 1 Rank 2", "abstract": "unrelated topic", "_provider_rank": 2},
+        {"title": "Snowball Only", "abstract": "unrelated topic"},
+    ]
+    scored, meta = score_and_rerank_candidates(
+        cands,
+        corpus_positives=[{"id": "src_p1", "title": "Agentic Search", "abstract": "Agentic literature review harness."}],
+        sort="corpus",
+        has_queries=True,
+        has_snowball=True,
+    )
+    by_title = {c["title"]: c for c in scored}
+    # Rank 2 must get 0.45 * (10 / 11) = 0.41, NOT pooled rank 6 (0.45 * 10 / 15 = 0.30)!
+    assert by_title["Query 1 Rank 2"]["rrf_parts"]["prov"] == pytest.approx(0.41, abs=0.01)
+    assert "prov" not in by_title["Snowball Only"]["rrf_parts"]
+
+    # Explicit rerank_weights under non-corpus sort emits a clear warning.
+    _, meta_warn = score_and_rerank_candidates(
+        [{"title": "A", "abstract": "B"}],
+        sort="date",
+        rerank_weights='{"lexical": 2.0}',
+    )
+    assert any("rerank_weights was provided but ignored" in w for w in meta_warn["warnings"])
+
+    # M4: attribute_span target_buffer="abs" hydrates abstract blob, and exact_file hydrates nothing.
+    cdir = tmp_path / "cdir_m4"
+    d_ft, r_ft = _write_blob_if_missing(cdir, "Full text body.")
+    d_ab, r_ab = _write_blob_if_missing(cdir, "  Raw abstract body with whitespace.  ")
+    manifest = {
+        "sources": {
+            "src_01": {
+                "id": "src_01",
+                "fulltext_blob_rel": r_ft,
+                "fulltext_sha256": d_ft,
+                "abstract_blob_rel": r_ab,
+                "abstract_sha256": d_ab,
+            }
+        }
+    }
+    b_abs, _ = _hydrate_blobs_for_op_unlocked(cdir, manifest, "attribute_span", {"source_id": "src_01", "target_buffer": "abs"})
+    assert list(b_abs.keys()) == ["ref_src_01_abstract"]
+    b_ex, _ = _hydrate_blobs_for_op_unlocked(cdir, manifest, "attribute_span", {"source_id": "src_01", "mode": "exact_file"})
+    assert b_ex == {}
+
+    # m3: filter_sources_for_scan strictly rejects invalid limit values.
+    d_empty = ScienceWorkbenchState(corpus_key="lim_check")
+    r_empty = ScienceWorkbenchRuntime()
+    for bad_lim in (0, -5, "abc", True):
+        with pytest.raises(ValueError, match="positive integer"):
+            filter_sources_for_scan(d_empty, r_empty, limit=bad_lim)  # type: ignore[arg-type]
+
+    # M1 + m1 + m4: detached IoLost/IoInterrupted deliver interrupts, on_deadline uses ts=None (not 0.0),
+    # ShutdownRequested cancels/clears and suppresses detached delivery, and empty corpus clears citation cache.
+    sess, sim, _ = _build_test_session(tmp_path)
+    rt = workbench_runtime(sess.state)
+    held_mut: list[tuple[Any, CorpusCasMutateRequest]] = []
+    sim.register_handler(CorpusCasMutateRequest, lambda op_id, req, _sim: (held_mut.append((op_id, req)), SimPending)[1])
+
+    tc = ToolCall(id="m1_tc", name="register_source", raw_args="{}", parsed_args={"title": "Lost Paper", "year": 2026})
+    sim.inject(RunToolCall(tool_call=tc, ts=100.0))
+    sim.run_until_idle()
+    op_id, _ = held_mut.pop(0)
+    assert tc._owner.on_deadline(tc, sess.state, lambda _e: None) is True
+    assert tc.finished_at is None  # m1: must NOT be 0.0!
+
+    # Detached IoLost must notify asynchronously and clean up corpus_ops!
+    sim.inject(IoLost(op_id=op_id))
+    sim.run_until_idle()
+    assert op_id not in rt.corpus_ops
+    delivered = [str(m.get("content") or "") for e in sess.state.entries for m in e.messages]
+    pending = [str(getattr(m, "message", m)) for m in (getattr(sess.state, "pending_interrupts", ()) or ())]
+    assert any("[register_source failed]" in txt and "lost" in txt for txt in delivered + pending)
+
+    # ShutdownRequested clears pending ops and cas_render_deferred.
+    tc2 = ToolCall(id="m1_sd", name="register_source", raw_args="{}", parsed_args={"title": "SD Paper", "year": 2026})
+    sim.inject(RunToolCall(tool_call=tc2, ts=101.0))
+    sim.run_until_idle()
+    op2, _ = held_mut.pop(0)
+    rt.cas_render_deferred = True
+    sim.inject(ShutdownRequested())
+    sim.run_until_idle()
+    assert op2 not in rt.corpus_ops
+    assert rt.cas_render_deferred is False
+
+    # m4: Empty corpus clears citation_cache and citation_cache_sets cleanly.
+    rt.citation_cache["dummy [src_01]"] = ("expanded", frozenset({"src_01"}))
+    rt.citation_cache_chars = 20
+    rt.citation_cache_sets = (frozenset({"src_01"}), frozenset(), frozenset())
+    sim.inject(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+    sim.run_until_idle()
+    assert rt.citation_cache == {}
+    assert rt.citation_cache_chars == 0
+    assert rt.citation_cache_sets is None

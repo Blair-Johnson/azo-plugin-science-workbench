@@ -208,9 +208,12 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
         if not state.entries:
             return
         durable = workbench_state(state)
-        if not (durable.sources or durable.spans or durable.notes):
-            return
         rt = workbench_runtime(state)
+        if not (durable.sources or durable.spans or durable.notes):
+            rt.citation_cache.clear()
+            rt.citation_cache_chars = 0
+            rt.citation_cache_sets = None
+            return
         id_sets = (
             frozenset(durable.sources.keys()),
             frozenset(durable.spans.keys()),
@@ -220,6 +223,7 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
         if prev_sets != id_sets:
             if prev_sets is None:
                 rt.citation_cache.clear()
+                rt.citation_cache_chars = 0
             else:
                 changed_ids = (
                     (prev_sets[0] ^ id_sets[0])
@@ -231,7 +235,8 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
                         k for k, entry in rt.citation_cache.items()
                         if not changed_ids.isdisjoint(entry[1])
                     ]:
-                        del rt.citation_cache[key]
+                        evicted = rt.citation_cache.pop(key)
+                        rt.citation_cache_chars = max(0, rt.citation_cache_chars - len(key) - len(evicted[0]))
             rt.citation_cache_sets = id_sets
         for entry in state.entries:
             if getattr(entry, "forgotten", False):
@@ -281,9 +286,13 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
                         note_ids=note_ids,
                     )
                     if cache is not None:
-                        if len(cache) >= 4096:
+                        entry_chars = len(content) + len(expanded)
+                        if len(cache) >= 512 or rt.citation_cache_chars + entry_chars > 4_000_000:
                             cache.clear()
-                        cache[content] = (expanded, frozenset(_ANY_ID_RE.findall(content)))
+                            rt.citation_cache_chars = 0
+                        if entry_chars <= 4_000_000:
+                            cache[content] = (expanded, frozenset(_ANY_ID_RE.findall(content)))
+                            rt.citation_cache_chars += entry_chars
                 if expanded != content:
                     new_msg = dict(msg)
                     new_msg["content"] = expanded

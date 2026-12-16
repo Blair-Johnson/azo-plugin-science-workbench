@@ -1251,8 +1251,8 @@ def _merge_candidate(base: dict[str, Any], incoming: Mapping[str, Any]) -> None:
 
     inc_pr = incoming.get("_provider_rank")
     base_pr = base.get("_provider_rank")
-    if isinstance(inc_pr, int) and inc_pr > 0:
-        if not isinstance(base_pr, int) or base_pr <= 0 or inc_pr < base_pr:
+    if isinstance(inc_pr, int) and not isinstance(inc_pr, bool) and inc_pr > 0:
+        if not isinstance(base_pr, int) or isinstance(base_pr, bool) or base_pr <= 0 or inc_pr < base_pr:
             base["_provider_rank"] = inc_pr
 
 
@@ -1632,7 +1632,17 @@ def parse_rerank_weights(raw: Any) -> dict[str, float]:
         elif key == "rrf_k":
             if val < 1.0 or val > 200.0:
                 raise ValueError("rerank_weights['rrf_k'] must be in [1.0, 200.0].")
+        else:
+            if val > 100.0:
+                raise ValueError(f"rerank_weights[{key!r}] must be in [0.0, 100.0] (got {val}).")
         weights[key] = val
+    if (
+        weights["citation"] == 0.0
+        and weights["coupling"] == 0.0
+        and weights["lexical"] == 0.0
+        and weights["provider"] == 0.0
+    ):
+        raise ValueError("At least one of citation, coupling, lexical, or provider in rerank_weights must be > 0.")
     return weights
 
 
@@ -1651,6 +1661,7 @@ def score_and_rerank_candidates(
     timeout: float = DEFAULT_HTTP_TIMEOUT_S,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute deterministic citation-graph overlap and abstract-rich lexical corpus affinity on candidates."""
+    explicit_weights = rerank_weights is not None and rerank_weights != "" and rerank_weights != {}
     weights = parse_rerank_weights(rerank_weights)
     if not candidates:
         return candidates, {
@@ -1774,22 +1785,29 @@ def score_and_rerank_candidates(
         w_lex = float(weights["lexical"])
         w_prov = float(weights["provider"])
 
-        # Per-provider rank (OpenAlex #1 ties arXiv #1) using competition ranks; normalized to 1.0 at rank 1.
-        prov_key = lambda i: (
-            int(candidates[i]["_provider_rank"])
-            if isinstance(candidates[i].get("_provider_rank"), int) and candidates[i]["_provider_rank"] > 0
-            else i + 1
+        # Use each candidate's own best within-provider rank directly (no pooled competition-rank cliff
+        # when fanning out multiple queries/providers). Snowball-only hits have no query rank (prov=0.0).
+        has_any_explicit_pr = any(
+            isinstance(candidates[i].get("_provider_rank"), int)
+            and not isinstance(candidates[i].get("_provider_rank"), bool)
+            and candidates[i]["_provider_rank"] > 0
+            for i in idx_list
         )
-        prov_ordered = sorted(idx_list, key=lambda i: (prov_key(i), i))
-        prov_ranks = _competition_ranks(prov_ordered, prov_key)
-
         cit_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
         coup_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
         lex_contrib: dict[int, float] = {i: 0.0 for i in idx_list}
-        prov_contrib: dict[int, float] = {
-            i: (w_prov * (rrf_k / (rrf_k + max(0, prov_ranks[i] - 1)))) if w_prov > 0.0 else 0.0
-            for i in idx_list
-        }
+        prov_contrib: dict[int, float] = {}
+        for i in idx_list:
+            if w_prov <= 0.0:
+                prov_contrib[i] = 0.0
+                continue
+            pr = candidates[i].get("_provider_rank")
+            if isinstance(pr, int) and not isinstance(pr, bool) and pr > 0:
+                prov_contrib[i] = w_prov * (rrf_k / (rrf_k + max(0, pr - 1)))
+            elif not has_any_explicit_pr and has_queries:
+                prov_contrib[i] = w_prov * (rrf_k / (rrf_k + i))
+            else:
+                prov_contrib[i] = 0.0
 
         if any_citation_signal:
             raw_direct = [
@@ -1821,9 +1839,11 @@ def score_and_rerank_candidates(
             raw_aff = [float(candidates[i].get("corpus_affinity") or 0.0) for i in idx_list]
             max_aff = max(raw_aff, default=0.0)
             if max_aff > 0.0:
+                # Floor denominator at 0.08 so a single tiny noisy match (e.g. 0.005) does not get full w_lex.
+                aff_denom = max(max_aff, 0.08)
                 for idx, val in zip(idx_list, raw_aff):
                     if val > 0.0:
-                        lex_contrib[idx] = w_lex * (val / max_aff)
+                        lex_contrib[idx] = w_lex * (val / aff_denom)
 
         rrf_scores: dict[int, float] = {}
         for idx in idx_list:
@@ -1865,6 +1885,11 @@ def score_and_rerank_candidates(
             ),
         )
         reranked = True
+
+    if explicit_weights and not use_rrf:
+        cit_warnings.append(
+            f"rerank_weights was provided but ignored because sort={clean_sort!r} did not run corpus score fusion (pass sort='corpus' to apply rerank_weights)."
+        )
 
     return candidates, {
         "reranked": reranked,
@@ -1989,8 +2014,6 @@ def run_database_search(
             http_get=http_get,
             timeout=timeout,
         )
-        for rank_in_sb, rec in enumerate(sb_recs, 1):
-            rec["_provider_rank"] = rank_in_sb
         raw_hits.extend(sb_recs)
         provider_stats.append(sb_meta)
         warnings.extend(sb_meta.get("warnings") or ())
@@ -2007,7 +2030,7 @@ def run_database_search(
         has_snowball=bool(seeds_list),
         has_queries=bool(clean_queries),
         fetch_citation_graph=fetch_cit_graph,
-        rerank_weights=parsed_weights,
+        rerank_weights=rerank_weights,
         contact_email=contact_email,
         http_get=http_get,
         timeout=timeout,

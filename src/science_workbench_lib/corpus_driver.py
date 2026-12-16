@@ -69,6 +69,7 @@ from science_workbench_lib.state import (
     ref_fulltext_buffer_id,
     sha256_text,
     utc_now_iso,
+    validate_target_buffer,
 )
 
 MAX_INGEST_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap for UTF-8 text ingestion
@@ -864,11 +865,16 @@ def _hydrate_blobs_for_op_unlocked(
     target_kinds: tuple[str, ...] = ()
 
     if op == "attribute_span":
+        if str(payload.get("mode") or "").strip().lower() == "exact_file":
+            return {}, False
         sid = str(payload.get("source_id") or "").strip()
         if sid:
             target_sids.append(sid)
-            raw_target = str(payload.get("target_buffer") or "fulltext").strip().lower()
-            target_kinds = ("abstract",) if raw_target == "abstract" else ("fulltext",)
+            try:
+                resolved_target = validate_target_buffer(str(payload.get("target_buffer") or "fulltext"))
+            except ValueError:
+                resolved_target = "fulltext"
+            target_kinds = (resolved_target,)
     elif op in {"set_source_text", "ingest_verification"}:
         sid = str(payload.get("source_id") or "").strip()
         if sid:
@@ -1476,8 +1482,12 @@ def _mark_source_verifying_in_corpus(
             seed_blobs=seed_blobs,
         )
         cur_ver = max(1, int(manifest.get("cas_version") or 1)) if manifest is not None else 0
-        existing_blobs = _hydrate_all_blobs_unlocked(cdir, manifest) if manifest is not None else {}
-        durable, _, _ = durable_from_manifest(manifest, corpus_key=corpus_key, blobs_by_buf=existing_blobs)
+        durable, _, _ = durable_from_manifest(
+            manifest,
+            corpus_key=corpus_key,
+            blobs_by_buf=None,
+            populate_inline_abstracts=False,
+        )
         src = durable.sources.get(source_id)
         if src is None:
             return None, cur_ver, manifest, "", {}, []

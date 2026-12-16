@@ -26,14 +26,17 @@ from agent_utils.core.events import (
     IoCompleted,
     IoFailed,
     IoInterrupted,
+    IoLost,
     RenderRequested,
     RunToolCall,
+    SessionRestored,
     ToolCallFinished,
 )
 from agent_utils.core.pipeline import EmitFn
 from agent_utils.core.state import State, ToolCall
 from agent_utils.features.interrupts import InterruptQueued
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+from agent_zoo.events import ShutdownRequested
 from agent_utils.core.tool import Tool
 from agent_zoo.core.feature_state import session_state
 from agent_zoo.durability import session_cwd
@@ -370,12 +373,15 @@ def _flush_cas_render_if_idle(state: State, emit: EmitFn, *, force: bool = False
 
 
 def _deliver_detached_tool_interrupt(
+    state: State,
     emit: EmitFn,
     *,
     tool_name: str,
     text: str,
     error: bool = False,
 ) -> None:
+    if getattr(state, "shutdown", False):
+        return
     tag = "failed" if error else "completed"
     body = str(text or "").strip()
     msg = f"[{tool_name} {tag}]\n{body}" if body else f"[{tool_name} {tag}]"
@@ -388,7 +394,16 @@ class _CasMutateTool(Tool):
     group = "Science Workbench"
     cas_op: str = ""
     io_tag = TAG_CAS_MUTATE
-    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested)
+    handles = (
+        RunToolCall,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptRequested,
+        ShutdownRequested,
+        SessionRestored,
+    )
     reads: set[str] = set()
     optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
@@ -415,7 +430,7 @@ class _CasMutateTool(Tool):
                     f"{self.name} is still completing its corpus update on disk. "
                     "Do not re-run it; you will be notified automatically when it finishes."
                 ),
-                0.0,
+                None,
                 emit,
                 error=False,
             )
@@ -456,7 +471,7 @@ class _CasMutateTool(Tool):
                 err_txt = f"ERROR: {event.error}"
                 _flush_cas_render_if_idle(state, emit, force=False)
                 if detached:
-                    _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=err_txt, error=True)
+                    _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=err_txt, error=True)
                 else:
                     _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
@@ -465,7 +480,7 @@ class _CasMutateTool(Tool):
                 err_txt = f"ERROR: {val.get('message') or val.get('result_text') or 'Corpus CAS operation failed.'}"
                 _flush_cas_render_if_idle(state, emit, force=False)
                 if detached:
-                    _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=err_txt, error=True)
+                    _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=err_txt, error=True)
                 else:
                     _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
@@ -478,10 +493,11 @@ class _CasMutateTool(Tool):
                     removed_buffers=val.get("removed_buffers") or (),
                 )
                 if detached:
-                    rt.cas_render_deferred = False
-                    if not rt.is_rlm_bridge:
-                        publish_active_panels(state)
-                    emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+                    if not getattr(state, "shutdown", False):
+                        rt.cas_render_deferred = False
+                        if not rt.is_rlm_bridge:
+                            publish_active_panels(state)
+                        emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
                 else:
                     _flush_cas_render_if_idle(state, emit, force=True)
             elif not detached:
@@ -489,18 +505,45 @@ class _CasMutateTool(Tool):
             res_text = str(val.get("result_text") or "")
             is_err = bool(val.get("is_error", False))
             if detached:
-                _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=res_text, error=is_err)
+                _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=res_text, error=is_err)
             else:
                 _complete_tc_text(tc, res_text, event.ts, emit, error=is_err)
-        elif isinstance(event, IoInterrupted):
+        elif isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == self._op_type:
                 rt.corpus_ops.pop(event.op_id, None)
-                if not pending.get("detached"):
-                    pending["tc"].waiting_op = None
-                    pending["tc"]._owner = None
-                _flush_cas_render_if_idle(state, emit, force=False)
+                detached = bool(pending.get("detached", False))
+                if isinstance(event, IoLost):
+                    event.stop()
+                    _flush_cas_render_if_idle(state, emit, force=False)
+                    msg = f"ERROR: {self.name} operation was lost before completing."
+                    if detached:
+                        _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=True)
+                    else:
+                        _complete_tc_text(pending["tc"], msg, event.ts, emit, error=True)
+                else:
+                    if detached:
+                        _flush_cas_render_if_idle(state, emit, force=False)
+                        _deliver_detached_tool_interrupt(
+                            state,
+                            emit,
+                            tool_name=self.name,
+                            text=f"ERROR: {self.name} operation was interrupted before completing.",
+                            error=True,
+                        )
+                    else:
+                        pending["tc"].waiting_op = None
+                        pending["tc"]._owner = None
+                        _flush_cas_render_if_idle(state, emit, force=False)
+        elif isinstance(event, (ShutdownRequested, SessionRestored)):
+            rt = workbench_runtime(state)
+            for op, info in list(rt.corpus_ops.items()):
+                if info.get("op_type") == self._op_type:
+                    rt.corpus_ops.pop(op, None)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
+            rt.cas_render_deferred = False
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
@@ -520,7 +563,16 @@ class _CasReadTool(Tool):
 
     group = "Science Workbench"
     io_tag = TAG_CAS_SYNC
-    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested)
+    handles = (
+        RunToolCall,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptRequested,
+        ShutdownRequested,
+        SessionRestored,
+    )
     reads: set[str] = set()
     optional_reads = {"buffer_manager", "config"}
     writes: set[str] = set()
@@ -549,7 +601,7 @@ class _CasReadTool(Tool):
                     f"{self.name} is still syncing the corpus from disk. "
                     "Do not re-run it; you will be notified automatically when it finishes."
                 ),
-                0.0,
+                None,
                 emit,
                 error=False,
             )
@@ -587,8 +639,15 @@ class _CasReadTool(Tool):
                         blobs=val.get("blobs") or {},
                         removed_buffers=val.get("removed_buffers") or (),
                     )
-                    if changed and not rt.is_rlm_bridge and not _has_more_batch_tools(state):
-                        publish_active_panels(state)
+                    if changed:
+                        if detached:
+                            if not getattr(state, "shutdown", False):
+                                rt.cas_render_deferred = False
+                                if not rt.is_rlm_bridge:
+                                    publish_active_panels(state)
+                                emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+                        else:
+                            _flush_cas_render_if_idle(state, emit, force=True)
             args = dict(tc.parsed_args or {})
             try:
                 out = self._run_synced(state, args)
@@ -600,17 +659,42 @@ class _CasReadTool(Tool):
                 out = f"ERROR: {exc}"
                 is_err = True
             if detached:
-                _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=out, error=is_err)
+                _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=out, error=is_err)
             else:
                 _complete_tc_text(tc, out, event.ts, emit, error=is_err)
-        elif isinstance(event, IoInterrupted):
+        elif isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == self._op_type:
                 rt.corpus_ops.pop(event.op_id, None)
-                if not pending.get("detached"):
-                    pending["tc"].waiting_op = None
-                    pending["tc"]._owner = None
+                detached = bool(pending.get("detached", False))
+                if isinstance(event, IoLost):
+                    event.stop()
+                    msg = f"ERROR: {self.name} corpus sync was lost before completing."
+                    if detached:
+                        _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=True)
+                    else:
+                        _complete_tc_text(pending["tc"], msg, event.ts, emit, error=True)
+                else:
+                    if detached:
+                        _deliver_detached_tool_interrupt(
+                            state,
+                            emit,
+                            tool_name=self.name,
+                            text=f"ERROR: {self.name} corpus sync was interrupted before completing.",
+                            error=True,
+                        )
+                    else:
+                        pending["tc"].waiting_op = None
+                        pending["tc"]._owner = None
+        elif isinstance(event, (ShutdownRequested, SessionRestored)):
+            rt = workbench_runtime(state)
+            for op, info in list(rt.corpus_ops.items()):
+                if info.get("op_type") == self._op_type:
+                    rt.corpus_ops.pop(op, None)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
+            rt.cas_render_deferred = False
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
@@ -1674,7 +1758,7 @@ class AttributeSpan(_CasMutateTool):
         if clip_op is not None and clip_op in rt.clip_ops:
             rt.clip_ops.pop(clip_op, None)
             state.io.cancel(clip_op)
-            _complete_tc_text(tc, "ERROR: Timed out while clipping local file span.", 0.0, emit, error=True)
+            _complete_tc_text(tc, "ERROR: Timed out while clipping local file span.", None, emit, error=True)
             return True
         return super().on_deadline(tc, state, emit)
 
@@ -1889,7 +1973,16 @@ class SaveCorpus(Tool):
     name = "save_corpus"
     group = "Science Workbench"
     io_tag = TAG_CORPUS_SAVE
-    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested)
+    handles = (
+        RunToolCall,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptRequested,
+        ShutdownRequested,
+        SessionRestored,
+    )
     reads: set[str] = set()
     optional_reads = {"config"}
     writes: set[str] = set()
@@ -1907,6 +2000,25 @@ class SaveCorpus(Tool):
                 Defaults to the current active corpus key (which defaults to the session ID).
         """
         raise NotImplementedError("SaveCorpus executes via handle()")
+
+    def on_deadline(self, tc: ToolCall, state: State, emit: EmitFn) -> bool:
+        rt = workbench_runtime(state)
+        op = tc.waiting_op
+        if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") in {"save_corpus_sync", "save_corpus"}:
+            rt.corpus_ops[op]["detached"] = True
+            _complete_tc_text(
+                tc,
+                (
+                    f"Running in background (auto-notifies on completion) | op={self.name} ({op})\n"
+                    "save_corpus is still writing the corpus snapshot to disk. "
+                    "Do not re-run it; you will be notified automatically when it finishes."
+                ),
+                None,
+                emit,
+                error=False,
+            )
+            return True
+        return super().on_deadline(tc, state, emit)
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, RunToolCall):
@@ -1941,6 +2053,7 @@ class SaveCorpus(Tool):
             event.stop()
             tc: ToolCall = pending["tc"]
             clean_key = str(pending["corpus_key"])
+            detached = bool(pending.get("detached", False))
 
             if op_type == "save_corpus_sync":
                 if isinstance(event, IoCompleted) and isinstance(event.value, Mapping):
@@ -1970,13 +2083,18 @@ class SaveCorpus(Tool):
                     tag=self.io_tag,
                     meta={"corpus_key": clean_key},
                 )
-                rt.corpus_ops[op] = {"op_type": "save_corpus", "tc": tc, "corpus_key": clean_key}
-                tc._owner = self
-                tc.waiting_op = op
+                rt.corpus_ops[op] = {"op_type": "save_corpus", "tc": tc, "corpus_key": clean_key, "detached": detached}
+                if not detached:
+                    tc._owner = self
+                    tc.waiting_op = op
                 return
 
             if isinstance(event, IoFailed):
-                _complete_tc_text(tc, f"ERROR: Failed to save corpus: {event.error}", event.ts, emit, error=True)
+                err_txt = f"ERROR: Failed to save corpus: {event.error}"
+                if detached:
+                    _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=err_txt, error=True)
+                else:
+                    _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
             val = event.value if isinstance(event.value, Mapping) else {}
             ckey = str(val.get("corpus_key") or clean_key)
@@ -1994,28 +2112,57 @@ class SaveCorpus(Tool):
                         tag=TAG_BINDING_WRITE,
                     )
                     rt.binding_ops[b_op] = "write_binding"
-                publish_active_panels(state)
-            _complete_tc_text(
-                tc,
+                if detached:
+                    if not getattr(state, "shutdown", False):
+                        publish_active_panels(state)
+                else:
+                    _flush_cas_render_if_idle(state, emit, force=True)
+            msg = (
                 f"Saved corpus '{ckey}' ({val.get('source_count', 0)} sources, "
                 f"{val.get('span_count', 0)} spans, {val.get('note_count', 0)} notes, "
-                f"{val.get('blob_count', 0)} text blobs). Import in any fresh session with import_corpus({ckey!r}).",
-                event.ts,
-                emit,
+                f"{val.get('blob_count', 0)} text blobs). Import in any fresh session with import_corpus({ckey!r})."
             )
-        elif isinstance(event, IoInterrupted):
+            if detached:
+                _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=False)
+            else:
+                _complete_tc_text(tc, msg, event.ts, emit)
+        elif isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") in {"save_corpus_sync", "save_corpus"}:
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                detached = bool(pending.get("detached", False))
+                if isinstance(event, IoLost):
+                    event.stop()
+                    msg = "ERROR: save_corpus operation was lost before completing."
+                    if detached:
+                        _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=True)
+                    else:
+                        _complete_tc_text(pending["tc"], msg, event.ts, emit, error=True)
+                elif detached:
+                    _deliver_detached_tool_interrupt(
+                        state,
+                        emit,
+                        tool_name=self.name,
+                        text="ERROR: save_corpus operation was interrupted before completing.",
+                        error=True,
+                    )
+                else:
+                    pending["tc"].waiting_op = None
+                    pending["tc"]._owner = None
+        elif isinstance(event, (ShutdownRequested, SessionRestored)):
+            rt = workbench_runtime(state)
+            for op, info in list(rt.corpus_ops.items()):
+                if info.get("op_type") in {"save_corpus_sync", "save_corpus"}:
+                    rt.corpus_ops.pop(op, None)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") in {"save_corpus_sync", "save_corpus"}:
+                if info.get("op_type") in {"save_corpus_sync", "save_corpus"} and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
 
@@ -2026,7 +2173,16 @@ class ListCorpora(Tool):
     name = "list_corpora"
     group = "Science Workbench"
     io_tag = TAG_CORPUS_LIST
-    handles = (RunToolCall, IoCompleted, IoFailed, IoInterrupted, InterruptRequested)
+    handles = (
+        RunToolCall,
+        IoCompleted,
+        IoFailed,
+        IoInterrupted,
+        IoLost,
+        InterruptRequested,
+        ShutdownRequested,
+        SessionRestored,
+    )
     reads: set[str] = set()
     optional_reads = {"config"}
     writes: set[str] = set()
@@ -2039,6 +2195,25 @@ class ListCorpora(Tool):
     def call(self, state: State) -> str:
         """List all saved corpora in the active project (keyed by ``project + corpus_key``)."""
         raise NotImplementedError("ListCorpora executes via handle()")
+
+    def on_deadline(self, tc: ToolCall, state: State, emit: EmitFn) -> bool:
+        rt = workbench_runtime(state)
+        op = tc.waiting_op
+        if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") == "list_corpora":
+            rt.corpus_ops[op]["detached"] = True
+            _complete_tc_text(
+                tc,
+                (
+                    f"Running in background (auto-notifies on completion) | op={self.name} ({op})\n"
+                    "list_corpora is still scanning saved project corpora on disk. "
+                    "Do not re-run it; you will be notified automatically when it finishes."
+                ),
+                None,
+                emit,
+                error=False,
+            )
+            return True
+        return super().on_deadline(tc, state, emit)
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, RunToolCall):
@@ -2070,42 +2245,70 @@ class ListCorpora(Tool):
             rt.corpus_ops.pop(event.op_id, None)
             event.stop()
             tc: ToolCall = pending["tc"]
+            detached = bool(pending.get("detached", False))
             if isinstance(event, IoFailed):
-                _complete_tc_text(tc, f"ERROR: {event.error}", event.ts, emit, error=True)
+                err_txt = f"ERROR: {event.error}"
+                if detached:
+                    _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=err_txt, error=True)
+                else:
+                    _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
             val = event.value if isinstance(event.value, Mapping) else {}
             corpora = val.get("corpora") or []
             proj = str(val.get("project_name") or _project_name(state))
             if not corpora:
-                _complete_tc_text(
-                    tc,
-                    f"No saved corpora found in project '{proj}'. Use save_corpus(corpus_key=...) to save one.",
-                    event.ts,
-                    emit,
-                )
-                return
-            lines = [f"Saved corpora in project '{proj}' ({len(corpora)}):"]
-            for item in corpora:
-                lines.append(
-                    f"- {item['corpus_key']} | {item['sources']} sources "
-                    f"({item['verified_sources']} verified, {item['fulltext_sources']} full-text) | "
-                    f"{item['spans']} spans | {item['notes']} notes | updated {item.get('updated_at', '')}"
-                )
-            lines.append("Use import_corpus(corpus_key) to load a corpus into this session.")
-            _complete_tc_text(tc, "\n".join(lines), event.ts, emit)
-        elif isinstance(event, IoInterrupted):
+                msg = f"No saved corpora found in project '{proj}'. Use save_corpus(corpus_key=...) to save one."
+            else:
+                lines = [f"Saved corpora in project '{proj}' ({len(corpora)}):"]
+                for item in corpora:
+                    lines.append(
+                        f"- {item['corpus_key']} | {item['sources']} sources "
+                        f"({item['verified_sources']} verified, {item['fulltext_sources']} full-text) | "
+                        f"{item['spans']} spans | {item['notes']} notes | updated {item.get('updated_at', '')}"
+                    )
+                lines.append("Use import_corpus(corpus_key) to load a corpus into this session.")
+                msg = "\n".join(lines)
+            if detached:
+                _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=False)
+            else:
+                _complete_tc_text(tc, msg, event.ts, emit)
+        elif isinstance(event, (IoInterrupted, IoLost)):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == "list_corpora":
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                detached = bool(pending.get("detached", False))
+                if isinstance(event, IoLost):
+                    event.stop()
+                    msg = "ERROR: list_corpora operation was lost before completing."
+                    if detached:
+                        _deliver_detached_tool_interrupt(state, emit, tool_name=self.name, text=msg, error=True)
+                    else:
+                        _complete_tc_text(pending["tc"], msg, event.ts, emit, error=True)
+                elif detached:
+                    _deliver_detached_tool_interrupt(
+                        state,
+                        emit,
+                        tool_name=self.name,
+                        text="ERROR: list_corpora operation was interrupted before completing.",
+                        error=True,
+                    )
+                else:
+                    pending["tc"].waiting_op = None
+                    pending["tc"]._owner = None
+        elif isinstance(event, (ShutdownRequested, SessionRestored)):
+            rt = workbench_runtime(state)
+            for op, info in list(rt.corpus_ops.items()):
+                if info.get("op_type") == "list_corpora":
+                    rt.corpus_ops.pop(op, None)
+                    if isinstance(event, ShutdownRequested):
+                        state.io.cancel(op)
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") == "list_corpora":
+                if info.get("op_type") == "list_corpora" and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
 

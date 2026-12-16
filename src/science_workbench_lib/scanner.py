@@ -341,7 +341,16 @@ def filter_sources_for_scan(
     yf = _safe_int(year_from)
     yt = _safe_int(year_to)
     min_cites = _safe_int(min_citations)
-    lim_val = _safe_int(limit)
+    lim_val: int | None = None
+    if limit is not None and limit != "":
+        if isinstance(limit, bool):
+            raise ValueError("limit must be a positive integer >= 1 (omit limit to scan all matching abstracts).")
+        try:
+            lim_val = int(limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("limit must be a positive integer >= 1 (omit limit to scan all matching abstracts).") from exc
+        if lim_val < 1:
+            raise ValueError("limit must be a positive integer >= 1 (omit limit to scan all matching abstracts).")
 
     query_re: re.Pattern[str] | None = None
     clean_q = str(query or "").strip()
@@ -900,7 +909,11 @@ def _format_plan_target_buffer(
         f"- Scanner profile (/config): `{scanner_profile or '(session default model)'}`",
         f"- Scannable sources: {len(selection['scannable_ids'])} (1 LLM call per abstract; no batching)",
         f"- Skipped (no abstract): {len(selection['skipped_no_abstract'])}",
-        f"- Truncated by limit: {len(selection['truncated_ids'])}",
+        *(
+            [f"- Truncated by limit ({selection['effective_cap']}): {len(selection['truncated_ids'])}"]
+            if selection.get("effective_cap") is not None
+            else []
+        ),
         f"- Est. tokens (0% cache): ~{cost['est_input_tokens']:,} input + ~{cost['est_output_tokens']:,} output",
         "",
         "## Prompt",
