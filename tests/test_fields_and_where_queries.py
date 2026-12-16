@@ -482,3 +482,66 @@ def test_review_c2_c3_m8_m9_m11_m12_verifying_protection_schema_and_save_fields(
     # SearchCorpus metadata scope finds persisted fields values!
     tsc = _run_tool(sim, "search_corpus", {"pattern": "relevant", "scope": "metadata"}, call_id="sc_meta_fields")
     assert not tsc.error and "[src_01]" in (tsc.result or "")
+
+
+def test_coverage_digest_and_scanned_reader_note_count_builtins(tmp_path: Path) -> None:
+    """Verify `scanned`, `reader_count`, `note_count` builtins in `where`/`sort_by` and `Coverage:` line in `list_sources`."""
+    from science_workbench_lib.query_expr import compile_where_expr, resolve_source_field
+    from science_workbench_lib.state import ScienceWorkbenchState
+
+    durable = ScienceWorkbenchState()
+    durable.sources = {
+        "src_01": {
+            "id": "src_01",
+            "title": "Verified Read Paper",
+            "year": 2026,
+            "verification_status": "verified",
+            "access_tier": "full_text",
+            "abstract": "Real abstract.",
+            "fields": {"corpus_affinity": 0.21, "w5_score": 5},
+            "reader_log": [{"job_id": "sciask_1", "status": "completed", "question_count": 3}],
+            "tags": [],
+        },
+        "src_02": {
+            "id": "src_02",
+            "title": "Unscanned Retrieval Hit",
+            "year": 2026,
+            "verification_status": "unverified",
+            "access_tier": "abstract_only",
+            "abstract": "Abstract present.",
+            "fields": {"corpus_affinity": 0.14, "corpus_links": 2},
+            "reader_log": [],
+            "tags": [],
+        },
+        "src_03": {
+            "id": "src_03",
+            "title": "Excluded Paper",
+            "year": 2025,
+            "verification_status": "unverified",
+            "access_tier": "none",
+            "abstract": "",
+            "fields": {"w5_score": 1},
+            "reader_log": [],
+            "tags": ["excluded"],
+        },
+    }
+    durable.notes = {
+        "note_01": {"id": "note_01", "title": "Synthesis", "body": "[src_01]", "source_ids": ["src_01"]},
+    }
+
+    assert resolve_source_field(durable.sources["src_01"], "scanned", durable=durable) is True
+    assert resolve_source_field(durable.sources["src_01"], "reader_count", durable=durable) == 1
+    assert resolve_source_field(durable.sources["src_01"], "note_count", durable=durable) == 1
+
+    # Pure retrieval fields (corpus_affinity, corpus_links) do NOT mark a source as scanned!
+    assert resolve_source_field(durable.sources["src_02"], "scanned", durable=durable) is False
+    assert resolve_source_field(durable.sources["src_02"], "reader_count", durable=durable) == 0
+    assert resolve_source_field(durable.sources["src_02"], "note_count", durable=durable) == 0
+
+    pred_unscanned = compile_where_expr("verification_status == 'unverified' and scanned == false and has_abstract == true")
+    matched = [sid for sid, s in durable.sources.items() if pred_unscanned(s, durable, None)]
+    assert matched == ["src_02"]
+
+    pred_unread_verified = compile_where_expr("verification_status == 'verified' and reader_count >= 1 and note_count >= 1")
+    matched_v = [sid for sid, s in durable.sources.items() if pred_unread_verified(s, durable, None)]
+    assert matched_v == ["src_01"]

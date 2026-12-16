@@ -9,10 +9,7 @@ from agent_zoo.core.config_helpers import enabled_model_choices
 from agent_zoo.core.profiles import enabled_profile_keys
 from agent_zoo.features.settings import Setting, SettingProvider, SettingsContext
 
-from science_workbench_lib.config import (
-    MAX_SAFE_INLINE_ANSWER_CHARS,
-    ScienceWorkbenchConfig,
-)
+from science_workbench_lib.config import ScienceWorkbenchConfig
 from science_workbench_lib.corpus_driver import SaveScienceConfigRequest
 from science_workbench_lib.state import workbench_config, workbench_runtime
 from science_workbench_lib.tools import _state_root_str
@@ -177,27 +174,6 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
                 lambda old: replace(
                     old,
                     local_tools=replace(old.local_tools, ocr_command=str(v or "").strip()),
-                ),
-            ),
-        ),
-        Setting(
-            key="science_workbench.limits.max_inline_answer_chars",
-            label="Max inline reader answer chars",
-            kind="int",
-            min=0,
-            max=MAX_SAFE_INLINE_ANSWER_CHARS,
-            zero_label="Summary + buffer ID only",
-            group=_GROUP,
-            help="Full reader answers are always saved to a scratch buffer; answers up to this size also appear inline.",
-            get=lambda c: workbench_config(c.state).limits.max_inline_answer_chars,
-            set=lambda c, v: _apply_config_update(
-                c,
-                lambda old: replace(
-                    old,
-                    limits=replace(
-                        old.limits,
-                        max_inline_answer_chars=min(max(0, int(v)), MAX_SAFE_INLINE_ANSWER_CHARS),
-                    ),
                 ),
             ),
         ),

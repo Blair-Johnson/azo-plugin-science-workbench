@@ -29,8 +29,6 @@ DEFAULT_LOCAL_TOOLS_GUIDANCE = (
 )
 
 DEFAULT_MAX_READER_INLINE_CHARS = 280_000
-DEFAULT_MAX_INLINE_ANSWER_CHARS = 1_500
-MAX_SAFE_INLINE_ANSWER_CHARS = 3_000
 DEFAULT_MAX_BATCH_QUESTIONS = 12
 DEFAULT_MAX_SPAN_CHARS = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 1500
@@ -75,10 +73,6 @@ corpus:
   default_scope: "session"
 
 limits:
-  # Full reader answers are always persisted to a scratch buffer; answers up to this
-  # size are also shown inline in the completion notice (0 = summary + buffer ID only,
-  # hard-capped at 3000 chars to prevent interrupt truncation).
-  max_inline_answer_chars: 1500
   # Maximum questions allowed in a single ask_source batch call.
   max_batch_questions: 12
   # Maximum characters captured by a single regex-anchored span citation.
@@ -130,7 +124,6 @@ class ScienceCorpusConfig:
 @dataclass(frozen=True)
 class ScienceLimitsConfig:
     max_reader_inline_chars: int = DEFAULT_MAX_READER_INLINE_CHARS
-    max_inline_answer_chars: int = DEFAULT_MAX_INLINE_ANSWER_CHARS
     max_batch_questions: int = DEFAULT_MAX_BATCH_QUESTIONS
     max_span_chars: int = DEFAULT_MAX_SPAN_CHARS
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
@@ -169,7 +162,6 @@ class ScienceWorkbenchConfig:
             },
             "limits": {
                 "max_reader_inline_chars": self.limits.max_reader_inline_chars,
-                "max_inline_answer_chars": self.limits.max_inline_answer_chars,
                 "max_batch_questions": self.limits.max_batch_questions,
                 "max_span_chars": self.limits.max_span_chars,
                 "tool_preview_chars": self.limits.tool_preview_chars,
@@ -216,14 +208,6 @@ class ScienceWorkbenchConfig:
                     limits.get("max_reader_inline_chars"),
                     DEFAULT_MAX_READER_INLINE_CHARS,
                     minimum=16_000,
-                ),
-                max_inline_answer_chars=min(
-                    _positive_int(
-                        limits.get("max_inline_answer_chars"),
-                        DEFAULT_MAX_INLINE_ANSWER_CHARS,
-                        minimum=0,
-                    ),
-                    MAX_SAFE_INLINE_ANSWER_CHARS,
                 ),
                 max_batch_questions=_positive_int(
                     limits.get("max_batch_questions"),

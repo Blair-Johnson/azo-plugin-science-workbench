@@ -19,6 +19,7 @@ and ``persistence_fingerprint(state)``).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import json
 import re
 from typing import Any
@@ -31,18 +32,20 @@ from agent_utils.core.events import (
     IoFailed,
     IoInterrupted,
     IoProgress,
+    ReadinessReady,
     RenderRequested,
     RunToolCall,
     SessionRestored,
     TimerFired,
     ToolCallFinished,
+    TurnSettled,
 )
 from agent_utils.core.io import StartTimer
 from agent_utils.core.pipeline import EmitFn
-from agent_utils.core.state import State, ToolCall
+from agent_utils.core.state import Entry, State, ToolCall
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 from agent_utils.core.tool import Tool
-from agent_utils.features.interrupts import InterruptQueued
+from agent_utils.features.interrupts import InterruptQueued, format_interrupt_batch
 from agent_zoo.core.config_helpers import llm_models_mapping, merged_named_profiles
 from agent_zoo.core.feature_state import inherited_session_spec_kwargs, session_state
 from agent_zoo.core.profiles import enabled_profile_keys, resolve_agent_profile
@@ -53,6 +56,7 @@ from agent_zoo.events import (
     ConfigureSessionLifecycle,
     EmitNotice,
     ExternalSessionExited,
+    LLMFailed,
     ObserveSession,
     PublishView,
     SessionArtifact,
@@ -76,10 +80,7 @@ from agent_zoo.features.rlm.models import (
 )
 from agent_zoo.features.ui_panels import notify_panel
 
-from science_workbench_lib.config import (
-    MAX_SAFE_INLINE_ANSWER_CHARS,
-    format_local_tools_guidance,
-)
+from science_workbench_lib.config import format_local_tools_guidance
 from science_workbench_lib.corpus_driver import (
     CorpusCasMutateRequest,
     CorpusCasSyncRequest,
@@ -486,8 +487,9 @@ def _build_ask_prompt(
         "- Answer EVERY numbered question thoroughly, precisely, and grounded strictly in the provided text.\n"
         "- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n"
         "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor regex spans via `attribute_span`.\n"
+        "- Organize your report with clear `##` Markdown headings (one per question) and include a dedicated final `## Limitations, Scope Conditions & Counter-Evidence` section summarizing boundary conditions, negative results, and methodological caveats.\n"
         "- If the text does NOT state the answer to a question, explicitly say **\"Not stated in the provided text.\"** — never speculate or fill in from outside memory.\n"
-        "- Write your complete structured answers into a local scratch buffer and call `finish_rlm(outputs={local_buf: \"answers\"}, summary=...)` with a crisp 2-4 sentence summary."
+        "- Write your complete structured answers into a local scratch buffer and call `finish_rlm(outputs={local_buf: \"answers\"}, summary=...)` with a brief 1-2 sentence summary for the reader log (your full report will be delivered verbatim to the main researcher)."
     )
 
     if is_resume:
@@ -1362,6 +1364,91 @@ def _format_verification_interrupt(
     return "\n".join(lines)
 
 
+@dataclass
+class ScienceReportQueued(Event):
+    """Internal event signaling that one or more full science-reader reports are ready for delivery."""
+
+    source_id: str = ""
+    job_id: str = ""
+
+
+class ScienceReportDelivery:
+    """Deliver queued ``science-reader`` reports in full as untruncated system-generated user entries.
+
+    Enforces the exact same role-adjacency, tool-batch, and in-flight-LLM invariants as
+    ``InterruptDelivery`` while bypassing ``MAX_INTERRUPT_CHARS`` / ``MAX_INTERRUPT_LINES``
+    so the main agent always receives the complete reader report directly in context.
+    Any co-pending standard ``state.pending_interrupts`` are drained through
+    ``format_interrupt_batch`` and merged into the same user entry so consecutive
+    ``user`` entries never occur and standard interrupts retain default truncation safety.
+    """
+
+    handles = (SessionRestored, TurnSettled, ReadinessReady, ScienceReportQueued, LLMFailed)
+    reads = {"entries", "step"}
+    optional_reads = {"pending_interrupts"}
+    writes = {"entries", "pending_interrupts"}
+    init: dict[str, Any] = {}
+
+    def handle(self, event: Event, state: State, emit: EmitFn) -> None:
+        del event
+        if getattr(state, "shutdown", False):
+            return
+        if not state.readiness.is_ready:
+            return
+        durable = workbench_state(state)
+        queue = durable.pending_reader_reports
+        if not queue:
+            return
+        if state.pending_tool_calls:
+            return
+        if getattr(state, "active_llm", None) is not None:
+            return
+        last_role = state.entries[-1].role if state.entries else ""
+        if last_role == "user":
+            return
+
+        batch_items = list(queue)
+        queue.clear()
+        parts = [str(it.get("text") or "") for it in batch_items if str(it.get("text") or "").strip()]
+        if not parts:
+            return
+
+        pending_std = getattr(state, "pending_interrupts", None)
+        if isinstance(pending_std, list) and pending_std:
+            std_copy = list(pending_std)
+            pending_std.clear()
+            _, std_merged = format_interrupt_batch(std_copy)
+            if std_merged.strip():
+                parts.insert(0, std_merged)
+
+        merged_text = "\n\n".join(parts)
+        entry_meta: dict[str, Any] = {
+            "interrupt_sources": ["science_reader_report"],
+            "science_reader_reports": [
+                {
+                    "source_id": str(it.get("source_id") or ""),
+                    "job_id": str(it.get("job_id") or ""),
+                    "buffer_id": str(it.get("buffer_id") or ""),
+                }
+                for it in batch_items
+            ],
+        }
+        entry = Entry(
+            messages=[{"role": "user", "content": merged_text}],
+            index=len(state.entries),
+            step=state.step,
+            system_generated=True,
+            metadata=entry_meta,
+        )
+        state.entries.append(entry)
+        state.dirty = True
+        state.done = False
+        emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+        # Wake PacingScheduler (cancelling any parked await_interrupts timer) without
+        # enqueueing a duplicate message on InterruptDelivery (empty message is a no-op there).
+        emit(InterruptQueued(message="", source="science_reader_report"))
+
+
 def _apply_ask_result(
     state: State,
     job: dict[str, Any],
@@ -1399,6 +1486,7 @@ def _apply_ask_result(
     buf_id = ""
     buf_note = ""
     if answers:
+        total_lines = len(answers.splitlines())
         bm = getattr(state, "buffer_manager", None)
         if bm is not None:
             buf_id, _ = bm.create_scratch_buffer(
@@ -1407,10 +1495,7 @@ def _apply_ask_result(
                 turn=int(getattr(state, "step", 0) or 0),
             )
             job["answer_buffer_id"] = buf_id
-            buf_note = (
-                f"\nFull answers ({len(answers):,} chars) stored in buffer `{buf_id}` "
-                f"— inspect with `view(buffer={buf_id!r})`."
-            )
+            buf_note = f"\nFull report ({len(answers):,} chars, {total_lines} lines) also stored in buffer `{buf_id}`."
 
     clean_summary = _clean_inline(summary)
     if src is not None:
@@ -1436,24 +1521,25 @@ def _apply_ask_result(
         summary=clean_summary,
     )
 
-    inline_cap = min(max(0, int(cfg.limits.max_inline_answer_chars)), MAX_SAFE_INLINE_ANSWER_CHARS)
-    if answers and inline_cap > 0 and len(answers) <= inline_cap:
+    rt = workbench_runtime(state)
+    if not rt.is_rlm_bridge:
+        publish_active_panels(state)
+    if answers:
         summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
         body = f"{header}{caution}{summary_line}{buf_note}\n\n{answers}"
-    elif answers and buf_id:
-        body = f"{header}{caution}\nSummary: {clean_summary or '(see buffer)'}{buf_note}"
-    elif answers:
-        # Fallback when buffer_manager is unavailable: include a bounded excerpt.
-        excerpt = answers[: min(len(answers), MAX_SAFE_INLINE_ANSWER_CHARS)].rstrip()
-        if len(excerpt) < len(answers):
-            excerpt += "…"
-        summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
-        body = f"{header}{caution}{summary_line}\n\n{excerpt}"
-    else:
-        body = f"{header}{caution}\nSummary: {clean_summary or '(no answer text returned)'}"
+        durable.pending_reader_reports.append(
+            {
+                "text": body,
+                "source_id": sid,
+                "job_id": job_id,
+                "buffer_id": buf_id,
+            }
+        )
+        state.dirty = True
+        emit(ScienceReportQueued(source_id=sid, job_id=job_id))
+        return
 
-    if not workbench_runtime(state).is_rlm_bridge:
-        publish_active_panels(state)
+    body = f"{header}{caution}\nSummary: {clean_summary or '(no answer text returned)'}"
     _queue_interrupt(state, emit, body)
 
 

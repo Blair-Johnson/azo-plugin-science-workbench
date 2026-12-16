@@ -52,11 +52,13 @@ from science_workbench_lib.corpus_driver import (
     WriteScienceBindingRequest,
     validate_corpus_segment,
 )
+from science_workbench_lib.databases import classify_corpus_polarity
 from science_workbench_lib.panels import publish_active_panels
 from science_workbench_lib.query_expr import (
     compile_where_expr,
     compute_sources_breakdown,
     group_source_records,
+    resolve_source_field,
     sort_source_records,
 )
 from science_workbench_lib.span_driver import (
@@ -982,7 +984,8 @@ class ListSources(_CasReadTool):
 
         Supports zero-cost querying, sorting, grouping, and value breakdowns over both canonical
         metadata (``year``, ``citations``, ``verification_status``, ``access_tier``, ``pinned``,
-        ``tags``, ``has_abstract``, ``has_fulltext``, ``span_count``) and persisted structured
+        ``tags``, ``has_abstract``, ``has_fulltext``, ``span_count``, ``reader_count``,
+        ``note_count``, ``scanned``) and persisted structured
         ``fields`` written by ``scan_abstracts`` or ``update_source``.
 
         Args:
@@ -1170,6 +1173,44 @@ class ListSources(_CasReadTool):
             f"{verified_n} verified, {ft_n} full_text{stale_bit}{org_str} | corpus={ckey}):"
         )
 
+        coverage_line = ""
+        if total > 0:
+            v_read = 0
+            v_spanned = 0
+            u_total = 0
+            u_scanned = 0
+            u_unscanned = 0
+            u_excluded = 0
+            no_abs = 0
+            for s in durable.sources.values():
+                has_abs = bool(resolve_source_field(s, "has_abstract", durable=durable, rt=rt))
+                if not has_abs:
+                    no_abs += 1
+                if s.get("verification_status") == "verified":
+                    if int(resolve_source_field(s, "reader_count", durable=durable, rt=rt) or 0) > 0:
+                        v_read += 1
+                    if int(resolve_source_field(s, "span_count", durable=durable, rt=rt) or 0) > 0:
+                        v_spanned += 1
+                else:
+                    u_total += 1
+                    if classify_corpus_polarity(s) == "negative":
+                        u_excluded += 1
+                    elif bool(resolve_source_field(s, "scanned", durable=durable, rt=rt)):
+                        u_scanned += 1
+                    else:
+                        u_unscanned += 1
+            cov_parts = [f"{verified_n} verified ({v_read} read, {v_spanned} w/ spans)"]
+            if u_total > 0:
+                u_bits = [f"{u_scanned} scanned", f"{u_unscanned} unscanned"]
+                if u_excluded:
+                    u_bits.append(f"{u_excluded} excluded")
+                if no_abs:
+                    u_bits.append(f"{no_abs} no-abstract")
+                cov_parts.append(f"{u_total} unverified ({', '.join(u_bits)})")
+            elif no_abs:
+                cov_parts.append(f"{no_abs} no-abstract")
+            coverage_line = "Coverage: " + " | ".join(cov_parts)
+
         breakdown_lines: list[str] = []
         if show_fields:
             breakdowns = compute_sources_breakdown(
@@ -1189,7 +1230,13 @@ class ListSources(_CasReadTool):
             if capped
             else "Use get_source(source_id) for tracked buffer IDs, provenance log, spans, fields, and notes."
         )
-        return "\n".join([header, *breakdown_lines, *body_lines, footer])
+        out_lines = [header]
+        if coverage_line:
+            out_lines.append(coverage_line)
+        out_lines.extend(breakdown_lines)
+        out_lines.extend(body_lines)
+        out_lines.append(footer)
+        return "\n".join(out_lines)
 
 
 class GetSource(_CasReadTool):

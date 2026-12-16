@@ -1070,7 +1070,8 @@ def test_panels_keybindings_and_slash_commands(tmp_path: Path) -> None:
         settings_by_key = {row["key"]: row for row in list_reply.payload["settings"]}
         assert "science_workbench.profiles.verifier" in settings_by_key
         assert "science_workbench.local_tools.ocr_command" in settings_by_key
-        assert "science_workbench.limits.max_inline_answer_chars" in settings_by_key
+        assert "science_workbench.limits.max_batch_questions" in settings_by_key
+        assert "science_workbench.limits.max_inline_answer_chars" not in settings_by_key
 
         sim.inject(
             SettingsRequest(
@@ -1410,7 +1411,8 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
         assert f"job={jid_a4}" in delivered
         # 1,200-char single-line Evidence was NOT cut in the middle!
         assert long_evidence in delivered
-        # Medium-large reader spilled cleanly to a buffer with NO redundant Preview and NO truncation!
+        # 12,000-char reader answer is delivered IN FULL via ScienceReportDelivery without truncation!
+        assert medium_huge_answers in delivered
         assert "Preview:" not in delivered
         assert "[Interrupt truncated by safety cap before delivery.]" not in delivered
         # Short reader BOTH stored in a buffer AND shown inline!
@@ -2956,3 +2958,66 @@ def test_worker_result_keys_never_collide_across_sessions_legacy_records_rewinds
         fs1.close()
         drv2.close()
         fs2.close()
+
+
+def test_science_report_delivery_untruncated_multireport_co_drain_and_reload_durability(tmp_path: Path) -> None:
+    """ScienceReportDelivery delivers full >40k-char reader reports untruncated, merges co-pending interrupts,
+    and preserves queued reports durably across shutdown/SessionRestored."""
+    sess, sim, frontend, drv, fs_drv, captured = _build_session(tmp_path)
+    try:
+        sim.inject(SessionReady(session_id="sess-full-report"))
+        sim.run_until_idle()
+
+        for i in (1, 2):
+            _run_tool(sim, "register_source", {"title": f"Deep Paper {i}", "authors": f"Author{i}", "year": 2026}, f"reg{i}")
+            _run_tool(
+                sim,
+                "set_source_text",
+                {"source_id": f"src_0{i}", "kind": "fulltext", "text": f"# Deep Paper {i}\nFull text {i}.\n"},
+                f"ft{i}",
+            )
+
+        _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q1?"]}, "ask1")
+        op1, _ = _captured_of(captured, SpawnSession)[-1]
+        _run_tool(sim, "ask_source", {"source_id": "src_02", "questions": ["Q2?"]}, "ask2")
+        op2, _ = _captured_of(captured, SpawnSession)[-1]
+
+        # Seed assistant entry and block delivery with active_llm + shutdown to verify durability.
+        sess.state.entries.append(
+            Entry(messages=[{"role": "assistant", "content": "Waiting for readers."}], index=len(sess.state.entries), step=1)
+        )
+        sess.state.shutdown = True
+
+        huge_1 = "\n".join(f"Paper1-Line-{i:03d}: " + ("exact-evidence " * 8).strip() for i in range(300))
+        huge_2 = "\n".join(f"Paper2-Line-{i:03d}: " + ("caveat-boundary " * 8).strip() for i in range(250))
+        assert len(huge_1) > 35_000
+        assert len(huge_2) > 30_000
+
+        sim.inject(IoCompleted(op_id=op1, value={"summary": "Paper 1 full report.", "outputs": {"answers": huge_1}}))
+        sim.inject(IoCompleted(op_id=op2, value={"summary": "Paper 2 full report.", "outputs": {"answers": huge_2}}))
+        sim.run_until_idle()
+
+        # Held durably in pending_reader_reports while shutdown=True.
+        assert len(workbench_state(sess.state).pending_reader_reports) == 2
+
+        # Co-queue a standard interrupt and simulate SessionRestored after reload.
+        sess.state.pending_interrupts.append("[Standard notice] Co-delivered with full reports.")
+        sess.state.shutdown = False
+        entries_before = len(sess.state.entries)
+        sim.inject(SessionRestored())
+        sim.run_until_idle()
+
+        # Exactly ONE merged system-generated user entry appended (no consecutive user entries).
+        assert len(sess.state.entries) == entries_before + 1
+        delivered = sess.state.entries[-1].messages[0]["content"]
+        assert sess.state.entries[-1].system_generated is True
+        assert sess.state.entries[-1].role == "user"
+        assert "[Standard notice] Co-delivered with full reports." in delivered
+        assert huge_1 in delivered
+        assert huge_2 in delivered
+        assert "[Interrupt truncated by safety cap before delivery.]" not in delivered
+        assert workbench_state(sess.state).pending_reader_reports == []
+        assert sess.state.pending_interrupts == []
+    finally:
+        drv.close()
+        fs_drv.close()

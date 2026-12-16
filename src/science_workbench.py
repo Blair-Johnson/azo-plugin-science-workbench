@@ -18,8 +18,10 @@ from agent_utils.core.state import State
 from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider, CloseBuffer
 from agent_utils.features.core import IoFence, ToolRunner
+from agent_utils.features.interrupts import InterruptDelivery
 from agent_zoo.events import EmitNotice, ReloadRequested
 from agent_zoo.features.turn.llm_caller import BeforeLLMGate, LLMCaller
+from agent_zoo.features.turn.pacing import PacingScheduler
 
 from science_workbench_lib.citation_renderer import (
     ScienceCitationRenderer,
@@ -72,6 +74,7 @@ from science_workbench_lib.tools import (
 from science_workbench_lib.workers import (
     AskSource,
     ScienceJobHandler,
+    ScienceReportDelivery,
     VerifySource,
 )
 
@@ -134,6 +137,7 @@ def science_workbench_feature() -> Feature:
             ScienceStartup(),
             ScienceIoObserver(),
             ScienceJobHandler(),
+            ScienceReportDelivery(),
             SciencePanelHandler(),
             ScienceCitationRenderer(),
             SciencePromptAddendum(),
@@ -169,6 +173,9 @@ def science_workbench_feature() -> Feature:
             ToolRunner,
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
+            ScienceReportDelivery,
+            InterruptDelivery,
+            PacingScheduler,
             BeforeLLMGate,
             ScienceDevReloadGate,
             LLMCaller,

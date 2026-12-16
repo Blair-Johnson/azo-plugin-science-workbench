@@ -23,6 +23,10 @@ from science_workbench_lib.state import (
 MAX_WHERE_LEN = 1000
 MAX_WHERE_NODES = 128
 
+_RETRIEVAL_ONLY_FIELD_KEYS: frozenset[str] = frozenset(
+    {"seed_overlap", "corpus_links", "shared_refs", "corpus_affinity"}
+)
+
 BUILTIN_SOURCE_FIELDS: frozenset[str] = frozenset(
     {
         "source_id",
@@ -43,6 +47,9 @@ BUILTIN_SOURCE_FIELDS: frozenset[str] = frozenset(
         "has_abstract",
         "has_fulltext",
         "span_count",
+        "reader_count",
+        "note_count",
+        "scanned",
     }
 )
 
@@ -59,9 +66,12 @@ _BUILTIN_SORT_KINDS: dict[str, str] = {
     "year": "number",
     "citations": "number",
     "span_count": "number",
+    "reader_count": "number",
+    "note_count": "number",
     "pinned": "boolean",
     "has_abstract": "boolean",
     "has_fulltext": "boolean",
+    "scanned": "boolean",
     "title": "string",
     "authors": "string",
     "venue": "string",
@@ -248,6 +258,24 @@ def resolve_source_field(
         if durable is not None and sid:
             return sum(1 for sp in (durable.spans or {}).values() if sp.get("source_id") == sid)
         return 0
+    if name == "reader_count":
+        rlog = src.get("reader_log")
+        if isinstance(rlog, list):
+            return sum(1 for entry in rlog if isinstance(entry, Mapping) and str(entry.get("status") or "") == "completed")
+        return 0
+    if name == "note_count":
+        if durable is not None and sid:
+            return sum(
+                1
+                for note in (durable.notes or {}).values()
+                if isinstance(note, Mapping) and sid in (note.get("source_ids") or ())
+            )
+        return 0
+    if name == "scanned":
+        fmap = src.get("fields")
+        if isinstance(fmap, Mapping):
+            return any(k not in _RETRIEVAL_ONLY_FIELD_KEYS for k in fmap)
+        return False
     if name in BUILTIN_SOURCE_FIELDS:
         return src.get(name)
 

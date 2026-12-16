@@ -190,6 +190,7 @@ class ScienceWorkbenchState:
     corpus_key: str = ""
     active_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     scan_plans: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pending_reader_reports: list[dict[str, Any]] = field(default_factory=list)
     active_view: str = "split"
     last_docked_view: str = "split"
     active_sources_tab: str = "sources"
@@ -206,6 +207,7 @@ def _fork_science_workbench_state(durable: ScienceWorkbenchState) -> ScienceWork
     copied = copy.deepcopy(durable)
     copied.active_jobs = {}
     copied.scan_plans = {}
+    copied.pending_reader_reports = []
     return copied
 
 

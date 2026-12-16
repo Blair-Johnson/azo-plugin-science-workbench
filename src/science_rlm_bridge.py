@@ -43,9 +43,11 @@ from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
 from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider
 from agent_utils.features.core import IoFence, RenderTransformRegistrar, ToolRunner
+from agent_utils.features.interrupts import InterruptDelivery
 from agent_zoo.core.feature_state import rlm_state, session_contract, session_state
 from agent_zoo.durability import acquire_turn_blocker, release_turn_blocker
 from agent_zoo.events import HistoryEdited, PacingCheck, SessionReady, UserEntriesAppended
+from agent_zoo.features.turn.pacing import PacingScheduler
 
 from science_workbench_lib.config import ScienceWorkbenchConfig, format_local_tools_guidance
 from science_workbench_lib.corpus_driver import (
@@ -93,6 +95,7 @@ from science_workbench_lib.tools import (
 from science_workbench_lib.workers import (
     AskSource,
     ScienceJobHandler,
+    ScienceReportDelivery,
     VerifySource,
     ensure_science_job_provider,
 )
@@ -350,6 +353,7 @@ def science_rlm_bridge_feature() -> Feature:
             ScienceRlmTranscriptMirror(),
             ScienceRlmPromptAddendum(),
             ScienceJobHandler(),
+            ScienceReportDelivery(),
             ScienceBufferSync(),
             _bridge_tool(RegisterSource()),
             _bridge_tool(SearchDatabases()),
@@ -378,6 +382,9 @@ def science_rlm_bridge_feature() -> Feature:
             ToolRunner,
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
+            ScienceReportDelivery,
+            InterruptDelivery,
+            PacingScheduler,
         ],
         drivers=[ScienceCorpusDriver, ScienceHttpDriver],
         durable_state=SCIENCE_WORKBENCH_DURABLE_SPEC,
