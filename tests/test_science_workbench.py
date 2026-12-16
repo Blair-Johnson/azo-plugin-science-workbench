@@ -3059,3 +3059,37 @@ def test_science_report_delivery_untruncated_multireport_co_drain_and_reload_dur
     finally:
         drv.close()
         fs_drv.close()
+
+
+def test_empty_failed_reader_logged_as_failed_and_excluded_from_reader_count(tmp_path: Path) -> None:
+    """An ask_source worker returning empty answers (e.g., 402 API crash) must be marked failed,
+    preserve prior last_reader_session_id, and NOT increment reader_count."""
+    from science_workbench_lib.query_expr import resolve_source_field
+
+    sess, sim, _frontend, drv, fs_drv, captured = _build_session(tmp_path)
+    try:
+        sim.inject(SessionReady(session_id="sess-reader-fail"))
+        sim.run_until_idle()
+
+        _run_tool(sim, "register_source", {"title": "Target Paper", "year": 2026}, "r1")
+        _run_tool(sim, "set_source_text", {"source_id": "src_01", "kind": "fulltext", "text": "# Target\nBody.\n"}, "r2")
+        _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q1?"]}, "a1")
+        op1, _ = _captured_of(captured, SpawnSession)[-1]
+
+        sim.inject(
+            IoCompleted(
+                op_id=op1,
+                value={"summary": "RLM task failed: ClientError: 402 RESOURCE_EXHAUSTED", "outputs": {}},
+            )
+        )
+        sim.run_until_idle()
+
+        src = workbench_state(sess.state).sources["src_01"]
+        assert src.get("last_reader_session_id", "") == ""
+        assert src["reader_log"][-1]["status"] == "failed"
+        assert "402 RESOURCE_EXHAUSTED" in src["reader_log"][-1]["error"]
+        assert resolve_source_field(src, "reader_count", durable=workbench_state(sess.state)) == 0
+        assert any("[Science reader failed:" in m for m in _all_interrupt_texts(sess))
+    finally:
+        drv.close()
+        fs_drv.close()

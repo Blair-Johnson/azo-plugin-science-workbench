@@ -261,7 +261,13 @@ def resolve_source_field(
     if name == "reader_count":
         rlog = src.get("reader_log")
         if isinstance(rlog, list):
-            return sum(1 for entry in rlog if isinstance(entry, Mapping) and str(entry.get("status") or "") == "completed")
+            return sum(
+                1
+                for entry in rlog
+                if isinstance(entry, Mapping)
+                and str(entry.get("status") or "") == "completed"
+                and not str(entry.get("summary") or "").lstrip().startswith("RLM task failed:")
+            )
         return 0
     if name == "note_count":
         if durable is not None and sid:

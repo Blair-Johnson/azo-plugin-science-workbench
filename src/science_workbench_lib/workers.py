@@ -1486,10 +1486,6 @@ def _apply_ask_result(
     sid = str(job.get("source_id") or "")
     job_id = str(job.get("job_id") or "")
     src = durable.sources.get(sid)
-    if src is not None:
-        src["last_reader_session_id"] = str(job.get("child_session_id") or "")
-        src["last_reader_text_sha256"] = str(job.get("text_sha256") or "")
-        src["last_reader_buffer"] = str(job.get("buffer_kind") or "fulltext")
 
     answers = str(outputs.get("answers") or "").strip()
     if not answers and outputs:
@@ -1501,6 +1497,44 @@ def _apply_ask_result(
     buf_kind = str(job.get("buffer_kind") or "fulltext")
     label = _short_source_label(src) if src is not None else sid
     job_part = f", job={job_id}" if job_id else ""
+    clean_summary = _clean_inline(summary)
+    rt = workbench_runtime(state)
+
+    if not answers:
+        err_msg = clean_summary or "Reader exited without returning answers."
+        job["status"] = "failed"
+        job["error"] = err_msg
+        if src is not None:
+            append_reader_log(
+                src,
+                job_id=job_id,
+                status="failed",
+                buffer_kind=buf_kind,
+                question_count=q_count,
+                error=err_msg,
+            )
+        _submit_cas_reader_log(
+            state,
+            source_id=sid,
+            job_id=job_id,
+            status="failed",
+            buffer_kind=buf_kind,
+            question_count=q_count,
+            child_session_id=str(job.get("child_session_id") or ""),
+            text_sha256=str(job.get("text_sha256") or ""),
+            error=err_msg,
+        )
+        if not rt.is_rlm_bridge:
+            publish_active_panels(state)
+        body = f"[Science reader failed: {label} ({q_count} {q_noun}, {buf_kind}{job_part})]\nError: {err_msg}"
+        _queue_interrupt(state, emit, body)
+        return
+
+    if src is not None:
+        src["last_reader_session_id"] = str(job.get("child_session_id") or "")
+        src["last_reader_text_sha256"] = str(job.get("text_sha256") or "")
+        src["last_reader_buffer"] = str(job.get("buffer_kind") or "fulltext")
+
     header = f"[Science reader complete: {label} ({q_count} {q_noun}, {buf_kind}{job_part})]"
     caution = (
         "\nNote: Answered from ABSTRACT ONLY (full text not yet acquired)."
@@ -1510,19 +1544,17 @@ def _apply_ask_result(
 
     buf_id = ""
     buf_note = ""
-    if answers:
-        total_lines = len(answers.splitlines())
-        bm = getattr(state, "buffer_manager", None)
-        if bm is not None:
-            buf_id, _ = bm.create_scratch_buffer(
-                answers,
-                path=f"<ask_source:{sid}:{job_id or 'reader'}>",
-                turn=int(getattr(state, "step", 0) or 0),
-            )
-            job["answer_buffer_id"] = buf_id
-            buf_note = f"\nFull report ({len(answers):,} chars, {total_lines} lines) also stored in buffer `{buf_id}`."
+    total_lines = len(answers.splitlines())
+    bm = getattr(state, "buffer_manager", None)
+    if bm is not None:
+        buf_id, _ = bm.create_scratch_buffer(
+            answers,
+            path=f"<ask_source:{sid}:{job_id or 'reader'}>",
+            turn=int(getattr(state, "step", 0) or 0),
+        )
+        job["answer_buffer_id"] = buf_id
+        buf_note = f"\nFull report ({len(answers):,} chars, {total_lines} lines) also stored in buffer `{buf_id}`."
 
-    clean_summary = _clean_inline(summary)
     if src is not None:
         append_reader_log(
             src,
@@ -1546,26 +1578,20 @@ def _apply_ask_result(
         summary=clean_summary,
     )
 
-    rt = workbench_runtime(state)
     if not rt.is_rlm_bridge:
         publish_active_panels(state)
-    if answers:
-        summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
-        body = f"{header}{caution}{summary_line}{buf_note}\n\n{answers}"
-        durable.pending_reader_reports.append(
-            {
-                "text": body,
-                "source_id": sid,
-                "job_id": job_id,
-                "buffer_id": buf_id,
-            }
-        )
-        state.dirty = True
-        emit(ScienceReportQueued(source_id=sid, job_id=job_id))
-        return
-
-    body = f"{header}{caution}\nSummary: {clean_summary or '(no answer text returned)'}"
-    _queue_interrupt(state, emit, body)
+    summary_line = f"\nSummary: {clean_summary}" if clean_summary else ""
+    body = f"{header}{caution}{summary_line}{buf_note}\n\n{answers}"
+    durable.pending_reader_reports.append(
+        {
+            "text": body,
+            "source_id": sid,
+            "job_id": job_id,
+            "buffer_id": buf_id,
+        }
+    )
+    state.dirty = True
+    emit(ScienceReportQueued(source_id=sid, job_id=job_id))
 
 
 # ---------------------------------------------------------------------------

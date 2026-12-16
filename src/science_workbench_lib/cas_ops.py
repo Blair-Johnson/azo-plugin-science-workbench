@@ -1503,18 +1503,20 @@ def apply_append_reader_log(
             "removed_buffers": [],
             "extra": {"missing_source": True},
         }
+    status = str(payload.get("status") or "completed")
     child_sid = str(payload.get("child_session_id") or "")
     text_sha = str(payload.get("text_sha256") or "")
-    if child_sid:
-        src["last_reader_session_id"] = child_sid
-    if text_sha:
-        src["last_reader_text_sha256"] = text_sha
-    if payload.get("buffer_kind"):
-        src["last_reader_buffer"] = str(payload.get("buffer_kind") or "fulltext")
+    if status == "completed":
+        if child_sid:
+            src["last_reader_session_id"] = child_sid
+        if text_sha:
+            src["last_reader_text_sha256"] = text_sha
+        if payload.get("buffer_kind"):
+            src["last_reader_buffer"] = str(payload.get("buffer_kind") or "fulltext")
     append_reader_log(
         src,
         job_id=str(payload.get("job_id") or ""),
-        status=str(payload.get("status") or "completed"),
+        status=status,
         buffer_kind=str(payload.get("buffer_kind") or "fulltext"),
         question_count=int(payload.get("question_count") or 0),
         buffer_id=str(payload.get("buffer_id") or ""),
