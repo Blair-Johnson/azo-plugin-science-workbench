@@ -59,6 +59,7 @@ _BRACKET_LIST_RE = re.compile(
 _AT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_@])@((?:src|span|note)_\d+)\b")
 
 _SINGLE_ID_RE = re.compile(r"^(src|span|note)_\d+$")
+_ANY_ID_RE = re.compile(r"\b(?:src|span|note)_\d+\b")
 
 
 def _uri_for_id(
@@ -141,13 +142,29 @@ def expand_science_citations(
     """
     if not text or not isinstance(text, str):
         return text
-    src_set = set(source_ids)
-    span_set = set(span_ids)
-    note_set = set(note_ids)
-    if not (src_set or span_set or note_set):
-        return text
     if "src_" not in text and "span_" not in text and "note_" not in text:
         return text
+    src_set = source_ids if isinstance(source_ids, Set) else set(source_ids)
+    span_set = span_ids if isinstance(span_ids, Set) else set(span_ids)
+    note_set = note_ids if isinstance(note_ids, Set) else set(note_ids)
+    if not (src_set or span_set or note_set):
+        return text
+
+    # Fast path: skip backreference/lookahead _PROTECTED_RE when no protected delimiter exists.
+    if (
+        "`" not in text
+        and "~" not in text
+        and "](" not in text
+        and "][" not in text
+        and "]:" not in text
+        and "://" not in text
+    ):
+        return _rewrite_prose_segment(
+            text,
+            source_ids=src_set,
+            span_ids=span_set,
+            note_ids=note_set,
+        )
 
     out: list[str] = []
     cursor = 0
@@ -193,6 +210,29 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
         durable = workbench_state(state)
         if not (durable.sources or durable.spans or durable.notes):
             return
+        rt = workbench_runtime(state)
+        id_sets = (
+            frozenset(durable.sources.keys()),
+            frozenset(durable.spans.keys()),
+            frozenset(durable.notes.keys()),
+        )
+        prev_sets = rt.citation_cache_sets
+        if prev_sets != id_sets:
+            if prev_sets is None:
+                rt.citation_cache.clear()
+            else:
+                changed_ids = (
+                    (prev_sets[0] ^ id_sets[0])
+                    | (prev_sets[1] ^ id_sets[1])
+                    | (prev_sets[2] ^ id_sets[2])
+                )
+                if changed_ids and rt.citation_cache:
+                    for key in [
+                        k for k, entry in rt.citation_cache.items()
+                        if not changed_ids.isdisjoint(entry[1])
+                    ]:
+                        del rt.citation_cache[key]
+            rt.citation_cache_sets = id_sets
         for entry in state.entries:
             if getattr(entry, "forgotten", False):
                 continue
@@ -210,9 +250,16 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
         if not messages:
             return messages
         durable = workbench_state(state)
-        src_ids = set(durable.sources.keys())
-        span_ids = set(durable.spans.keys())
-        note_ids = set(durable.notes.keys())
+        rt = workbench_runtime(state)
+        id_sets = rt.citation_cache_sets
+        if id_sets is None:
+            src_ids: Set[str] = durable.sources.keys()
+            span_ids: Set[str] = durable.spans.keys()
+            note_ids: Set[str] = durable.notes.keys()
+            cache: dict[str, Any] | None = None
+        else:
+            src_ids, span_ids, note_ids = id_sets
+            cache = rt.citation_cache
         if not (src_ids or span_ids or note_ids):
             return messages
 
@@ -221,12 +268,22 @@ class ScienceCitationRenderer(RenderTransformRegistrar):
         for msg in messages:
             content = msg.get("content") if isinstance(msg, dict) else None
             if isinstance(content, str) and content:
-                expanded = expand_science_citations(
-                    content,
-                    source_ids=src_ids,
-                    span_ids=span_ids,
-                    note_ids=note_ids,
-                )
+                if "src_" not in content and "span_" not in content and "note_" not in content:
+                    updated.append(msg)
+                    continue
+                if cache is not None and content in cache:
+                    expanded = cache[content][0]
+                else:
+                    expanded = expand_science_citations(
+                        content,
+                        source_ids=src_ids,
+                        span_ids=span_ids,
+                        note_ids=note_ids,
+                    )
+                    if cache is not None:
+                        if len(cache) >= 4096:
+                            cache.clear()
+                        cache[content] = (expanded, frozenset(_ANY_ID_RE.findall(content)))
                 if expanded != content:
                     new_msg = dict(msg)
                     new_msg["content"] = expanded

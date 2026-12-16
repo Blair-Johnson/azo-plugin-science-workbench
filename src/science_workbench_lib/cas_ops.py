@@ -153,6 +153,7 @@ def durable_from_manifest(
     *,
     corpus_key: str,
     blobs_by_buf: Mapping[str, str] | None = None,
+    populate_inline_abstracts: bool = True,
 ) -> tuple[ScienceWorkbenchState, ScienceWorkbenchRuntime, int]:
     """Construct an ephemeral ``(durable, rt, cas_version)`` from a disk manifest."""
     durable = ScienceWorkbenchState(corpus_key=corpus_key)
@@ -188,12 +189,13 @@ def durable_from_manifest(
                 rt.ref_texts[buf_id] = text
                 rt.ref_blob_shas[buf_id] = sha256_text(text)
 
-    for sid, src in durable.sources.items():
-        abs_buf = ref_abstract_buffer_id(sid)
-        abs_txt = str(src.get("abstract") or "").strip()
-        if abs_txt and abs_buf not in rt.ref_texts:
-            rt.ref_texts[abs_buf] = abs_txt
-            rt.ref_blob_shas[abs_buf] = sha256_text(abs_txt)
+    if populate_inline_abstracts:
+        for sid, src in durable.sources.items():
+            abs_buf = ref_abstract_buffer_id(sid)
+            abs_txt = str(src.get("abstract") or "").strip()
+            if abs_txt and abs_buf not in rt.ref_texts:
+                rt.ref_texts[abs_buf] = abs_txt
+                rt.ref_blob_shas[abs_buf] = sha256_text(abs_txt)
 
     return durable, rt, cas_version
 

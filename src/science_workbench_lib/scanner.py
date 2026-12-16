@@ -329,7 +329,6 @@ def filter_sources_for_scan(
     query: str = "",
     where: str = "",
     limit: int | None = None,
-    max_scan_sources: int = 200,
 ) -> dict[str, Any]:
     """Deterministically select corpus sources for ``scan_abstracts``."""
     vstatus_filter = validate_verification_status(verification_status) if verification_status else None
@@ -417,13 +416,10 @@ def filter_sources_for_scan(
             continue
         scannable.append(sid)
 
-    hard_cap = max(1, int(max_scan_sources))
-    effective_cap = hard_cap
-    if lim_val is not None:
-        effective_cap = max(1, min(hard_cap, lim_val))
+    effective_cap: int | None = max(1, lim_val) if lim_val is not None else None
 
     truncated_ids: list[str] = []
-    if len(scannable) > effective_cap:
+    if effective_cap is not None and len(scannable) > effective_cap:
         truncated_ids = scannable[effective_cap:]
         scannable = scannable[:effective_cap]
 
@@ -904,7 +900,7 @@ def _format_plan_target_buffer(
         f"- Scanner profile (/config): `{scanner_profile or '(session default model)'}`",
         f"- Scannable sources: {len(selection['scannable_ids'])} (1 LLM call per abstract; no batching)",
         f"- Skipped (no abstract): {len(selection['skipped_no_abstract'])}",
-        f"- Truncated by limit/cap: {len(selection['truncated_ids'])}",
+        f"- Truncated by limit: {len(selection['truncated_ids'])}",
         f"- Est. tokens (0% cache): ~{cost['est_input_tokens']:,} input + ~{cost['est_output_tokens']:,} output",
         "",
         "## Prompt",
@@ -935,7 +931,7 @@ def _format_plan_target_buffer(
         lines.append(", ".join(f"[{sid}]" for sid in selection["skipped_no_abstract"]))
     if selection["truncated_ids"]:
         lines.append("")
-        lines.append("## Truncated by Limit / Hard Cap")
+        lines.append("## Truncated by Limit")
         lines.append(", ".join(f"[{sid}]" for sid in selection["truncated_ids"]))
     return "\n".join(lines) + "\n"
 
@@ -2149,7 +2145,7 @@ class ScanAbstracts(Tool):
             pinned_only: If True, only consider pinned sources.
             query: Optional case-insensitive regex/substring pre-filter over title, authors, venue, and abstract.
             where: Optional filter expression over source metadata and previously saved scan ``fields`` (e.g. ``"relevant == true and citations >= 10"``) to cascade multi-stage scans.
-            limit: Optional cap on number of abstracts to include (also bounded by ``limits.max_scan_sources``).
+            limit: Optional caller-specified cap on number of abstracts to include (omit to scan all matching abstracts).
             filter_field: Optional boolean field name in ``schema`` (e.g. ``"relevant"``) used to count matches, rank matches first, and select items for ``tag_matches``.
             tag_matches: Optional tag applied automatically to sources where ``filter_field`` is truthy.
             sort_by: Optional ranking field (e.g. ``"-relevance_score"``, ``"-citations"``, ``"-year"``, or any scalar schema field; prefix ``"-"`` for descending, ``"+"`` for ascending). Defaults to descending ``relevance_score``/``score`` when present, otherwise descending ``citations``.
@@ -2693,7 +2689,6 @@ class ScanAbstracts(Tool):
                 query=str(args.get("query") or ""),
                 where=str(args.get("where") or ""),
                 limit=args.get("limit"),
-                max_scan_sources=cfg.limits.max_scan_sources,
             )
         except Exception as exc:
             _finish(f"ERROR: Invalid filter parameters: {exc}", error=True)
@@ -2774,8 +2769,12 @@ class ScanAbstracts(Tool):
             f"Scan plan ready (DRY RUN — 0 LLM calls executed): plan_id={plan_id}",
             f"- Scope: {len(scannable_ids)} scannable abstract(s) (1 isolated LLM call per abstract; no batching; "
             f"concurrency cap={cfg.limits.max_concurrent_scanners})",
-            f"- Skipped (no abstract): {len(selection['skipped_no_abstract'])} | "
-            f"Truncated by limit/cap ({selection['effective_cap']}): {len(selection['truncated_ids'])}",
+            (
+                f"- Skipped (no abstract): {len(selection['skipped_no_abstract'])} | "
+                f"Truncated by limit ({selection['effective_cap']}): {len(selection['truncated_ids'])}"
+                if selection["effective_cap"] is not None
+                else f"- Skipped (no abstract): {len(selection['skipped_no_abstract'])}"
+            ),
             f"- Estimated tokens (assuming 0% cache hits): ~{cost['est_input_tokens']:,} input + ~{cost['est_output_tokens']:,} output",
             "- Estimated cost brackets: " + " | ".join(bracket_parts),
             f"- Scanner profile (/config): {scanner_profile or '(not set — will inherit active session model)'}",

@@ -267,23 +267,6 @@ def _build_science_settings(ctx: SettingsContext) -> list[Setting]:
                 ),
             ),
         ),
-        Setting(
-            key="science_workbench.limits.max_scan_sources",
-            label="Max sources per scan_abstracts call",
-            kind="int",
-            min=1,
-            max=2000,
-            group=_GROUP,
-            help="Hard ceiling on how many abstracts can be planned/scanned in a single scan_abstracts call.",
-            get=lambda c: workbench_config(c.state).limits.max_scan_sources,
-            set=lambda c, v: _apply_config_update(
-                c,
-                lambda old: replace(
-                    old,
-                    limits=replace(old.limits, max_scan_sources=max(1, min(2000, int(v)))),
-                ),
-            ),
-        ),
     ]
 
 

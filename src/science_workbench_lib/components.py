@@ -303,7 +303,7 @@ class ScienceSetup:
         workbench_state(state)
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
-        if not workbench_runtime(state).is_rlm_bridge:
+        if not isinstance(event, RunToolCall) and not workbench_runtime(state).is_rlm_bridge:
             submit_parent_transcript_mirror(state)
         if isinstance(event, TurnSettled) and not workbench_runtime(state).is_rlm_bridge:
             _submit_bg_cas_sync(state)

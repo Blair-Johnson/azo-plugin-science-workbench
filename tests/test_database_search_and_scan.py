@@ -731,21 +731,24 @@ def test_config_and_settings_exclude_api_key_and_expose_scanner_profile(tmp_path
     assert cfg.profiles.scanner == ""
     assert cfg.databases.contact_email == ""
     assert cfg.limits.max_concurrent_scanners == 16
-    assert cfg.limits.max_scan_sources == 200
+    assert not hasattr(cfg.limits, "max_scan_sources")
+
+    # Legacy max_scan_sources in existing config.yaml is ignored gracefully.
+    legacy = ScienceWorkbenchConfig.from_dict({"limits": {"max_concurrent_scanners": 12, "max_scan_sources": 50}})
+    assert legacy.limits.max_concurrent_scanners == 12
 
     updated = ScienceWorkbenchConfig(
         profiles=ScienceProfilesConfig(scanner="fast-mini"),
         databases=ScienceDatabasesConfig(contact_email="lab@gtri.gatech.edu"),
-        limits=ScienceLimitsConfig(max_concurrent_scanners=8, max_scan_sources=150),
+        limits=ScienceLimitsConfig(max_concurrent_scanners=8),
     )
     save_config(updated, state_root)
     reloaded, _, _, _ = materialize_and_load_config(state_root)
     assert reloaded.profiles.scanner == "fast-mini"
     assert reloaded.databases.contact_email == "lab@gtri.gatech.edu"
     assert reloaded.limits.max_concurrent_scanners == 8
-    assert reloaded.limits.max_scan_sources == 150
 
-    # Check /config setting provider keys (no api key setting!).
+    # Check /config setting provider keys (no api key setting and no artificial max_scan_sources cap).
     providers = science_settings()
     sess, _sim, _ = _build_test_session(tmp_path)
     from agent_zoo.features.settings import SettingsContext
@@ -755,7 +758,7 @@ def test_config_and_settings_exclude_api_key_and_expose_scanner_profile(tmp_path
     assert "science_workbench.profiles.scanner" in setting_keys
     assert "science_workbench.databases.contact_email" in setting_keys
     assert "science_workbench.limits.max_concurrent_scanners" in setting_keys
-    assert "science_workbench.limits.max_scan_sources" in setting_keys
+    assert "science_workbench.limits.max_scan_sources" not in setting_keys
     assert not any("api_key" in k for k in setting_keys)
 
 
@@ -2083,3 +2086,74 @@ def test_rerank_weights_validation_per_provider_rank_and_compact_score_breakdown
     out = tc.result or ""
     assert "Score(k=10): 1.35*cit + 0.8*coup + 1.5*lex + 0.45*prov" in out
     assert "score=" in out and "coup=" in out and "lex=" in out
+
+
+def test_scan_abstracts_unbounded_without_limit_and_fast_targeted_cas_hydration(tmp_path: Path) -> None:
+    from science_workbench_lib.scanner import filter_sources_for_scan
+    from science_workbench_lib.state import ScienceWorkbenchRuntime, ScienceWorkbenchState
+    from science_workbench_lib.corpus_driver import _hydrate_blobs_for_op_unlocked, _write_blob_if_missing
+    from science_workbench_lib.citation_renderer import ScienceCitationRenderer
+    from agent_utils.core.events import RenderRequested
+    from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+
+    # 1. filter_sources_for_scan does NOT truncate >200 abstracts unless explicit limit is given.
+    durable = ScienceWorkbenchState(corpus_key="unbounded")
+    rt = ScienceWorkbenchRuntime()
+    for i in range(1, 251):
+        sid = f"src_{i:02d}"
+        durable.sources[sid] = {
+            "id": sid,
+            "title": f"Paper {i}",
+            "abstract": f"Abstract body for paper {i}.",
+            "verification_status": "unverified",
+            "access_tier": "abstract_only",
+            "tags": [],
+            "fields": {},
+        }
+    sel_all = filter_sources_for_scan(durable, rt)
+    assert len(sel_all["scannable_ids"]) == 250
+    assert sel_all["truncated_ids"] == []
+    assert sel_all["effective_cap"] is None
+
+    sel_lim = filter_sources_for_scan(durable, rt, limit=15)
+    assert len(sel_lim["scannable_ids"]) == 15
+    assert len(sel_lim["truncated_ids"]) == 235
+    assert sel_lim["effective_cap"] == 15
+
+    # 2. Targeted per-op blob hydration reads 0 blobs for update_claim_status and 1 blob for attribute_span.
+    cdir = tmp_path / "cdir"
+    d1, r1 = _write_blob_if_missing(cdir, "Full text of paper 1 with target passage.")
+    d2, r2 = _write_blob_if_missing(cdir, "Full text of paper 2 untouched.")
+    manifest = {
+        "sources": {
+            "src_01": {"id": "src_01", "fulltext_blob_rel": r1, "fulltext_sha256": d1},
+            "src_02": {"id": "src_02", "fulltext_blob_rel": r2, "fulltext_sha256": d2},
+        }
+    }
+    b_claim, pop_claim = _hydrate_blobs_for_op_unlocked(cdir, manifest, "update_claim_status", {"span_id": "span_01"})
+    assert b_claim == {} and pop_claim is False
+
+    b_span, pop_span = _hydrate_blobs_for_op_unlocked(
+        cdir, manifest, "attribute_span", {"source_id": "src_01", "target_buffer": "fulltext"}
+    )
+    assert list(b_span.keys()) == ["ref_src_01_fulltext"] and pop_span is False
+
+    # 3. ScienceCitationRenderer memoizes unchanged ID sets and invalidates immediately when a new ID is added.
+    sess, sim, _ = _build_test_session(tmp_path)
+    _run_tool(sim, "register_source", {"title": "Cached Paper", "year": 2026}, call_id="rc1")
+    from agent_utils.core.state import Entry
+
+    entry = Entry(index=len(sess.state.entries), step=1, messages=[{"role": "assistant", "content": "Check [src_01] and [src_02]."}])
+    sess.state.entries.append(entry)
+    sim.inject(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+    sim.run_until_idle()
+    out1 = entry.render(sess.state, channel=USER_RENDER_CHANNEL)[0]["content"]
+    assert "azo://panel/science.sources/item/src_01" in out1
+    assert "[src_02](" not in out1
+
+    # Register src_02 -> next RenderRequested must invalidate cache for entries referencing src_02!
+    _run_tool(sim, "register_source", {"title": "Second Paper", "year": 2026}, call_id="rc2")
+    sim.inject(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+    sim.run_until_idle()
+    out2 = entry.render(sess.state, channel=USER_RENDER_CHANNEL)[0]["content"]
+    assert "azo://panel/science.sources/item/src_02" in out2

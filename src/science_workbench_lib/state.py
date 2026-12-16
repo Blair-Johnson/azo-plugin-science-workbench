@@ -229,6 +229,11 @@ class ScienceWorkbenchRuntime:
     observe_ops: dict[OpId, str] = field(default_factory=dict)
     reobserve_timers: dict[OpId, tuple[str, int]] = field(default_factory=dict)
     reobserve_attempts: dict[str, int] = field(default_factory=dict)
+    # Ephemeral citation-rendering cache (keyed by exact registered ID frozensets; never serialized).
+    citation_cache_sets: tuple[frozenset[str], frozenset[str], frozenset[str]] | None = None
+    citation_cache: dict[str, str] = field(default_factory=dict)
+    # Set when mid-batch CAS mutations defer panel publish / RenderRequested until the last op settles.
+    cas_render_deferred: bool = False
     reconciled_key: tuple[str, int] | None = None
     ref_texts: dict[str, str] = field(default_factory=dict)
     ref_blob_shas: dict[str, str] = field(default_factory=dict)

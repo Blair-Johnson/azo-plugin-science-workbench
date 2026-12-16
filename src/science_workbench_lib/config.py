@@ -36,7 +36,6 @@ DEFAULT_MAX_SPAN_CHARS = 16_000
 DEFAULT_TOOL_PREVIEW_CHARS = 1500
 DEFAULT_MAX_CONCURRENT_VERIFIERS = 4
 DEFAULT_MAX_CONCURRENT_SCANNERS = 16
-DEFAULT_MAX_SCAN_SOURCES = 200
 
 DEFAULT_CONFIG_YAML = """\
 # Science Workbench Configuration
@@ -90,8 +89,6 @@ limits:
   max_concurrent_verifiers: 4
   # Maximum concurrent single-abstract LLM calls executed by scan_abstracts.
   max_concurrent_scanners: 16
-  # Hard ceiling on the number of abstracts planned/scanned in a single scan_abstracts call.
-  max_scan_sources: 200
 """
 
 
@@ -139,7 +136,6 @@ class ScienceLimitsConfig:
     tool_preview_chars: int = DEFAULT_TOOL_PREVIEW_CHARS
     max_concurrent_verifiers: int = DEFAULT_MAX_CONCURRENT_VERIFIERS
     max_concurrent_scanners: int = DEFAULT_MAX_CONCURRENT_SCANNERS
-    max_scan_sources: int = DEFAULT_MAX_SCAN_SOURCES
 
 
 @dataclass(frozen=True)
@@ -179,7 +175,6 @@ class ScienceWorkbenchConfig:
                 "tool_preview_chars": self.limits.tool_preview_chars,
                 "max_concurrent_verifiers": self.limits.max_concurrent_verifiers,
                 "max_concurrent_scanners": self.limits.max_concurrent_scanners,
-                "max_scan_sources": self.limits.max_scan_sources,
             },
         }
 
@@ -253,11 +248,6 @@ class ScienceWorkbenchConfig:
                 max_concurrent_scanners=_positive_int(
                     limits.get("max_concurrent_scanners"),
                     DEFAULT_MAX_CONCURRENT_SCANNERS,
-                    minimum=1,
-                ),
-                max_scan_sources=_positive_int(
-                    limits.get("max_scan_sources"),
-                    DEFAULT_MAX_SCAN_SOURCES,
                     minimum=1,
                 ),
             ),

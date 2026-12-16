@@ -844,6 +844,61 @@ def _hydrate_all_blobs_unlocked(cdir: Path, manifest: dict[str, Any]) -> dict[st
     return blobs
 
 
+def _hydrate_blobs_for_op_unlocked(
+    cdir: Path,
+    manifest: dict[str, Any] | None,
+    op: str,
+    payload: Mapping[str, Any],
+) -> tuple[dict[str, str], bool]:
+    """Hydrate only the blob(s) needed by a CAS mutation op (O(1) for metadata/claim/note ops).
+
+    Returns ``(blobs_by_buf, populate_inline_abstracts)``.
+    """
+    if manifest is None:
+        return {}, False
+    if op == "apply_import":
+        return _hydrate_all_blobs_unlocked(cdir, manifest), True
+
+    sources = manifest.get("sources") if isinstance(manifest.get("sources"), dict) else {}
+    target_sids: list[str] = []
+    target_kinds: tuple[str, ...] = ()
+
+    if op == "attribute_span":
+        sid = str(payload.get("source_id") or "").strip()
+        if sid:
+            target_sids.append(sid)
+            raw_target = str(payload.get("target_buffer") or "fulltext").strip().lower()
+            target_kinds = ("abstract",) if raw_target == "abstract" else ("fulltext",)
+    elif op in {"set_source_text", "ingest_verification"}:
+        sid = str(payload.get("source_id") or "").strip()
+        if sid:
+            target_sids.append(sid)
+            target_kinds = ("fulltext", "abstract")
+    elif op == "update_source" and payload.get("abstract") is not None:
+        sid = str(payload.get("source_id") or "").strip()
+        if sid:
+            target_sids.append(sid)
+            target_kinds = ("abstract",)
+    else:
+        return {}, False
+
+    blobs: dict[str, str] = {}
+    for sid in target_sids:
+        src = sources.get(sid)
+        if not isinstance(src, dict):
+            continue
+        for kind in target_kinds:
+            buf_id = ref_fulltext_buffer_id(sid) if kind == "fulltext" else ref_abstract_buffer_id(sid)
+            blob_rel = str(src.get(f"{kind}_blob_rel") or "").strip()
+            if blob_rel:
+                text = _read_blob(cdir, blob_rel)
+                if text is not None:
+                    blobs[buf_id] = text
+            elif kind == "abstract" and str(src.get("abstract") or "").strip():
+                blobs[buf_id] = str(src["abstract"])
+    return blobs, False
+
+
 def _persist_written_blobs_unlocked(
     cdir: Path,
     durable: Any,
@@ -1289,8 +1344,13 @@ def _run_cas_mutate(
                 "corpus_key": req.corpus_key,
             }
 
-        existing_blobs = _hydrate_all_blobs_unlocked(cdir, manifest) if manifest is not None else {}
-        durable, mem_rt, _ = durable_from_manifest(manifest, corpus_key=req.corpus_key, blobs_by_buf=existing_blobs)
+        existing_blobs, populate_inline_abs = _hydrate_blobs_for_op_unlocked(cdir, manifest, req.op, payload)
+        durable, mem_rt, _ = durable_from_manifest(
+            manifest,
+            corpus_key=req.corpus_key,
+            blobs_by_buf=existing_blobs,
+            populate_inline_abstracts=populate_inline_abs,
+        )
 
         if req.op == "register_source":
             outcome = apply_register_source(durable, mem_rt, payload)

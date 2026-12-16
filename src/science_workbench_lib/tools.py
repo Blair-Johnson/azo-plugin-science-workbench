@@ -342,6 +342,23 @@ def _submit_cas_sync_tool(
     tc.waiting_op = op
 
 
+def _has_pending_cas_mutate(rt: Any) -> bool:
+    return any(str(info.get("op_type") or "").startswith("cas_mutate:") for info in rt.corpus_ops.values())
+
+
+def _flush_cas_render_if_idle(state: State, emit: EmitFn, *, force: bool = False) -> None:
+    rt = workbench_runtime(state)
+    if _has_pending_cas_mutate(rt):
+        if force:
+            rt.cas_render_deferred = True
+        return
+    if force or rt.cas_render_deferred:
+        rt.cas_render_deferred = False
+        if not rt.is_rlm_bridge:
+            publish_active_panels(state)
+        emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+
+
 class _CasMutateTool(Tool):
     """Base class for Science Workbench tools executing atomic CAS corpus mutations."""
 
@@ -368,6 +385,7 @@ class _CasMutateTool(Tool):
         if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") == self._op_type:
             rt.corpus_ops.pop(op, None)
             state.io.cancel(op)
+            _flush_cas_render_if_idle(state, emit, force=False)
             _complete_tc_text(tc, f"ERROR: Timed out executing {self.name}.", 0.0, emit, error=True)
             return True
         return super().on_deadline(tc, state, emit)
@@ -402,10 +420,12 @@ class _CasMutateTool(Tool):
             event.stop()
             tc = pending["tc"]
             if isinstance(event, IoFailed):
+                _flush_cas_render_if_idle(state, emit, force=False)
                 _complete_tc_text(tc, f"ERROR: {event.error}", event.ts, emit, error=True)
                 return
             val = event.value if isinstance(event.value, Mapping) else {}
             if val.get("status") != "complete":
+                _flush_cas_render_if_idle(state, emit, force=False)
                 _complete_tc_text(
                     tc,
                     f"ERROR: {val.get('message') or val.get('result_text') or 'Corpus CAS operation failed.'}",
@@ -422,9 +442,9 @@ class _CasMutateTool(Tool):
                     blobs=val.get("blobs") or {},
                     removed_buffers=val.get("removed_buffers") or (),
                 )
-                if not rt.is_rlm_bridge:
-                    publish_active_panels(state)
-                emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+                _flush_cas_render_if_idle(state, emit, force=True)
+            else:
+                _flush_cas_render_if_idle(state, emit, force=False)
             _complete_tc_text(
                 tc,
                 str(val.get("result_text") or ""),
@@ -439,14 +459,19 @@ class _CasMutateTool(Tool):
                 rt.corpus_ops.pop(event.op_id, None)
                 pending["tc"].waiting_op = None
                 pending["tc"]._owner = None
+                _flush_cas_render_if_idle(state, emit, force=False)
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
             rt = workbench_runtime(state)
+            cancelled_any = False
             for op, info in list(rt.corpus_ops.items()):
                 if info.get("op_type") == self._op_type:
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
+                    cancelled_any = True
+            if cancelled_any:
+                _flush_cas_render_if_idle(state, emit, force=False)
 
 
 class _CasReadTool(Tool):
