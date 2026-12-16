@@ -15,6 +15,7 @@ from agent_utils.core.events import (
     RenderRequested,
     RunToolCall,
     SessionRestored,
+    ToolBatchCompleted,
     TurnSettled,
 )
 from agent_utils.core.io import FsWriteAtomic
@@ -293,19 +294,24 @@ def _submit_root_binding_write(state: State, corpus_key: str, *, root_session_id
 class ScienceSetup:
     """Keep durable state registered, namespaces bound, and TUI synced with CAS corpus updates."""
 
-    handles = (InputReceived, UserEntriesAppended, HistoryEdited, RunToolCall, TurnSettled)
+    handles = (InputReceived, UserEntriesAppended, HistoryEdited, RunToolCall, ToolBatchCompleted, TurnSettled)
     optional_reads = {"buffer_manager"}
     writes: set[str] = set()
     init: dict[str, Any] = {}
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
-        del emit
         workbench_state(state)
         bind_science_namespaces(state)
         ensure_science_job_provider(state)
-        if not isinstance(event, RunToolCall) and not workbench_runtime(state).is_rlm_bridge:
+        rt = workbench_runtime(state)
+        if isinstance(event, (ToolBatchCompleted, TurnSettled)) and rt.cas_render_deferred:
+            rt.cas_render_deferred = False
+            if not rt.is_rlm_bridge:
+                publish_active_panels(state)
+            emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+        if not isinstance(event, (RunToolCall, ToolBatchCompleted)) and not rt.is_rlm_bridge:
             submit_parent_transcript_mirror(state)
-        if isinstance(event, TurnSettled) and not workbench_runtime(state).is_rlm_bridge:
+        if isinstance(event, TurnSettled) and not rt.is_rlm_bridge:
             _submit_bg_cas_sync(state)
 
 

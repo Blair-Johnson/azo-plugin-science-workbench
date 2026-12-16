@@ -2157,3 +2157,114 @@ def test_scan_abstracts_unbounded_without_limit_and_fast_targeted_cas_hydration(
     sim.run_until_idle()
     out2 = entry.render(sess.state, channel=USER_RENDER_CHANNEL)[0]["content"]
     assert "azo://panel/science.sources/item/src_02" in out2
+
+
+def test_cas_tools_detach_cleanly_on_deadline_and_coalesce_mid_batch_renders(tmp_path: Path) -> None:
+    from agent_utils.core.events import IoCompleted, RunToolCall, ToolBatchCompleted
+    from agent_utils.core.state import ToolCall
+    from agent_utils.runtime.simulation import SimPending
+    from science_workbench_lib.corpus_driver import (
+        CorpusCasMutateRequest,
+        CorpusCasSyncRequest,
+        _run_cas_mutate,
+        _run_cas_sync,
+    )
+    from science_workbench_lib.state import workbench_runtime, workbench_state
+
+    sess, sim, _ = _build_test_session(tmp_path)
+    rt = workbench_runtime(sess.state)
+    emitted: list[Any] = []
+
+    # 1. _CasMutateTool.on_deadline detaches cleanly without cancelling the CAS op and notifies via InterruptQueued!
+    held_mut: list[tuple[Any, CorpusCasMutateRequest]] = []
+    orig_mut_handler = sim._handlers.get(CorpusCasMutateRequest)
+    sim.register_handler(
+        CorpusCasMutateRequest,
+        lambda op_id, req, _sim: (held_mut.append((op_id, req)), SimPending)[1],
+    )
+
+    tc_mut = ToolCall(id="det_mut_1", name="register_source", raw_args="{}", parsed_args={"title": "Detached Paper", "year": 2026})
+    sim.inject(RunToolCall(tool_call=tc_mut))
+    sim.run_until_idle()
+    assert len(held_mut) == 1
+    assert tc_mut.waiting_op is not None
+    op_id, mut_req = held_mut.pop(0)
+    owner = tc_mut._owner
+    assert owner is not None
+    assert owner.on_deadline(tc_mut, sess.state, emitted.append) is True
+    assert tc_mut.error is False
+    assert "Running in background (auto-notifies on completion)" in (tc_mut.result or "")
+    assert op_id in rt.corpus_ops and rt.corpus_ops[op_id].get("detached") is True
+
+    # Complete the held CAS op -> must commit [src_01] and deliver InterruptQueued!
+    mut_val = _run_cas_mutate(mut_req)
+    sim.inject(IoCompleted(op_id=op_id, value=mut_val))
+    sim.run_until_idle()
+    assert "src_01" in workbench_state(sess.state).sources
+    delivered_1 = [str(m.get("content") or "") for e in sess.state.entries for m in e.messages]
+    pending_1 = [str(getattr(m, "message", m)) for m in (getattr(sess.state, "pending_interrupts", ()) or ())]
+    assert any("[register_source completed]" in txt for txt in delivered_1 + pending_1)
+
+    # Restore normal mutate handler for step 3
+    if orig_mut_handler is not None:
+        sim.register_handler(CorpusCasMutateRequest, orig_mut_handler)
+
+    # 2. _CasReadTool.on_deadline also detaches cleanly and notifies via InterruptQueued!
+    held_sync: list[tuple[Any, CorpusCasSyncRequest]] = []
+    orig_sync_handler = sim._handlers.get(CorpusCasSyncRequest)
+    sim.register_handler(
+        CorpusCasSyncRequest,
+        lambda op_id, req, _sim: (held_sync.append((op_id, req)), SimPending)[1],
+    )
+
+    tc_read = ToolCall(id="det_read_1", name="list_sources", raw_args="{}", parsed_args={})
+    sim.inject(RunToolCall(tool_call=tc_read))
+    sim.run_until_idle()
+    assert len(held_sync) == 1
+    read_op, sync_req = held_sync.pop(0)
+    read_owner = tc_read._owner
+    assert read_owner is not None
+    assert read_owner.on_deadline(tc_read, sess.state, emitted.append) is True
+    assert tc_read.error is False
+    assert "Running in background (auto-notifies on completion)" in (tc_read.result or "")
+    assert read_op in rt.corpus_ops and rt.corpus_ops[read_op].get("detached") is True
+
+    sync_val = _run_cas_sync(sync_req)
+    sim.inject(IoCompleted(op_id=read_op, value=sync_val))
+    sim.run_until_idle()
+    delivered_2 = [str(m.get("content") or "") for e in sess.state.entries for m in e.messages]
+    pending_2 = [str(getattr(m, "message", m)) for m in (getattr(sess.state, "pending_interrupts", ()) or ())]
+    assert any("[list_sources completed]" in txt and "Detached Paper" in txt for txt in delivered_2 + pending_2)
+
+    if orig_sync_handler is not None:
+        sim.register_handler(CorpusCasSyncRequest, orig_sync_handler)
+
+    # 3. Mid-batch CAS mutations coalesce panel publishes / RenderRequested across a 2-tool batch into 1 flush!
+    import science_workbench_lib.tools as tools_mod
+    import science_workbench_lib.components as comp_mod
+
+    pub_calls: list[int] = []
+    orig_tools_pub = tools_mod.publish_active_panels
+    orig_comp_pub = comp_mod.publish_active_panels
+
+    def _spy_pub(st: Any, **kw: Any) -> Any:
+        pub_calls.append(1)
+        return orig_tools_pub(st, **kw)
+
+    tools_mod.publish_active_panels = _spy_pub
+    comp_mod.publish_active_panels = _spy_pub
+    try:
+        tc_a = ToolCall(id="mb_1", name="register_source", raw_args="{}", parsed_args={"title": "Mid-Batch A", "year": 2026})
+        tc_b = ToolCall(id="mb_2", name="register_source", raw_args="{}", parsed_args={"title": "Mid-Batch B", "year": 2026})
+        sess.state.pending_tool_calls = [tc_a, tc_b]
+        sess.state.tool_cursor = 0
+        rt.cas_render_deferred = False
+        sim.inject(RunToolCall(tool_call=tc_a))
+        sim.run_until_idle()
+        assert "src_02" in workbench_state(sess.state).sources
+        assert "src_03" in workbench_state(sess.state).sources
+        assert rt.cas_render_deferred is False
+        assert len(pub_calls) == 1  # Coalesced: 1 publish for 2 sequential CAS mutations!
+    finally:
+        tools_mod.publish_active_panels = orig_tools_pub
+        comp_mod.publish_active_panels = orig_comp_pub

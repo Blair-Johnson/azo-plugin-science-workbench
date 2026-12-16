@@ -32,6 +32,7 @@ from agent_utils.core.events import (
 )
 from agent_utils.core.pipeline import EmitFn
 from agent_utils.core.state import State, ToolCall
+from agent_utils.features.interrupts import InterruptQueued
 from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 from agent_utils.core.tool import Tool
 from agent_zoo.core.feature_state import session_state
@@ -342,13 +343,22 @@ def _submit_cas_sync_tool(
     tc.waiting_op = op
 
 
+def _has_more_batch_tools(state: State) -> bool:
+    pending = getattr(state, "pending_tool_calls", None) or ()
+    cursor = int(getattr(state, "tool_cursor", 0) or 0)
+    return cursor + 1 < len(pending)
+
+
 def _has_pending_cas_mutate(rt: Any) -> bool:
-    return any(str(info.get("op_type") or "").startswith("cas_mutate:") for info in rt.corpus_ops.values())
+    return any(
+        str(info.get("op_type") or "").startswith("cas_mutate:") and not info.get("detached")
+        for info in rt.corpus_ops.values()
+    )
 
 
 def _flush_cas_render_if_idle(state: State, emit: EmitFn, *, force: bool = False) -> None:
     rt = workbench_runtime(state)
-    if _has_pending_cas_mutate(rt):
+    if _has_more_batch_tools(state) or _has_pending_cas_mutate(rt):
         if force:
             rt.cas_render_deferred = True
         return
@@ -357,6 +367,19 @@ def _flush_cas_render_if_idle(state: State, emit: EmitFn, *, force: bool = False
         if not rt.is_rlm_bridge:
             publish_active_panels(state)
         emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+
+
+def _deliver_detached_tool_interrupt(
+    emit: EmitFn,
+    *,
+    tool_name: str,
+    text: str,
+    error: bool = False,
+) -> None:
+    tag = "failed" if error else "completed"
+    body = str(text or "").strip()
+    msg = f"[{tool_name} {tag}]\n{body}" if body else f"[{tool_name} {tag}]"
+    emit(InterruptQueued(message=msg, source="science-workbench"))
 
 
 class _CasMutateTool(Tool):
@@ -383,10 +406,19 @@ class _CasMutateTool(Tool):
         rt = workbench_runtime(state)
         op = tc.waiting_op
         if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") == self._op_type:
-            rt.corpus_ops.pop(op, None)
-            state.io.cancel(op)
-            _flush_cas_render_if_idle(state, emit, force=False)
-            _complete_tc_text(tc, f"ERROR: Timed out executing {self.name}.", 0.0, emit, error=True)
+            # Keep the in-flight CAS mutation alive so disk commits never orphan; notify asynchronously on completion.
+            rt.corpus_ops[op]["detached"] = True
+            _complete_tc_text(
+                tc,
+                (
+                    f"Running in background (auto-notifies on completion) | op={self.name} ({op})\n"
+                    f"{self.name} is still completing its corpus update on disk. "
+                    "Do not re-run it; you will be notified automatically when it finishes."
+                ),
+                0.0,
+                emit,
+                error=False,
+            )
             return True
         return super().on_deadline(tc, state, emit)
 
@@ -419,20 +451,23 @@ class _CasMutateTool(Tool):
             rt.corpus_ops.pop(event.op_id, None)
             event.stop()
             tc = pending["tc"]
+            detached = bool(pending.get("detached", False))
             if isinstance(event, IoFailed):
+                err_txt = f"ERROR: {event.error}"
                 _flush_cas_render_if_idle(state, emit, force=False)
-                _complete_tc_text(tc, f"ERROR: {event.error}", event.ts, emit, error=True)
+                if detached:
+                    _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=err_txt, error=True)
+                else:
+                    _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
             val = event.value if isinstance(event.value, Mapping) else {}
             if val.get("status") != "complete":
+                err_txt = f"ERROR: {val.get('message') or val.get('result_text') or 'Corpus CAS operation failed.'}"
                 _flush_cas_render_if_idle(state, emit, force=False)
-                _complete_tc_text(
-                    tc,
-                    f"ERROR: {val.get('message') or val.get('result_text') or 'Corpus CAS operation failed.'}",
-                    event.ts,
-                    emit,
-                    error=True,
-                )
+                if detached:
+                    _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=err_txt, error=True)
+                else:
+                    _complete_tc_text(tc, err_txt, event.ts, emit, error=True)
                 return
             if val.get("manifest") is not None:
                 apply_cas_snapshot(
@@ -442,23 +477,29 @@ class _CasMutateTool(Tool):
                     blobs=val.get("blobs") or {},
                     removed_buffers=val.get("removed_buffers") or (),
                 )
-                _flush_cas_render_if_idle(state, emit, force=True)
-            else:
+                if detached:
+                    rt.cas_render_deferred = False
+                    if not rt.is_rlm_bridge:
+                        publish_active_panels(state)
+                    emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
+                else:
+                    _flush_cas_render_if_idle(state, emit, force=True)
+            elif not detached:
                 _flush_cas_render_if_idle(state, emit, force=False)
-            _complete_tc_text(
-                tc,
-                str(val.get("result_text") or ""),
-                event.ts,
-                emit,
-                error=bool(val.get("is_error", False)),
-            )
+            res_text = str(val.get("result_text") or "")
+            is_err = bool(val.get("is_error", False))
+            if detached:
+                _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=res_text, error=is_err)
+            else:
+                _complete_tc_text(tc, res_text, event.ts, emit, error=is_err)
         elif isinstance(event, IoInterrupted):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == self._op_type:
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                if not pending.get("detached"):
+                    pending["tc"].waiting_op = None
+                    pending["tc"]._owner = None
                 _flush_cas_render_if_idle(state, emit, force=False)
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
@@ -466,7 +507,7 @@ class _CasMutateTool(Tool):
             rt = workbench_runtime(state)
             cancelled_any = False
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") == self._op_type:
+                if info.get("op_type") == self._op_type and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
                     cancelled_any = True
@@ -500,9 +541,18 @@ class _CasReadTool(Tool):
         rt = workbench_runtime(state)
         op = tc.waiting_op
         if op is not None and op in rt.corpus_ops and rt.corpus_ops[op].get("op_type") == self._op_type:
-            rt.corpus_ops.pop(op, None)
-            state.io.cancel(op)
-            _complete_tc_text(tc, f"ERROR: Timed out syncing corpus for {self.name}.", 0.0, emit, error=True)
+            rt.corpus_ops[op]["detached"] = True
+            _complete_tc_text(
+                tc,
+                (
+                    f"Running in background (auto-notifies on completion) | op={self.name} ({op})\n"
+                    f"{self.name} is still syncing the corpus from disk. "
+                    "Do not re-run it; you will be notified automatically when it finishes."
+                ),
+                0.0,
+                emit,
+                error=False,
+            )
             return True
         return super().on_deadline(tc, state, emit)
 
@@ -526,6 +576,7 @@ class _CasReadTool(Tool):
             rt.corpus_ops.pop(event.op_id, None)
             event.stop()
             tc: ToolCall = pending["tc"]
+            detached = bool(pending.get("detached", False))
             if isinstance(event, IoCompleted) and isinstance(event.value, Mapping):
                 val = event.value
                 if val.get("status") == "complete" and not val.get("unchanged") and val.get("manifest") is not None:
@@ -536,7 +587,7 @@ class _CasReadTool(Tool):
                         blobs=val.get("blobs") or {},
                         removed_buffers=val.get("removed_buffers") or (),
                     )
-                    if changed and not rt.is_rlm_bridge:
+                    if changed and not rt.is_rlm_bridge and not _has_more_batch_tools(state):
                         publish_active_panels(state)
             args = dict(tc.parsed_args or {})
             try:
@@ -548,20 +599,24 @@ class _CasReadTool(Tool):
             except Exception as exc:
                 out = f"ERROR: {exc}"
                 is_err = True
-            _complete_tc_text(tc, out, event.ts, emit, error=is_err)
+            if detached:
+                _deliver_detached_tool_interrupt(emit, tool_name=self.name, text=out, error=is_err)
+            else:
+                _complete_tc_text(tc, out, event.ts, emit, error=is_err)
         elif isinstance(event, IoInterrupted):
             rt = workbench_runtime(state)
             pending = rt.corpus_ops.get(event.op_id)
             if pending is not None and pending.get("op_type") == self._op_type:
                 rt.corpus_ops.pop(event.op_id, None)
-                pending["tc"].waiting_op = None
-                pending["tc"]._owner = None
+                if not pending.get("detached"):
+                    pending["tc"].waiting_op = None
+                    pending["tc"]._owner = None
         elif isinstance(event, InterruptRequested):
             if not getattr(event, "cancel_tools", True):
                 return
             rt = workbench_runtime(state)
             for op, info in list(rt.corpus_ops.items()):
-                if info.get("op_type") == self._op_type:
+                if info.get("op_type") == self._op_type and not info.get("detached"):
                     rt.corpus_ops.pop(op, None)
                     state.io.cancel(op)
 
