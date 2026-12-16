@@ -3222,7 +3222,7 @@ def test_attribute_span_autocompiler_paragraph_expansion_nudge_and_revalidation(
         src_panel = build_sources_panel(durable)
         cat_panel = build_catalog_panel(durable)
         assert "0/1 verified" in (src_panel.badge or "")
-        assert "1 full" in (src_panel.badge or "")
+        assert "1 full text" in (src_panel.badge or "")
         assert "2 stale" in (src_panel.badge or "")
         assert src_panel.badge == cat_panel.badge
         assert "verified" not in (src_panel.collapsed_summary or "")

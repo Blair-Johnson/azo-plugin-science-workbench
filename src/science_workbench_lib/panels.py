@@ -117,7 +117,7 @@ def _header_badge_summary(durable: ScienceWorkbenchState) -> str:
         return "0 sources"
     bits = [
         f"{st['verified_sources']}/{total} verified",
-        f"{st['fulltext_sources']} full",
+        f"{st['fulltext_sources']} full text",
     ]
     if st["stale_spans"]:
         bits.append(f"{st['stale_spans']} stale")
