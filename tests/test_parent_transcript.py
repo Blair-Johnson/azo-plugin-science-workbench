@@ -126,6 +126,7 @@ def _append_entry(sess: Session, messages: list[dict[str, Any]], *, system_gener
 def test_render_prose_transcript_chronological_and_strips_tools_thinking_and_system(tmp_path: Path) -> None:
     sess, _sim = _make_science_parent(tmp_path, tmp_path / "sr")
     _append_entry(sess, [{"role": "user", "content": "--- USER ---\nFocus only on 2026 frontier models.\n--- END USER ---"}])
+    # Intermediate tool-calling preamble (OpenAI tool_calls + Anthropic tool_use) must be omitted as noise.
     _append_entry(
         sess,
         [
@@ -133,10 +134,23 @@ def test_render_prose_transcript_chronological_and_strips_tools_thinking_and_sys
                 "role": "assistant",
                 "content": [
                     {"type": "thinking", "text": "INTERNAL SCRATCHPAD MUST NOT APPEAR"},
-                    {"type": "text", "text": "Understood, I will focus exclusively on 2026 models."},
+                    {"type": "text", "text": "INTERMEDIATE PREAMBLE SHOULD BE SKIPPED"},
                     {"type": "tool_use", "name": "search_databases", "input": {"query": "secret"}},
                 ],
                 "tool_calls": [{"id": "tc1", "function": {"name": "search_databases", "arguments": "{}"}}],
+            }
+        ],
+    )
+    # Substantive final assistant reply (no tool calls) with thinking block -> prose kept, thinking stripped.
+    _append_entry(
+        sess,
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "text": "FINAL THINKING MUST NOT APPEAR"},
+                    {"type": "text", "text": "Understood, I will focus exclusively on 2026 models."},
+                ],
             }
         ],
     )
@@ -144,11 +158,27 @@ def test_render_prose_transcript_chronological_and_strips_tools_thinking_and_sys
     _append_entry(sess, [{"role": "user", "content": "[System]: await_interrupts timed out"}], system_generated=True)
     _append_entry(sess, [{"role": "assistant", "content": ""}])
     _append_entry(sess, [{"role": "user", "content": "--- USER ---\nBy 'frontier' I mean GPT-5.6+ and Opus 5.5+.\n--- END USER ---"}])
+    # Anthropic tool_use-only block (no top-level tool_calls key) must also be skipped as intermediate preamble.
+    _append_entry(
+        sess,
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "ANTHROPIC PREAMBLE SHOULD BE SKIPPED"},
+                    {"type": "tool_use", "name": "list_sources", "input": {}},
+                ],
+            }
+        ],
+    )
     _append_entry(sess, [{"role": "assistant", "content": "Got it, filtering strictly to GPT-5.6+ and Opus 5.5+."}])
 
     rendered = render_prose_transcript(sess.state)
     assert "System prompt that must NOT leak." not in rendered
     assert "INTERNAL SCRATCHPAD" not in rendered
+    assert "FINAL THINKING MUST NOT APPEAR" not in rendered
+    assert "INTERMEDIATE PREAMBLE SHOULD BE SKIPPED" not in rendered
+    assert "ANTHROPIC PREAMBLE SHOULD BE SKIPPED" not in rendered
     assert "HUGE RAW TOOL OUTPUT" not in rendered
     assert "search_databases" not in rendered
     assert "await_interrupts" not in rendered

@@ -488,6 +488,7 @@ def _build_ask_prompt(
         "- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n"
         "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor regex spans via `attribute_span`.\n"
         "- Organize your report with clear `##` Markdown headings (one per question) and include a dedicated final `## Limitations, Scope Conditions & Counter-Evidence` section summarizing boundary conditions, negative results, and methodological caveats.\n"
+        "- If a question is ambiguous or depends on undefined terminology/scope from the parent research discussion, inspect `view(buffer=\"parent_transcript\", line_ranges=\"-150:\")` (user messages and final assistant replies from the parent session) to disambiguate intent — never cite `parent_transcript` as paper evidence.\n"
         "- If the text does NOT state the answer to a question, explicitly say **\"Not stated in the provided text.\"** — never speculate or fill in from outside memory.\n"
         "- Write your complete structured answers into a local scratch buffer and call `finish_rlm(outputs={local_buf: \"answers\"}, summary=...)` with a brief 1-2 sentence summary for the reader log (your full report will be delivered verbatim to the main researcher)."
     )
@@ -537,6 +538,7 @@ def _build_interactive_reader_system_message(
         "You are in a live **interactive** `science-reader` session with a human researcher.",
         "- Answer the user's questions directly in normal conversation grounded strictly in the paper text below.",
         "- Cite exact numbers, equations, tables, section headers, and short verbatim quotes; clearly state when something is not reported in the paper.",
+        "- If the user refers to prior context or terminology from the main research session, inspect `view(buffer=\"parent_transcript\", line_ranges=\"-150:\")` to disambiguate scope — never cite `parent_transcript` as paper evidence.",
     ]
     if extra_prompt.strip():
         parts.append(extra_prompt.strip())

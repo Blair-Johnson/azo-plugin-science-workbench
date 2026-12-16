@@ -1,8 +1,9 @@
 """Pure Sans-I/O chronological prose-only parent transcript helpers for ``science-reader``.
 
 Renders a parent session's conversation into clean top-down Markdown containing ONLY
-user prose and assistant prose — omitting system prompts, tool calls, tool results,
-reasoning/thinking blocks, and system-generated interrupt notices.
+human user messages and substantive final assistant responses — omitting intermediate
+tool-calling preambles, system prompts, tool calls, tool results, reasoning/thinking
+blocks, and system-generated interrupt notices.
 
 Parents mirror the trimmed prose atomically to:
 ``<state_root>/projects/<project>/plugins/science-workbench/transcripts/<session_id>.md``
@@ -38,6 +39,21 @@ _SYSTEM_NOTICE_LINE_RE = re.compile(
     r"^\[(?:System|RLM job|Science |Terminal command|web_fetch_local|web_search_local|Interrupt |Agent messages|From )[^\]]*\]",
 )
 _OMITTED_BLOCK_TYPES = frozenset({"thinking", "reasoning", "redacted_thinking", "tool_use", "tool_result"})
+_TOOL_CALL_BLOCK_TYPES = frozenset({"tool_use", "function_call"})
+
+
+def _assistant_msg_has_tool_calls(msg: Mapping[str, Any]) -> bool:
+    """Return True if an assistant message dispatches tool calls (intermediate preamble turn)."""
+    if msg.get("tool_calls") or msg.get("function_call"):
+        return True
+    content = msg.get("content")
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+        for block in content:
+            if isinstance(block, Mapping):
+                btype = str(block.get("type") or "").strip().lower()
+                if btype in _TOOL_CALL_BLOCK_TYPES:
+                    return True
+    return False
 
 
 def _extract_prose_content(content: Any) -> str:
@@ -116,10 +132,11 @@ def _entry_is_system_interrupt(entry: Any) -> bool:
 
 
 def render_prose_transcript(state: State) -> str:
-    """Render ``state.entries`` in top-down chronological order as prose-only Markdown.
+    """Render ``state.entries`` in top-down chronological order as compressed prose-only Markdown.
 
-    Includes ONLY user messages and assistant prose; omits system prompts, forgotten entries,
-    tool calls, tool results, reasoning/thought blocks, and system-generated interrupt messages.
+    Includes ONLY human user messages and substantive final assistant responses (no tool calls);
+    omits intermediate tool-calling preambles, system prompts, forgotten entries, tool calls,
+    tool results, reasoning/thought blocks, and system-generated interrupt messages.
     """
     entries = getattr(state, "entries", ()) or ()
     blocks: list[tuple[str, str]] = []
@@ -135,6 +152,8 @@ def render_prose_transcript(state: State) -> str:
                 continue
             role = str(msg.get("role") or "").strip().lower()
             if role in {"system", "developer", "tool"}:
+                continue
+            if role == "assistant" and _assistant_msg_has_tool_calls(msg):
                 continue
             prose = _extract_prose_content(msg.get("content")).strip()
             if not prose:
