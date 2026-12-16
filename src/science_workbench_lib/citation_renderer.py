@@ -1,10 +1,12 @@
 """Automatic ``USER_RENDER_CHANNEL`` citation hyperlink rendering & dynamic prompt context.
 
 - ``ScienceCitationRenderer`` expands registered ``[src_XX]``, ``[span_XX]``, ``[note_XX]``
-  (including comma-separated lists like ``[src_01, src_04]`` and ``@src_XX`` handles) into
+  (including comma-separated lists like ``[src_01, src_04]``, ``@src_XX`` handles, bare prose IDs,
+  and standalone backticked citation tokens like `` `[src_01]` `` or `` `src_01` ``) into
   clickable ``azo://panel/science.sources/...`` Markdown links on ``USER_RENDER_CHANNEL`` only,
   without ever mutating ``MODEL_RENDER_CHANNEL`` or stored ``state.entries``.
-- Fenced code blocks, inline code spans, and existing Markdown links are strictly preserved.
+- Fenced code blocks, multi-token inline code expressions, buffer names, raw URLs, and existing
+  Markdown links are strictly preserved.
 - Unregistered IDs are left untouched as plain text so fabricated IDs never become fake links.
 - ``SciencePromptAddendum`` injects static user-configured ``local_tools`` extraction guidance
   and corpus/buffer usage pointers into ``MODEL_RENDER_CHANNEL`` system prompt rendering,
@@ -55,7 +57,7 @@ _PROTECTED_RE = re.compile(
 _PROSE_CITATION_RE = re.compile(
     r"\[(?P<blist>(?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*)\](?!\(|\[)"
     r"|(?<![A-Za-z0-9_@])@(?P<at>(?:src|span|note)_\d+)\b"
-    r"|(?<![A-Za-z0-9_@/\[])(?P<bare>(?:src|span|note)_\d+)(?![A-Za-z0-9_\]\(])"
+    r"|(?<![A-Za-z0-9_@/\[.-])(?P<bare>(?:src|span|note)_\d+)(?![A-Za-z0-9_\]\(/-]|\.[A-Za-z0-9_])"
 )
 
 # Match an inline-code span whose ENTIRE body is purely a citation token or citation list:
@@ -206,9 +208,10 @@ def expand_science_citations(
     span_ids: Iterable[str],
     note_ids: Iterable[str],
 ) -> str:
-    """Expand registered ``[src_XX]``, ``[span_XX]``, ``[note_XX]``, and ``@id`` into clickable links.
+    """Expand registered ``[src_XX]``, ``[span_XX]``, ``[note_XX]``, ``@id``, bare prose IDs, and
+    standalone backticked citation tokens into clickable links.
 
-    Preserves fenced code blocks, inline code, existing Markdown links, and raw URLs.
+    Preserves fenced code blocks, multi-token inline code, buffer names, existing Markdown links, and raw URLs.
     """
     if not text or not isinstance(text, str):
         return text

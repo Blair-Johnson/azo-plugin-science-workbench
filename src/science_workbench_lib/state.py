@@ -1160,6 +1160,22 @@ class SpanMatchError(ValueError):
         self.code = code
 
 
+def _parse_positive_occurrence(occurrence: Any) -> int | None:
+    if occurrence is None:
+        return None
+    if isinstance(occurrence, bool):
+        raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+    if isinstance(occurrence, int):
+        if occurrence < 1:
+            raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+        return occurrence
+    if isinstance(occurrence, str) and occurrence.strip().isdigit():
+        val = int(occurrence.strip())
+        if val >= 1:
+            return val
+    raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+
+
 def match_regex_span(
     text: str,
     start_regex: str,
@@ -1186,8 +1202,7 @@ def match_regex_span(
             "regex_too_long",
             f"Regex anchor exceeds {MAX_REGEX_PATTERN_LEN} characters.",
         )
-    if occurrence is not None and (isinstance(occurrence, bool) or int(occurrence) < 1):
-        raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+    occ_val = _parse_positive_occurrence(occurrence)
 
     try:
         start_pat = re.compile(start_regex, re.MULTILINE)
@@ -1208,18 +1223,18 @@ def match_regex_span(
                 return sm.start(), em.end()
         return None
 
-    if occurrence is not None:
-        idx = int(occurrence) - 1
+    if occ_val is not None:
+        idx = occ_val - 1
         if idx >= len(start_matches):
             raise SpanMatchError(
                 "occurrence_out_of_range",
-                f"start_regex matched {len(start_matches)} time(s), but occurrence={occurrence} was requested.",
+                f"start_regex matched {len(start_matches)} time(s), but occurrence={occ_val} was requested.",
             )
         chosen = _pair_for_start(start_matches[idx])
         if chosen is None:
             raise SpanMatchError(
                 "end_no_match",
-                f"end_regex did not match at or after occurrence {occurrence} of start_regex.",
+                f"end_regex did not match at or after occurrence {occ_val} of start_regex.",
             )
     else:
         candidates: list[tuple[int, int]] = []
@@ -1302,14 +1317,14 @@ def _expand_to_paragraph_boundaries(
     """Expand ``(char_start, char_end)`` outward to enclosing blank-line paragraph boundaries."""
     n = len(text)
     para_start = 0
-    for m in re.finditer(r"\n[ \t]*\n", text[:char_start]):
+    for m in re.finditer(r"\r?\n[ \t\f]*\r?\n", text[:char_start]):
         para_start = m.end()
-    while para_start < char_start and text[para_start] in " \t\r\n":
+    while para_start < char_start and text[para_start].isspace():
         para_start += 1
 
-    m_after = re.search(r"\n[ \t]*\n", text[char_end:])
+    m_after = re.search(r"\r?\n[ \t\f]*\r?\n", text[char_end:])
     para_end = (char_end + m_after.start()) if m_after is not None else n
-    while para_end > char_end and text[para_end - 1] in " \t\r\n":
+    while para_end > char_end and text[para_end - 1].isspace():
         para_end -= 1
 
     if para_start == char_start and para_end == char_end:
@@ -1317,6 +1332,18 @@ def _expand_to_paragraph_boundaries(
     if para_end - para_start > max_span_chars:
         return char_start, char_end, False
     return para_start, para_end, True
+
+
+def _escape_slice_within_limit(raw_slice: str, *, from_end: bool = False, max_len: int = MAX_REGEX_PATTERN_LEN) -> str:
+    """Safely escape a prefix or suffix of ``raw_slice`` without ever slicing mid-escape sequence."""
+    limit = min(len(raw_slice), 180)
+    while limit > 0:
+        sub = raw_slice[-limit:] if from_end else raw_slice[:limit]
+        esc = re.escape(sub)
+        if len(esc) <= max_len:
+            return esc
+        limit = max(0, limit - max(1, (len(esc) - max_len + 1) // 2))
+    return ""
 
 
 def _compile_self_healing_pair(
@@ -1333,14 +1360,12 @@ def _compile_self_healing_pair(
         raise SpanMatchError("empty_match", "Matched span contains only whitespace.")
 
     # Try progressively wider opening/closing literal token windows for self-healing uniqueness.
-    window_sizes = [6, 10, 16, 24, 36]
-    if len(tokens) not in window_sizes:
-        window_sizes.append(len(tokens))
+    window_sizes = list(dict.fromkeys(min(w, len(tokens)) for w in (6, 10, 16, 24, 36, len(tokens))))
 
     fallback: tuple[str, str, int | None, dict[str, Any]] | None = None
     for w in window_sizes:
-        s_toks = tokens[: min(w, len(tokens))]
-        e_toks = tokens[max(0, len(tokens) - w) :]
+        s_toks = tokens[:w]
+        e_toks = tokens[len(tokens) - w :]
         s_re = r"\s+".join(re.escape(t) for t in s_toks)
         e_re = r"\s+".join(re.escape(t) for t in e_toks)
         if len(s_re) > MAX_REGEX_PATTERN_LEN or len(e_re) > MAX_REGEX_PATTERN_LEN:
@@ -1383,12 +1408,21 @@ def _compile_self_healing_pair(
     if fallback is not None:
         return fallback
 
-    # Final exact character-slice boundary fallback (strictly within MAX_REGEX_PATTERN_LEN).
-    head_len = min(len(slice_text), 180)
-    tail_len = min(len(slice_text), 180)
-    s_re = re.escape(slice_text[:head_len])[:MAX_REGEX_PATTERN_LEN]
-    e_re = re.escape(slice_text[-tail_len:])[:MAX_REGEX_PATTERN_LEN]
-    s_pat = re.compile(s_re, re.MULTILINE)
+    # Final exact character-slice boundary fallback (never slices mid-escape, prefers occurrence=None).
+    s_re = _escape_slice_within_limit(slice_text, from_end=False)
+    e_re = _escape_slice_within_limit(slice_text, from_end=True)
+    if not s_re or not e_re:
+        raise SpanMatchError("compile_failed", "Could not compile unique self-healing anchors for the matched passage.")
+    try:
+        res_u = match_regex_span(tracked_text, s_re, e_re, occurrence=None, max_span_chars=max_span_chars)
+        if res_u["char_start"] == char_start and res_u["char_end"] == char_end:
+            return s_re, e_re, None, res_u
+    except SpanMatchError:
+        pass
+    try:
+        s_pat = re.compile(s_re, re.MULTILINE)
+    except re.error as exc:
+        raise SpanMatchError("compile_failed", f"Could not compile fallback start anchor: {exc}") from exc
     occ = 1
     for idx, sm in enumerate(s_pat.finditer(tracked_text), start=1):
         if sm.start() == char_start:
@@ -1420,9 +1454,7 @@ def resolve_attribute_span_anchors(
     """
     if not isinstance(tracked_text, str) or not tracked_text:
         raise SpanMatchError("empty_buffer", "Tracked buffer is empty.")
-    if occurrence is not None and (isinstance(occurrence, bool) or int(occurrence) < 1):
-        raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
-    occ_int = int(occurrence) if occurrence is not None else None
+    occ_int = _parse_positive_occurrence(occurrence)
 
     has_quote = bool(str(quote or "").strip())
     has_lit_pair = bool(str(start_text or "").strip() or str(end_text or "").strip())
@@ -1442,14 +1474,22 @@ def resolve_attribute_span_anchors(
 
     if has_quote:
         clean_q = str(quote).strip()
+        q_tokens = clean_q.split()
+        if sum(len(t) for t in q_tokens) + max(0, len(q_tokens) - 1) > max_span_chars:
+            raise SpanMatchError(
+                "span_too_large",
+                f"quote exceeds max span length ({max_span_chars:,} chars); use start_text + end_text for long passages.",
+            )
         matches: list[re.Match[str]] = []
         for flex in (False, True):
             pat_str = compile_literal_anchor_regex(clean_q, typographic_flex=flex)
             if not pat_str:
                 continue
-            matches = list(re.finditer(pat_str, tracked_text, re.MULTILINE))
-            if matches:
-                break
+            cand_matches = list(re.finditer(pat_str, tracked_text, re.MULTILINE))
+            if cand_matches:
+                matches = cand_matches
+                if occ_int is None or occ_int <= len(matches):
+                    break
         if not matches:
             raise SpanMatchError(
                 "quote_no_match",
@@ -1513,7 +1553,7 @@ def resolve_attribute_span_anchors(
                 break
             except SpanMatchError as exc:
                 last_err = exc
-                if exc.code not in {"start_no_match", "end_no_match"}:
+                if exc.code not in {"start_no_match", "end_no_match", "occurrence_out_of_range"}:
                     raise
         if matched_raw is None:
             assert last_err is not None

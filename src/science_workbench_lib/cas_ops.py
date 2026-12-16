@@ -1054,25 +1054,54 @@ def apply_remove_source(
     }
 
 
-def _span_standalone_nudge(quote: str, line_start: int, line_end: int) -> str:
+def _parse_strict_bool(value: Any, name: str) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{name} must be a boolean (true or false).")
+
+
+def _span_standalone_nudge(
+    quote: str,
+    line_start: int,
+    line_end: int,
+    *,
+    expanded: bool = False,
+    expand_requested: bool = False,
+) -> str:
     """Nudge callers toward meaningful, standalone evidence passages rather than tiny sentence fragments."""
     trimmed = str(quote or "").strip()
     if not trimmed:
         return ""
-    is_table_or_list = trimmed.startswith(("|", "- ", "* ", "1."))
+    is_table_or_list = (
+        trimmed.startswith(("|", "- ", "* "))
+        or bool(re.match(r"^\d+\.\s", trimmed))
+        or "\n|" in trimmed
+        or trimmed.endswith("|")
+    )
     starts_mid_sentence = bool(trimmed) and trimmed[0].islower() and not is_table_or_list
     ends_mid_sentence = (
         bool(trimmed)
         and not is_table_or_list
-        and trimmed[-1] not in ".!?:;)]}\"'"
+        and trimmed[-1] not in ".!?:;)]}\"'”’$*_|"
     )
-    if len(trimmed) < 240 or (len(trimmed) < 420 and (starts_mid_sentence or ends_mid_sentence)):
-        reason = "short" if len(trimmed) < 240 else "mid-sentence fragment"
+    is_short = len(trimmed) < 240
+    is_mid = len(trimmed) < 420 and (starts_mid_sentence or ends_mid_sentence)
+    if (expanded or expand_requested) and not is_mid:
+        return ""
+    if is_short or is_mid:
+        reason = "short" if is_short else "mid-sentence fragment"
         loc = f"L{line_start}" if line_start == line_end else f"L{line_start}-L{line_end}"
+        tip = (
+            "tip: use start_text/end_text to span surrounding paragraphs"
+            if (expanded or expand_requested)
+            else "tip: use start_text/end_text for multi-paragraph spans or pass expand_paragraphs=True"
+        )
         return (
             f"\nNote: Captured span is {reason} ({len(trimmed)} chars, {loc}) and may lack standalone context "
-            "when a human browses the Spans panel — prefer capturing a complete paragraph, subsection, or "
-            "full table (tip: use start_text/end_text for multi-paragraph spans or pass expand_paragraphs=True)."
+            f"when a human browses the Spans panel — prefer capturing a complete paragraph, subsection, or "
+            f"full table ({tip})."
         )
     return ""
 
@@ -1170,7 +1199,17 @@ def apply_attribute_span(
     end_text = str(args.get("end_text") or "")
     start_regex = str(args.get("start_regex") or "")
     end_regex = str(args.get("end_regex") or "")
-    expand_paragraphs = bool(args.get("expand_paragraphs", False))
+    try:
+        expand_paragraphs = _parse_strict_bool(args.get("expand_paragraphs"), "expand_paragraphs")
+    except ValueError as exc:
+        return {
+            "mutated": False,
+            "is_error": True,
+            "result_text": f"ERROR: {exc}",
+            "written_blobs": {},
+            "removed_buffers": [],
+            "extra": {},
+        }
     raw_target = str(args.get("target_buffer") or "fulltext").strip()
     occurrence = args.get("occurrence")
 
@@ -1270,7 +1309,13 @@ def apply_attribute_span(
     line_str = f"L{ls}" if ls == le else f"L{ls}-L{le}"
     quote_prev, _ = preview_text(matched["quote"], 180)
     exp_tag = ", paragraph-expanded" if expanded else ""
-    nudge = _span_standalone_nudge(matched["quote"], ls, le)
+    nudge = _span_standalone_nudge(
+        matched["quote"],
+        ls,
+        le,
+        expanded=expanded,
+        expand_requested=expand_paragraphs,
+    )
     return {
         "mutated": True,
         "is_error": False,
@@ -1535,7 +1580,7 @@ def apply_append_reader_log(
             "removed_buffers": [],
             "extra": {"missing_source": True},
         }
-    status = str(payload.get("status") or "completed")
+    status = str(payload.get("status") or "completed").strip() or "completed"
     child_sid = str(payload.get("child_session_id") or "")
     text_sha = str(payload.get("text_sha256") or "")
     if status == "completed":

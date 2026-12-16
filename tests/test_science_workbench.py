@@ -3230,3 +3230,126 @@ def test_attribute_span_autocompiler_paragraph_expansion_nudge_and_revalidation(
     finally:
         drv.close()
         fs_drv.close()
+
+
+def test_pass7_review_regressions_crlf_formfeed_validation_citations_and_extract_failure(tmp_path: Path) -> None:
+    """Cover Pass-7 review findings: CRLF + form-feed paragraph expansion, strict arg validation,
+    bare citation boundary hygiene, captioned table & already-expanded nudges, and extract_result_failure routing."""
+    from science_workbench_lib.query_expr import resolve_source_field
+
+    # 1. Bare citation hygiene: filenames, hyphenated IDs, paths, and dotted attrs stay untouched!
+    raw = (
+        "See src_01. Also (src_01, span_01), **src_01**, and `src_01`.\n"
+        "Preserve src_01.pdf, foo-src_01, src_01-draft, src_01/fulltext, obj.src_01, and [`src_01`](https://example.com).\n"
+    )
+    rendered = expand_science_citations(raw, source_ids={"src_01"}, span_ids={"span_01"}, note_ids=set())
+    assert "See [src_01](azo://panel/science.sources/item/src_01)." in rendered
+    assert "([src_01](azo://panel/science.sources/item/src_01), [span_01](azo://panel/science.sources/tab/claims/item/span_01))" in rendered
+    assert "**[src_01](azo://panel/science.sources/item/src_01)**" in rendered
+    assert "Preserve src_01.pdf, foo-src_01, src_01-draft, src_01/fulltext, obj.src_01, and [`src_01`](https://example.com)." in rendered
+
+    sess, sim, _frontend, drv, fs_drv, captured = _build_session(tmp_path)
+    try:
+        sim.inject(SessionReady(session_id="sess-pass7"))
+        sim.run_until_idle()
+
+        # 2. CRLF + pdftotext form-feed (\x0c) paragraph expansion + captioned Markdown table + mixed occurrence flex!
+        crlf_text = (
+            "Intro paragraph one.\r\n\r\n"
+            "\x0cPage 2 reports 31% break rate on content feedback across five systems.\r\n\r\n"
+            "Table 1: Main evaluation results across models and benchmarks.\r\n"
+            "| Model | Accuracy | Recall |\r\n"
+            "|---|---|---|\r\n"
+            "| Alpha | 92.1% | 88.4% |\r\n"
+            "| Beta | 85.0% | 81.2% |\r\n\r\n"
+            "Appendix repeats 31\\% break rate in a second check.\r\n"
+        )
+        _run_tool(sim, "register_source", {"title": "CRLF Paper", "year": 2026}, "r1")
+        _run_tool(sim, "set_source_text", {"source_id": "src_01", "kind": "fulltext", "text": crlf_text}, "r2")
+
+        # CRLF + \x0c expands ONLY the enclosing paragraph (not the whole doc!) and trims \x0c cleanly,
+        # suppressing short-span nudge because expand_paragraphs=True already expanded the full paragraph.
+        tc_crlf = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Page 2 break rate.",
+                "quote": "31% break rate on content feedback",
+                "expand_paragraphs": True,
+            },
+            "s_crlf",
+        )
+        assert not tc_crlf.error
+        assert "paragraph-expanded" in tc_crlf.result
+        assert "Captured span is short" not in tc_crlf.result
+        sp_crlf = workbench_state(sess.state).spans["span_01"]
+        assert sp_crlf["quote"].startswith("Page 2 reports")
+        assert "\x0c" not in sp_crlf["quote"]
+        assert "Table 1" not in sp_crlf["quote"]
+
+        # Captioned Markdown table ending in `|` should NOT trigger a false mid-sentence fragment nudge!
+        tc_tbl = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Table 1 accuracy results.",
+                "start_text": "Table 1: Main evaluation results",
+                "end_text": "| Beta | 85.0% | 81.2% |",
+            },
+            "s_tbl",
+        )
+        assert not tc_tbl.error
+        assert "mid-sentence fragment" not in tc_tbl.result
+
+        # Mixed exact (31%) + LaTeX (31\%) occurrence=2 retries typographic_flex=True cleanly!
+        tc_occ2 = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Appendix repeat of 31% break rate.",
+                "quote": "31% break rate",
+                "occurrence": 2,
+                "expand_paragraphs": True,
+            },
+            "s_occ2",
+        )
+        assert not tc_occ2.error
+        assert "Appendix repeats 31\\%" in workbench_state(sess.state).spans["span_03"]["quote"]
+
+        # 3. Strict arg validation: path+quote, expand_paragraphs="false", occurrence=[1], occurrence=1.5 all fail cleanly!
+        for call_id, bad_args, expected_substr in (
+            ("b1", {"source_id": "src_01", "claim": "c", "path": "x.txt", "prefix": "a", "suffix": "b", "quote": "Intro"}, "Cannot combine"),
+            ("b2", {"source_id": "src_01", "claim": "c", "quote": "Intro paragraph one.", "expand_paragraphs": "false"}, "boolean"),
+            ("b3", {"source_id": "src_01", "claim": "c", "quote": "Intro paragraph one.", "occurrence": [1]}, "positive 1-indexed integer"),
+            ("b4", {"source_id": "src_01", "claim": "c", "quote": "Intro paragraph one.", "occurrence": 1.5}, "positive 1-indexed integer"),
+        ):
+            tc_bad = _run_tool(sim, "attribute_span", bad_args, call_id)
+            assert tc_bad.error, f"{call_id} should have errored"
+            assert expected_substr in tc_bad.result
+
+        # 4. extract_result_failure routing: metadata={"failed": True, "error": ...} fails even with stale non-empty outputs!
+        _run_tool(sim, "ask_source", {"source_id": "src_01", "questions": ["Q1?"]}, "ask_fail")
+        op_a, _ = _captured_of(captured, SpawnSession)[-1]
+        sim.inject(
+            IoCompleted(
+                op_id=op_a,
+                value={
+                    "summary": "RLM task failed: 402",
+                    "outputs": {"answers": "stale partial output"},
+                    "metadata": {"failed": True, "error": "402 RESOURCE_EXHAUSTED"},
+                },
+            )
+        )
+        sim.run_until_idle()
+        src = workbench_state(sess.state).sources["src_01"]
+        assert src.get("last_reader_session_id", "") == ""
+        assert src["reader_log"][-1]["status"] == "failed"
+        assert "402 RESOURCE_EXHAUSTED" in src["reader_log"][-1]["error"]
+        assert resolve_source_field(src, "reader_count", durable=workbench_state(sess.state)) == 0
+        assert any("[Science reader failed:" in m for m in _all_interrupt_texts(sess))
+    finally:
+        drv.close()
+        fs_drv.close()

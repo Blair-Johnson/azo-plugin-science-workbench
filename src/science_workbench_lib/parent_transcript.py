@@ -51,7 +51,7 @@ def _assistant_msg_has_tool_calls(msg: Mapping[str, Any]) -> bool:
         for block in content:
             if isinstance(block, Mapping):
                 btype = str(block.get("type") or "").strip().lower()
-                if btype in _TOOL_CALL_BLOCK_TYPES:
+                if btype in _TOOL_CALL_BLOCK_TYPES or bool(block.get("function_call")):
                     return True
     return False
 

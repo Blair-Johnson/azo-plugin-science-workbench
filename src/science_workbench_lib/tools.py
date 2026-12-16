@@ -1908,7 +1908,30 @@ class AttributeSpan(_CasMutateTool):
             _complete_tc_text(tc, "ERROR: claim must be a non-empty string.", event.ts, emit, error=True)
             return
 
-        if path and not (quote_arg or start_text or end_text or start_regex or end_regex):
+        has_tracked_anchors = bool(quote_arg or start_text or end_text or start_regex or end_regex)
+        has_file_anchors = bool(path or prefix or suffix)
+        if has_file_anchors and has_tracked_anchors:
+            _complete_tc_text(
+                tc,
+                "ERROR: Cannot combine auxiliary file mode (path/prefix/suffix) with tracked-buffer anchors (quote/start_text/end_text/start_regex/end_regex).",
+                event.ts,
+                emit,
+                error=True,
+            )
+            return
+
+        raw_expand = args.get("expand_paragraphs")
+        if raw_expand is not None and not isinstance(raw_expand, bool):
+            _complete_tc_text(
+                tc,
+                "ERROR: expand_paragraphs must be a boolean (true or false).",
+                event.ts,
+                emit,
+                error=True,
+            )
+            return
+
+        if path:
             if "\x00" in path:
                 _complete_tc_text(tc, "ERROR: path contains NUL byte.", event.ts, emit, error=True)
                 return
@@ -1961,7 +1984,7 @@ class AttributeSpan(_CasMutateTool):
             "end_text": end_text,
             "start_regex": start_regex,
             "end_regex": end_regex,
-            "expand_paragraphs": bool(args.get("expand_paragraphs", False)),
+            "expand_paragraphs": bool(raw_expand) if raw_expand is not None else False,
             "target_buffer": str(args.get("target_buffer") or "fulltext").strip(),
             "occurrence": args.get("occurrence"),
             "location": location,

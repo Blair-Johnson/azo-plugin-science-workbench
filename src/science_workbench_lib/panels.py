@@ -700,7 +700,7 @@ def build_sources_panel(
             ),
             TabSpec(
                 id="claims",
-                label=f"Claims & Spans ({len(durable.spans)})",
+                label=f"Spans ({len(durable.spans)})",
                 body=SplitNode(
                     direction="horizontal",
                     ratio=58,
@@ -875,7 +875,7 @@ def build_catalog_panel(
         tabs=(
             TabSpec(
                 id="all",
-                label=f"All Sources ({len(all_sources)})",
+                label=f"All ({len(all_sources)})",
                 body=SplitNode(
                     direction="horizontal",
                     ratio=56,
@@ -901,14 +901,14 @@ def build_catalog_panel(
             ),
             TabSpec(
                 id="claims",
-                label=f"Claims & Provenance ({len(durable.spans)})",
+                label=f"Spans ({len(durable.spans)})",
                 body=SplitNode(
                     direction="horizontal",
                     ratio=54,
                     first=catalog_claims_table,
                     second=SelectedDetailNode(
                         source_id="catalog_claims_table",
-                        empty_markdown="*No attributed claims yet. Use `attribute_span` to anchor regex spans.*",
+                        empty_markdown="*No attributed claims yet. Use `attribute_span` to anchor verbatim spans.*",
                     ),
                 ),
             ),

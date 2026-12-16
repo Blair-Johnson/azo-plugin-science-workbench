@@ -76,6 +76,7 @@ from agent_zoo.features.rlm.models import (
     ExternalRLMJobProvider,
     ExternalRLMJobView,
     extract_result_doc,
+    extract_result_failure,
     register_external_rlm_job_provider,
 )
 from agent_zoo.features.ui_panels import notify_panel
@@ -486,7 +487,7 @@ def _build_ask_prompt(
         "- The complete unabbreviated source text is provided directly below in your prompt context — read all of it carefully.\n"
         "- Answer EVERY numbered question thoroughly, precisely, and grounded strictly in the provided text.\n"
         "- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n"
-        "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor regex spans via `attribute_span`.\n"
+        "- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor verbatim spans via `attribute_span`.\n"
         "- Organize your report with clear `##` Markdown headings (one per question) and include a dedicated final `## Limitations, Scope Conditions & Counter-Evidence` section summarizing boundary conditions, negative results, and methodological caveats.\n"
         "- If a question is ambiguous or depends on undefined terminology/scope from the parent research discussion, inspect `view(buffer=\"parent_transcript\", line_ranges=\"-150:\")` (user messages and final assistant replies from the parent session) to disambiguate intent — never cite `parent_transcript` as paper evidence.\n"
         "- If the text does NOT state the answer to a question, explicitly say **\"Not stated in the provided text.\"** — never speculate or fill in from outside memory.\n"
@@ -1489,7 +1490,7 @@ def _apply_ask_result(
 
     answers = str(outputs.get("answers") or "").strip()
     if not answers and outputs:
-        answers = str(next(iter(outputs.values())) or "").strip()
+        answers = next((str(v).strip() for v in outputs.values() if str(v or "").strip()), "")
 
     questions = job.get("questions") or []
     q_count = len(questions)
@@ -1503,6 +1504,7 @@ def _apply_ask_result(
     if not answers:
         err_msg = clean_summary or "Reader exited without returning answers."
         job["status"] = "failed"
+        job["summary"] = ""
         job["error"] = err_msg
         if src is not None:
             append_reader_log(
@@ -2413,6 +2415,10 @@ class ScienceJobHandler:
                 rt.cancel_ops.pop(op_id, None)
                 state.io.cancel(op_id)
         doc = extract_result_doc(raw_doc)
+        failure_err = extract_result_failure(doc)
+        if failure_err is not None:
+            self._fail_worker_job(job, failure_err, state, emit)
+            return
         outputs: dict[str, str] = {}
         raw_outputs = doc.get("outputs")
         if isinstance(raw_outputs, Mapping):
