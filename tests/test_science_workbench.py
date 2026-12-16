@@ -538,7 +538,9 @@ def test_citation_renderer_pure_and_pipeline_projection(tmp_path: Path) -> None:
         "[src_01]: https://example.com/ref-def-untouched\n"
         "Unregistered [src_99] stays plain.\n"
         "Already linked [src_01](https://example.com) stays untouched.\n"
-        "Inline code `[src_01]` stays untouched.\n"
+        "Standalone backticked `[src_01]`, `[src_01, span_01]`, and `note_01` become clickable.\n"
+        "Bare prose src_01 and span_01 link, while ref_src_01_fulltext and scispan_span_01 do not.\n"
+        "Code call `get_source('src_01')` and unregistered `[src_99]` stay untouched.\n"
         "```python\n"
         "x = '[src_01]' # fenced code untouched\n"
         "```\n"
@@ -551,7 +553,17 @@ def test_citation_renderer_pure_and_pipeline_projection(tmp_path: Path) -> None:
     assert "[@note_01](azo://panel/science.sources/tab/notes/item/note_01)" in out
     assert "Unregistered [src_99] stays plain." in out
     assert "Already linked [src_01](https://example.com) stays untouched." in out
-    assert "Inline code `[src_01]` stays untouched." in out
+    assert (
+        "Standalone backticked [src_01](azo://panel/science.sources/item/src_01), "
+        "[src_01](azo://panel/science.sources/item/src_01), [span_01](azo://panel/science.sources/tab/claims/item/span_01), "
+        "and [note_01](azo://panel/science.sources/tab/notes/item/note_01) become clickable."
+    ) in out
+    assert (
+        "Bare prose [src_01](azo://panel/science.sources/item/src_01) and "
+        "[span_01](azo://panel/science.sources/tab/claims/item/span_01) link, "
+        "while ref_src_01_fulltext and scispan_span_01 do not."
+    ) in out
+    assert "Code call `get_source('src_01')` and unregistered `[src_99]` stay untouched." in out
     assert "x = '[src_01]' # fenced code untouched" in out
 
     # Pipeline integration: USER_RENDER_CHANNEL expands, MODEL_RENDER_CHANNEL & stored entry untouched!
@@ -3090,6 +3102,131 @@ def test_empty_failed_reader_logged_as_failed_and_excluded_from_reader_count(tmp
         assert "402 RESOURCE_EXHAUSTED" in src["reader_log"][-1]["error"]
         assert resolve_source_field(src, "reader_count", durable=workbench_state(sess.state)) == 0
         assert any("[Science reader failed:" in m for m in _all_interrupt_texts(sess))
+    finally:
+        drv.close()
+        fs_drv.close()
+
+
+def test_attribute_span_autocompiler_paragraph_expansion_nudge_and_revalidation(tmp_path: Path) -> None:
+    """Verify literal `quote`, literal `start_text`..`end_text`, `expand_paragraphs=True`, typographic/LaTeX flex,
+    exact verbatim provenance, self-healing `stale` invalidation, ambiguity line numbers, and short-span nudges."""
+    from science_workbench_lib.panels import build_catalog_panel, build_sources_panel
+
+    sess, sim, _frontend, drv, fs_drv, _captured = _build_session(tmp_path)
+    try:
+        sim.inject(SessionReady(session_id="sess-span-auto"))
+        sim.run_until_idle()
+
+        paper_text = (
+            "# Empirical Study\n\n"
+            "Section 3.1 presents our main evaluation across 830 queries and 100,195 documents. "
+            "Break rates average 31\\% under content feedback and 21\\% under format feedback, "
+            "even when local incorporation exceeds 90\\%. This finding holds across five distinct systems "
+            "and persists through four iterative revision rounds.\n\n"
+            "Section 3.2 examines ablation controls with a repeated marker: Table 1 summary.\n\n"
+            "Section 4 concludes with a second mention of Table 1 summary and exact caveats about "
+            "the evaluation methodology, sample size constraints, and temporal drift across providers.\n"
+        )
+        _run_tool(sim, "register_source", {"title": "Empirical Study", "year": 2026}, "r1")
+        _run_tool(sim, "set_source_text", {"source_id": "src_01", "kind": "fulltext", "text": paper_text}, "r2")
+
+        # 1. Literal `quote` with LaTeX `\%` flex (caller passes plain `%`!) + short-span standalone nudge!
+        tc_short = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Break rates average 31% under content feedback.",
+                "quote": "Break rates average 31% under content feedback and 21% under format feedback",
+            },
+            "s1",
+        )
+        assert not tc_short.error
+        assert "Attributed [span_01]" in tc_short.result
+        assert "Captured span is short" in tc_short.result
+        sp1 = workbench_state(sess.state).spans["span_01"]
+        # Exact verbatim slice from source (preserves `\%` from the source!)
+        assert sp1["quote"] == "Break rates average 31\\% under content feedback and 21\\% under format feedback"
+        assert sp1["start_regex"] and sp1["end_regex"]
+
+        # 2. Same anchor with `expand_paragraphs=True` captures the entire standalone paragraph with ZERO short-span nudge!
+        tc_exp = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Main evaluation break rates across 830 queries and 5 systems.",
+                "quote": "Break rates average 31% under content feedback",
+                "expand_paragraphs": True,
+            },
+            "s2",
+        )
+        assert not tc_exp.error
+        assert "paragraph-expanded" in tc_exp.result
+        assert "Captured span is short" not in tc_exp.result
+        sp2 = workbench_state(sess.state).spans["span_02"]
+        assert sp2["quote"].startswith("Section 3.1 presents our main evaluation")
+        assert sp2["quote"].endswith("four iterative revision rounds.")
+        assert sp2["quote"] in paper_text
+
+        # 3. Literal `start_text` + `end_text` supports multi-paragraph long spans without regex escaping!
+        tc_long = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Multi-paragraph sections 3.2 through 4.",
+                "start_text": "Section 3.2 examines ablation controls",
+                "end_text": "temporal drift across providers.",
+            },
+            "s3",
+        )
+        assert not tc_long.error
+        assert "Captured span is short" not in tc_long.result
+        sp3 = workbench_state(sess.state).spans["span_03"]
+        assert sp3["quote"].startswith("Section 3.2 examines ablation controls")
+        assert sp3["quote"].endswith("temporal drift across providers.")
+        assert "\n\n" in sp3["quote"]
+
+        # 4. Ambiguous literal `quote` reports exact line numbers!
+        tc_amb = _run_tool(
+            sim,
+            "attribute_span",
+            {
+                "source_id": "src_01",
+                "claim": "Ambiguous quote check.",
+                "quote": "Table 1 summary",
+            },
+            "s4",
+        )
+        assert tc_amb.error
+        assert "L5" in tc_amb.result and "L7" in tc_amb.result
+
+        # 5. Self-healing revalidation: replacing text without the break-rate sentence marks span_01 & span_02 stale!
+        _run_tool(
+            sim,
+            "set_source_text",
+            {
+                "source_id": "src_01",
+                "kind": "fulltext",
+                "text": "# Revised Study\n\nSection 3.2 examines ablation controls with a repeated marker: Table 1 summary.\n\nSection 4 concludes with temporal drift across providers.\n",
+            },
+            "r3",
+        )
+        durable = workbench_state(sess.state)
+        assert durable.spans["span_01"]["verification_status"] == "stale"
+        assert durable.spans["span_02"]["verification_status"] == "stale"
+        assert durable.spans["span_03"]["verification_status"] != "stale"
+
+        # 6. Panel open-drawer header badge shows live verified/full/stale summary without duplicating in collapsed_summary!
+        src_panel = build_sources_panel(durable)
+        cat_panel = build_catalog_panel(durable)
+        assert "0/1 verified" in (src_panel.badge or "")
+        assert "1 full" in (src_panel.badge or "")
+        assert "2 stale" in (src_panel.badge or "")
+        assert src_panel.badge == cat_panel.badge
+        assert "verified" not in (src_panel.collapsed_summary or "")
+        assert "3 spans" in (src_panel.collapsed_summary or "")
     finally:
         drv.close()
         fs_drv.close()

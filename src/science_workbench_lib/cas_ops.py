@@ -50,6 +50,7 @@ from science_workbench_lib.state import (
     ref_abstract_buffer_id,
     ref_buffer_id,
     ref_fulltext_buffer_id,
+    resolve_attribute_span_anchors,
     revalidate_source_spans,
     set_source_buffer_metadata,
     sha256_text,
@@ -1053,6 +1054,29 @@ def apply_remove_source(
     }
 
 
+def _span_standalone_nudge(quote: str, line_start: int, line_end: int) -> str:
+    """Nudge callers toward meaningful, standalone evidence passages rather than tiny sentence fragments."""
+    trimmed = str(quote or "").strip()
+    if not trimmed:
+        return ""
+    is_table_or_list = trimmed.startswith(("|", "- ", "* ", "1."))
+    starts_mid_sentence = bool(trimmed) and trimmed[0].islower() and not is_table_or_list
+    ends_mid_sentence = (
+        bool(trimmed)
+        and not is_table_or_list
+        and trimmed[-1] not in ".!?:;)]}\"'"
+    )
+    if len(trimmed) < 240 or (len(trimmed) < 420 and (starts_mid_sentence or ends_mid_sentence)):
+        reason = "short" if len(trimmed) < 240 else "mid-sentence fragment"
+        loc = f"L{line_start}" if line_start == line_end else f"L{line_start}-L{line_end}"
+        return (
+            f"\nNote: Captured span is {reason} ({len(trimmed)} chars, {loc}) and may lack standalone context "
+            "when a human browses the Spans panel — prefer capturing a complete paragraph, subsection, or "
+            "full table (tip: use start_text/end_text for multi-paragraph spans or pass expand_paragraphs=True)."
+        )
+    return ""
+
+
 def apply_attribute_span(
     durable: ScienceWorkbenchState,
     rt: ScienceWorkbenchRuntime,
@@ -1140,18 +1164,23 @@ def apply_attribute_span(
             "extra": {"span_id": sp_id, "source_id": source_id},
         }
 
-    # Canonical regex_buffer mode
+    # Canonical tracked-buffer mode (literal quote, start_text/end_text, or start_regex/end_regex)
+    quote_arg = str(args.get("quote") or "")
+    start_text = str(args.get("start_text") or "")
+    end_text = str(args.get("end_text") or "")
     start_regex = str(args.get("start_regex") or "")
     end_regex = str(args.get("end_regex") or "")
+    expand_paragraphs = bool(args.get("expand_paragraphs", False))
     raw_target = str(args.get("target_buffer") or "fulltext").strip()
     occurrence = args.get("occurrence")
 
-    if not start_regex or not end_regex:
+    if not (quote_arg.strip() or start_text.strip() or end_text.strip() or start_regex or end_regex):
         return {
             "mutated": False,
             "is_error": True,
             "result_text": (
-                "ERROR: Provide start_regex and end_regex targeting the source's tracked fulltext or abstract buffer "
+                "ERROR: Provide quote (exact passage), start_text + end_text (literal start/end phrases for long spans), "
+                "or start_regex + end_regex targeting the source's tracked fulltext or abstract buffer "
                 "(or path + prefix + suffix for an auxiliary local file)."
             ),
             "written_blobs": {},
@@ -1185,14 +1214,15 @@ def apply_attribute_span(
         }
 
     try:
-        if isinstance(occurrence, bool):
-            raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
-        occ_int = int(occurrence) if occurrence is not None else None
-        matched = match_regex_span(
+        canon_start_re, canon_end_re, eff_occ, matched, expanded = resolve_attribute_span_anchors(
             tracked_text,
-            start_regex,
-            end_regex,
-            occurrence=occ_int,
+            quote=quote_arg,
+            start_text=start_text,
+            end_text=end_text,
+            start_regex=start_regex,
+            end_regex=end_regex,
+            occurrence=occurrence,
+            expand_paragraphs=expand_paragraphs,
             max_span_chars=max_span_chars,
         )
     except (SpanMatchError, ValueError) as exc:
@@ -1215,9 +1245,9 @@ def apply_attribute_span(
             location=eff_loc,
             mode="regex_buffer",
             target_buffer=target,
-            start_regex=start_regex,
-            end_regex=end_regex,
-            occurrence=occ_int,
+            start_regex=canon_start_re,
+            end_regex=canon_end_re,
+            occurrence=eff_occ,
             buffer_sha256=matched["buffer_sha256"],
             char_start=matched["char_start"],
             char_end=matched["char_end"],
@@ -1239,12 +1269,14 @@ def apply_attribute_span(
     ls, le = matched["line_start"], matched["line_end"]
     line_str = f"L{ls}" if ls == le else f"L{ls}-L{le}"
     quote_prev, _ = preview_text(matched["quote"], 180)
+    exp_tag = ", paragraph-expanded" if expanded else ""
+    nudge = _span_standalone_nudge(matched["quote"], ls, le)
     return {
         "mutated": True,
         "is_error": False,
         "result_text": (
             f"Attributed [{sp_id}] -> [{source_id}] ({target} {line_str}, "
-            f"{len(matched['quote'])} chars, buffer={buf_id})\n  \"{quote_prev}\""
+            f"{len(matched['quote'])} chars{exp_tag}, buffer={buf_id})\n  \"{quote_prev}\"{nudge}"
         ),
         "written_blobs": {},
         "removed_buffers": [],

@@ -109,18 +109,18 @@ def _truncate(text: str, limit: int) -> str:
     return clean[: max(1, limit - 1)].rstrip() + "…"
 
 
-def _collapsed_summary(durable: ScienceWorkbenchState) -> str:
+def _header_badge_summary(durable: ScienceWorkbenchState) -> str:
+    """Compact live progress stats shown in the panel top bar both when open and minimized."""
     st = workbench_stats(durable)
+    total = int(st["sources"])
+    if total == 0:
+        return "0 sources"
     bits = [
-        f"{st['sources']} source{'s' if st['sources'] != 1 else ''}",
-        f"{st['verified_sources']} verified",
-        f"{st['fulltext_sources']} full-text",
-        f"{st['spans']} span{'s' if st['spans'] != 1 else ''}",
+        f"{st['verified_sources']}/{total} verified",
+        f"{st['fulltext_sources']} full",
     ]
     if st["stale_spans"]:
         bits.append(f"{st['stale_spans']} stale")
-    if st["notes"]:
-        bits.append(f"{st['notes']} note{'s' if st['notes'] != 1 else ''}")
     active_workers = sum(
         1
         for j in durable.active_jobs.values()
@@ -128,7 +128,17 @@ def _collapsed_summary(durable: ScienceWorkbenchState) -> str:
         and j.get("status") in {"spawning", "running", "cancelling"}
     )
     if active_workers:
-        bits.append(f"{active_workers} worker{'s' if active_workers != 1 else ''} active")
+        bits.append(f"{active_workers} active")
+    return " · ".join(bits)
+
+
+def _collapsed_summary(durable: ScienceWorkbenchState) -> str:
+    """Secondary counts shown next to the header badge when the bottom drawer is minimized."""
+    st = workbench_stats(durable)
+    bits = [
+        f"{st['spans']} span{'s' if st['spans'] != 1 else ''}",
+        f"{st['notes']} note{'s' if st['notes'] != 1 else ''}",
+    ]
     return " · ".join(bits)
 
 
@@ -724,7 +734,7 @@ def build_sources_panel(
         title="Science Workbench",
         root=root,
         size=PanelSize(unit="percent", value=34),
-        badge=str(len(all_sources)),
+        badge=_header_badge_summary(durable),
         collapsed_summary=_collapsed_summary(durable),
         focus_on_open=focus_on_open,
         accent_tone="accent",
@@ -917,7 +927,7 @@ def build_catalog_panel(
         surface="fullscreen",
         title=f"Science Catalog{ckey_suffix}",
         root=root,
-        badge=str(len(all_sources)),
+        badge=_header_badge_summary(durable),
         collapsed_summary=_collapsed_summary(durable),
         focus_on_open=focus_on_open,
         accent_tone="accent",

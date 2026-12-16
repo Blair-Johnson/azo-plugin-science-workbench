@@ -1795,8 +1795,12 @@ class AttributeSpan(_CasMutateTool):
         state: State,
         source_id: str,
         claim: str,
+        quote: str = "",
+        start_text: str = "",
+        end_text: str = "",
         start_regex: str = "",
         end_regex: str = "",
+        expand_paragraphs: bool = False,
         target_buffer: str = "fulltext",
         occurrence: int | None = None,
         location: str = "",
@@ -1804,24 +1808,35 @@ class AttributeSpan(_CasMutateTool):
         prefix: str = "",
         suffix: str = "",
     ) -> str:
-        """Attribute a factual claim to a regex-anchored span on a source's tracked buffer.
+        """Attribute a factual claim to an exact verbatim, self-healing span on a source's tracked buffer.
 
-        Canonical mode (preferred): provide ``source_id``, ``claim``, ``start_regex``, ``end_regex``
-        targeting the source's tracked ``fulltext`` (default) or ``abstract`` buffer. Internally
-        recorded as ``start_regex``..``end_regex`` so if the source's text is later corrected or
-        replaced, the span is automatically re-validated and any broken span is marked ``stale``
-        with its out-of-date quote cleared.
+        Capture a **complete, self-contained evidence block** (at least a full paragraph, finding
+        subsection, or complete table + caption — typically 300-3,000 chars) rather than a tiny
+        sentence fragment, so a human browsing the Spans panel can verify the full claim, baseline,
+        and caveats standalone without opening the full paper.
 
-        Auxiliary local file mode: omit ``start_regex``/``end_regex`` and provide ``path``, ``prefix``,
+        Tracked-buffer modes (all auto-compile to exact canonical ``start_regex``..``end_regex``
+        with 100% verbatim provenance and automatic ``stale`` invalidation if the text is replaced):
+        - **Long spans (multi-paragraph / full table):** pass literal ``start_text`` + ``end_text``
+          (5-15 words each; whitespace/line-wrap tolerant, no regex escaping required).
+        - **Complete paragraph or short passage:** pass literal ``quote`` (and optionally
+          ``expand_paragraphs=True`` to cleanly capture the full enclosing paragraph(s)).
+        - **Advanced regex mode:** pass ``start_regex`` + ``end_regex`` directly.
+
+        Auxiliary local file mode: omit the tracked-buffer anchors and provide ``path``, ``prefix``,
         ``suffix`` to clip a SHA-256 verified span from an auxiliary local UTF-8 file.
 
         Args:
             source_id: Registered source ID (e.g. ``src_01``).
             claim: Concise factual claim supported or examined by this span.
-            start_regex: Regular expression matching the start of the verbatim passage.
-            end_regex: Regular expression matching the end of the verbatim passage.
+            quote: Literal verbatim passage to anchor (auto-compiled to self-healing regex; whitespace-tolerant).
+            start_text: Literal opening phrase (5-15 words) for anchoring long multi-paragraph or table spans without regex escaping.
+            end_text: Literal closing phrase (5-15 words) paired with ``start_text``.
+            start_regex: Advanced regular expression matching the start of the verbatim passage.
+            end_regex: Advanced regular expression matching the end of the verbatim passage.
+            expand_paragraphs: If True, expand the matched anchor outward to the full enclosing blank-line paragraph boundaries so the recorded span is self-contained.
             target_buffer: Tracked buffer to anchor against: ``fulltext`` (default) or ``abstract``.
-            occurrence: Optional 1-indexed occurrence of ``start_regex`` if it matches more than once.
+            occurrence: Optional 1-indexed occurrence if the anchor matches more than once.
             location: Human-readable location cue (e.g. ``"Section 3.2, Table 1"``).
             path: Optional local UTF-8 file path for auxiliary file clipping (with ``prefix`` and ``suffix``).
             prefix: Exact start anchor when using auxiliary ``path`` mode.
@@ -1879,6 +1894,9 @@ class AttributeSpan(_CasMutateTool):
         args = dict(tc.parsed_args or {})
         source_id = str(args.get("source_id") or "").strip()
         claim = str(args.get("claim") or "").strip()
+        quote_arg = str(args.get("quote") or "").strip()
+        start_text = str(args.get("start_text") or "").strip()
+        end_text = str(args.get("end_text") or "").strip()
         start_regex = str(args.get("start_regex") or "")
         end_regex = str(args.get("end_regex") or "")
         location = str(args.get("location") or "").strip()
@@ -1890,7 +1908,7 @@ class AttributeSpan(_CasMutateTool):
             _complete_tc_text(tc, "ERROR: claim must be a non-empty string.", event.ts, emit, error=True)
             return
 
-        if path and not (start_regex or end_regex):
+        if path and not (quote_arg or start_text or end_text or start_regex or end_regex):
             if "\x00" in path:
                 _complete_tc_text(tc, "ERROR: path contains NUL byte.", event.ts, emit, error=True)
                 return
@@ -1938,8 +1956,12 @@ class AttributeSpan(_CasMutateTool):
             "mode": "regex_buffer",
             "source_id": source_id,
             "claim": claim,
+            "quote": quote_arg,
+            "start_text": start_text,
+            "end_text": end_text,
             "start_regex": start_regex,
             "end_regex": end_regex,
+            "expand_paragraphs": bool(args.get("expand_paragraphs", False)),
             "target_buffer": str(args.get("target_buffer") or "fulltext").strip(),
             "occurrence": args.get("occurrence"),
             "location": location,

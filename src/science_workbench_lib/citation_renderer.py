@@ -48,15 +48,23 @@ _PROTECTED_RE = re.compile(
     re.MULTILINE,
 )
 
-# Match bracketed single or list citations: [src_01] or [src_01, src_04; span_02]
-# Avoid matching Markdown link syntax `[src_01](...)` or `[src_01][...]`, while matching
-# normal prose punctuation like `[src_01]: ...` and `[src_01] (2020)`.
-_BRACKET_LIST_RE = re.compile(
-    r"\[((?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*)\](?!\(|\[)"
+# Match bracketed lists ([src_01], [src_01, span_02]), @-handles (@src_01), or standalone bare
+# prose IDs (src_01, span_02, note_03) in a single pass so emitted links are never re-matched.
+# Avoid matching Markdown links `[src_01](...)`/`[src_01][...]`, buffer names like
+# `ref_src_01_fulltext` / `scispan_span_01`, or path segments like `/src_01`.
+_PROSE_CITATION_RE = re.compile(
+    r"\[(?P<blist>(?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*)\](?!\(|\[)"
+    r"|(?<![A-Za-z0-9_@])@(?P<at>(?:src|span|note)_\d+)\b"
+    r"|(?<![A-Za-z0-9_@/\[])(?P<bare>(?:src|span|note)_\d+)(?![A-Za-z0-9_\]\(])"
 )
 
-# Match standalone @src_01 / @span_01 / @note_01 not preceded by word chars
-_AT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_@])@((?:src|span|note)_\d+)\b")
+# Match an inline-code span whose ENTIRE body is purely a citation token or citation list:
+# e.g. `[src_01]`, `[src_01, span_02]`, `src_01`, `src_01, src_04`, `@note_01`.
+_INLINE_CITE_ONLY_RE = re.compile(
+    r"^(?:\[(?P<blist>(?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*)\]"
+    r"|@(?P<at>(?:src|span|note)_\d+)"
+    r"|(?P<list>(?:src|span|note)_\d+(?:\s*[,;]\s*(?:src|span|note)_\d+)*))$"
+)
 
 _SINGLE_ID_RE = re.compile(r"^(src|span|note)_\d+$")
 _ANY_ID_RE = re.compile(r"\b(?:src|span|note)_\d+\b")
@@ -78,6 +86,35 @@ def _uri_for_id(
     return None
 
 
+def _expand_id_list(
+    inner: str,
+    *,
+    source_ids: Set[str],
+    span_ids: Set[str],
+    note_ids: Set[str],
+) -> tuple[str, bool]:
+    parts = re.split(r"(\s*[,;]\s*)", inner)
+    any_expanded = False
+    rebuilt: list[str] = []
+    for part in parts:
+        stripped = part.strip()
+        if _SINGLE_ID_RE.match(stripped):
+            uri = _uri_for_id(
+                stripped,
+                source_ids=source_ids,
+                span_ids=span_ids,
+                note_ids=note_ids,
+            )
+            if uri is not None:
+                rebuilt.append(f"[{stripped}]({uri})")
+                any_expanded = True
+            else:
+                rebuilt.append(f"[{stripped}]")
+        else:
+            rebuilt.append(part)
+    return "".join(rebuilt), any_expanded
+
+
 def _rewrite_prose_segment(
     segment: str,
     *,
@@ -88,45 +125,78 @@ def _rewrite_prose_segment(
     if not segment or ("src_" not in segment and "span_" not in segment and "note_" not in segment):
         return segment
 
-    def _replace_bracket(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        parts = re.split(r"(\s*[,;]\s*)", inner)
-        any_expanded = False
-        rebuilt: list[str] = []
-        for part in parts:
-            stripped = part.strip()
-            if _SINGLE_ID_RE.match(stripped):
-                uri = _uri_for_id(
-                    stripped,
-                    source_ids=source_ids,
-                    span_ids=span_ids,
-                    note_ids=note_ids,
-                )
-                if uri is not None:
-                    rebuilt.append(f"[{stripped}]({uri})")
-                    any_expanded = True
-                else:
-                    rebuilt.append(f"[{stripped}]")
-            else:
-                rebuilt.append(part)
-        if not any_expanded:
-            return match.group(0)
-        return "".join(rebuilt)
+    def _replace_any(match: re.Match[str]) -> str:
+        blist = match.group("blist")
+        if blist is not None:
+            expanded, any_expanded = _expand_id_list(
+                blist,
+                source_ids=source_ids,
+                span_ids=span_ids,
+                note_ids=note_ids,
+            )
+            return expanded if any_expanded else match.group(0)
+        at_id = match.group("at")
+        if at_id is not None:
+            uri = _uri_for_id(
+                at_id,
+                source_ids=source_ids,
+                span_ids=span_ids,
+                note_ids=note_ids,
+            )
+            return f"[@{at_id}]({uri})" if uri is not None else match.group(0)
+        bare_id = match.group("bare")
+        if bare_id is not None:
+            uri = _uri_for_id(
+                bare_id,
+                source_ids=source_ids,
+                span_ids=span_ids,
+                note_ids=note_ids,
+            )
+            return f"[{bare_id}]({uri})" if uri is not None else match.group(0)
+        return match.group(0)
 
-    def _replace_at(match: re.Match[str]) -> str:
-        token_id = match.group(1)
-        uri = _uri_for_id(
-            token_id,
+    return _PROSE_CITATION_RE.sub(_replace_any, segment)
+
+
+def _rewrite_inline_code_citation(
+    match: re.Match[str],
+    *,
+    source_ids: Set[str],
+    span_ids: Set[str],
+    note_ids: Set[str],
+) -> str:
+    """Expand standalone backticked citation tokens (e.g. `` `[src_01]` `` or `` `src_01` ``).
+
+    Multi-token code expressions (e.g. `` `get_source("src_01")` ``, `` `ref_src_01_fulltext` ``)
+    and unregistered IDs are preserved verbatim as inline code.
+    """
+    raw = match.group(0)
+    ticks = match.group("ticks") or "`"
+    inner = raw[len(ticks) : -len(ticks)].strip()
+    if not inner or ("src_" not in inner and "span_" not in inner and "note_" not in inner):
+        return raw
+    m = _INLINE_CITE_ONLY_RE.match(inner)
+    if m is None:
+        return raw
+    blist = m.group("blist") or m.group("list")
+    if blist is not None:
+        expanded, any_expanded = _expand_id_list(
+            blist,
             source_ids=source_ids,
             span_ids=span_ids,
             note_ids=note_ids,
         )
-        if uri is None:
-            return match.group(0)
-        return f"[@{token_id}]({uri})"
-
-    step1 = _BRACKET_LIST_RE.sub(_replace_bracket, segment)
-    return _AT_TOKEN_RE.sub(_replace_at, step1)
+        return expanded if any_expanded else raw
+    at_id = m.group("at")
+    if at_id is not None:
+        uri = _uri_for_id(
+            at_id,
+            source_ids=source_ids,
+            span_ids=span_ids,
+            note_ids=note_ids,
+        )
+        return f"[@{at_id}]({uri})" if uri is not None else raw
+    return raw
 
 
 def expand_science_citations(
@@ -179,7 +249,17 @@ def expand_science_citations(
                     note_ids=note_set,
                 )
             )
-        out.append(match.group(0))
+        if match.group("inline") is not None:
+            out.append(
+                _rewrite_inline_code_citation(
+                    match,
+                    source_ids=src_set,
+                    span_ids=span_set,
+                    note_ids=note_set,
+                )
+            )
+        else:
+            out.append(match.group(0))
         cursor = end
     if cursor < len(text):
         out.append(

@@ -1233,10 +1233,14 @@ def match_regex_span(
                 "end_regex did not match at or after any start_regex match.",
             )
         if len(candidates) > 1:
+            line_cues = ", ".join(
+                f"L{text.count(chr(10), 0, s) + 1}" for s, _ in candidates[:6]
+            )
+            more = f", +{len(candidates) - 6} more" if len(candidates) > 6 else ""
             raise SpanMatchError(
                 "ambiguous",
-                f"start_regex..end_regex matched {len(candidates)} spans in the buffer; "
-                "use a more specific start_regex/end_regex or pass occurrence=1..N.",
+                f"start_regex..end_regex matched {len(candidates)} spans in the buffer ({line_cues}{more}); "
+                "use a more specific anchor or pass occurrence=1..N.",
             )
         chosen = candidates[0]
 
@@ -1260,6 +1264,293 @@ def match_regex_span(
         "line_end": line_end,
         "buffer_sha256": sha256_text(text),
     }
+
+
+def _escape_literal_token(token: str, *, typographic_flex: bool = False) -> str:
+    if not typographic_flex:
+        return re.escape(token)
+    out: list[str] = []
+    for ch in token:
+        if ch in {"'", "’", "‘"}:
+            out.append("['’‘]")
+        elif ch in {'"', "“", "”"}:
+            out.append('["“”]')
+        elif ch in {"-", "–", "—"}:
+            out.append("[-–—]")
+        elif ch == "%":
+            out.append(r"\\?%")
+        else:
+            out.append(re.escape(ch))
+    return "".join(out)
+
+
+def compile_literal_anchor_regex(text: str, *, typographic_flex: bool = False) -> str:
+    """Compile literal passage text into a whitespace-tolerant exact regex."""
+    tokens = str(text or "").split()
+    if not tokens:
+        return ""
+    return r"\s+".join(_escape_literal_token(tok, typographic_flex=typographic_flex) for tok in tokens)
+
+
+def _expand_to_paragraph_boundaries(
+    text: str,
+    char_start: int,
+    char_end: int,
+    *,
+    max_span_chars: int = DEFAULT_MAX_SPAN_CHARS,
+) -> tuple[int, int, bool]:
+    """Expand ``(char_start, char_end)`` outward to enclosing blank-line paragraph boundaries."""
+    n = len(text)
+    para_start = 0
+    for m in re.finditer(r"\n[ \t]*\n", text[:char_start]):
+        para_start = m.end()
+    while para_start < char_start and text[para_start] in " \t\r\n":
+        para_start += 1
+
+    m_after = re.search(r"\n[ \t]*\n", text[char_end:])
+    para_end = (char_end + m_after.start()) if m_after is not None else n
+    while para_end > char_end and text[para_end - 1] in " \t\r\n":
+        para_end -= 1
+
+    if para_start == char_start and para_end == char_end:
+        return char_start, char_end, False
+    if para_end - para_start > max_span_chars:
+        return char_start, char_end, False
+    return para_start, para_end, True
+
+
+def _compile_self_healing_pair(
+    tracked_text: str,
+    char_start: int,
+    char_end: int,
+    *,
+    max_span_chars: int = DEFAULT_MAX_SPAN_CHARS,
+) -> tuple[str, str, int | None, dict[str, Any]]:
+    """Compile compact canonical ``(start_regex, end_regex, occurrence)`` guaranteed to match ``[char_start:char_end]``."""
+    slice_text = tracked_text[char_start:char_end]
+    tokens = slice_text.split()
+    if not tokens:
+        raise SpanMatchError("empty_match", "Matched span contains only whitespace.")
+
+    # Try progressively wider opening/closing literal token windows for self-healing uniqueness.
+    window_sizes = [6, 10, 16, 24, 36]
+    if len(tokens) not in window_sizes:
+        window_sizes.append(len(tokens))
+
+    fallback: tuple[str, str, int | None, dict[str, Any]] | None = None
+    for w in window_sizes:
+        s_toks = tokens[: min(w, len(tokens))]
+        e_toks = tokens[max(0, len(tokens) - w) :]
+        s_re = r"\s+".join(re.escape(t) for t in s_toks)
+        e_re = r"\s+".join(re.escape(t) for t in e_toks)
+        if len(s_re) > MAX_REGEX_PATTERN_LEN or len(e_re) > MAX_REGEX_PATTERN_LEN:
+            continue
+        try:
+            s_pat = re.compile(s_re, re.MULTILINE)
+            e_pat = re.compile(e_re, re.MULTILINE)
+        except re.error:
+            continue
+        start_matches = list(s_pat.finditer(tracked_text))
+        matching_occ: int | None = None
+        for idx, sm in enumerate(start_matches, start=1):
+            if sm.start() != char_start:
+                continue
+            for em in e_pat.finditer(tracked_text, sm.start()):
+                if em.end() >= sm.end():
+                    if em.end() == char_end:
+                        matching_occ = idx
+                    break
+            if matching_occ is not None:
+                break
+        if matching_occ is None:
+            continue
+        # Prefer a globally unique anchor (occurrence=None) when possible!
+        try:
+            res_unique = match_regex_span(
+                tracked_text, s_re, e_re, occurrence=None, max_span_chars=max_span_chars
+            )
+            if res_unique["char_start"] == char_start and res_unique["char_end"] == char_end:
+                return s_re, e_re, None, res_unique
+        except SpanMatchError:
+            pass
+        if fallback is None:
+            res_occ = match_regex_span(
+                tracked_text, s_re, e_re, occurrence=matching_occ, max_span_chars=max_span_chars
+            )
+            if res_occ["char_start"] == char_start and res_occ["char_end"] == char_end:
+                fallback = (s_re, e_re, matching_occ, res_occ)
+
+    if fallback is not None:
+        return fallback
+
+    # Final exact character-slice boundary fallback (strictly within MAX_REGEX_PATTERN_LEN).
+    head_len = min(len(slice_text), 180)
+    tail_len = min(len(slice_text), 180)
+    s_re = re.escape(slice_text[:head_len])[:MAX_REGEX_PATTERN_LEN]
+    e_re = re.escape(slice_text[-tail_len:])[:MAX_REGEX_PATTERN_LEN]
+    s_pat = re.compile(s_re, re.MULTILINE)
+    occ = 1
+    for idx, sm in enumerate(s_pat.finditer(tracked_text), start=1):
+        if sm.start() == char_start:
+            occ = idx
+            break
+    res = match_regex_span(tracked_text, s_re, e_re, occurrence=occ, max_span_chars=max_span_chars)
+    if res["char_start"] != char_start or res["char_end"] != char_end:
+        raise SpanMatchError("compile_failed", "Could not compile unique self-healing anchors for the matched passage.")
+    return s_re, e_re, occ, res
+
+
+def resolve_attribute_span_anchors(
+    tracked_text: str,
+    *,
+    quote: str = "",
+    start_text: str = "",
+    end_text: str = "",
+    start_regex: str = "",
+    end_regex: str = "",
+    occurrence: int | None = None,
+    expand_paragraphs: bool = False,
+    max_span_chars: int = DEFAULT_MAX_SPAN_CHARS,
+) -> tuple[str, str, int | None, dict[str, Any], bool]:
+    """Resolve literal ``quote``, literal ``start_text``/``end_text``, or regex anchors into canonical self-healing spans.
+
+    Returns ``(canonical_start_regex, canonical_end_regex, eff_occurrence, matched_dict, expanded)``.
+    Guarantees the returned quote is an exact verbatim substring of ``tracked_text`` and that the
+    stored canonical regex pair round-trips identically on re-validation.
+    """
+    if not isinstance(tracked_text, str) or not tracked_text:
+        raise SpanMatchError("empty_buffer", "Tracked buffer is empty.")
+    if occurrence is not None and (isinstance(occurrence, bool) or int(occurrence) < 1):
+        raise SpanMatchError("invalid_occurrence", "occurrence must be a positive 1-indexed integer.")
+    occ_int = int(occurrence) if occurrence is not None else None
+
+    has_quote = bool(str(quote or "").strip())
+    has_lit_pair = bool(str(start_text or "").strip() or str(end_text or "").strip())
+    has_regex_pair = bool(str(start_regex or "") or str(end_regex or ""))
+    modes_provided = int(has_quote) + int(has_lit_pair) + int(has_regex_pair)
+    if modes_provided == 0:
+        raise SpanMatchError(
+            "missing_anchor",
+            "Provide quote (exact passage), start_text + end_text (literal start/end phrases for long spans), "
+            "or start_regex + end_regex targeting the tracked buffer.",
+        )
+    if modes_provided > 1:
+        raise SpanMatchError(
+            "conflicting_anchors",
+            "Provide exactly ONE anchor mode: quote, start_text + end_text, OR start_regex + end_regex.",
+        )
+
+    if has_quote:
+        clean_q = str(quote).strip()
+        matches: list[re.Match[str]] = []
+        for flex in (False, True):
+            pat_str = compile_literal_anchor_regex(clean_q, typographic_flex=flex)
+            if not pat_str:
+                continue
+            matches = list(re.finditer(pat_str, tracked_text, re.MULTILINE))
+            if matches:
+                break
+        if not matches:
+            raise SpanMatchError(
+                "quote_no_match",
+                "quote did not match verbatim anywhere in the tracked buffer (checked whitespace-normalized exact and typographic variants).",
+            )
+        if occ_int is not None:
+            if occ_int > len(matches):
+                raise SpanMatchError(
+                    "occurrence_out_of_range",
+                    f"quote matched {len(matches)} time(s), but occurrence={occ_int} was requested.",
+                )
+            chosen_m = matches[occ_int - 1]
+        elif len(matches) > 1:
+            line_cues = ", ".join(
+                f"L{tracked_text.count(chr(10), 0, m.start()) + 1}" for m in matches[:6]
+            )
+            more = f", +{len(matches) - 6} more" if len(matches) > 6 else ""
+            raise SpanMatchError(
+                "ambiguous",
+                f"quote matched {len(matches)} times in the buffer ({line_cues}{more}); "
+                "include more surrounding context or pass occurrence=1..N.",
+            )
+        else:
+            chosen_m = matches[0]
+        c_start, c_end = chosen_m.start(), chosen_m.end()
+        if c_end - c_start > max_span_chars:
+            raise SpanMatchError(
+                "span_too_large",
+                f"Matched span is {c_end - c_start:,} chars (limit: {max_span_chars:,}); narrow quote.",
+            )
+        expanded = False
+        if expand_paragraphs:
+            c_start, c_end, expanded = _expand_to_paragraph_boundaries(
+                tracked_text, c_start, c_end, max_span_chars=max_span_chars
+            )
+        s_re, e_re, eff_occ, matched = _compile_self_healing_pair(
+            tracked_text, c_start, c_end, max_span_chars=max_span_chars
+        )
+        return s_re, e_re, eff_occ, matched, expanded
+
+    if has_lit_pair:
+        st_clean = str(start_text or "").strip()
+        et_clean = str(end_text or "").strip()
+        if not st_clean or not et_clean:
+            raise SpanMatchError("missing_anchor", "Both start_text and end_text must be non-empty strings.")
+        matched_raw: dict[str, Any] | None = None
+        last_err: SpanMatchError | None = None
+        for flex in (False, True):
+            s_pat = compile_literal_anchor_regex(st_clean, typographic_flex=flex)
+            e_pat = compile_literal_anchor_regex(et_clean, typographic_flex=flex)
+            if len(s_pat) > MAX_REGEX_PATTERN_LEN or len(e_pat) > MAX_REGEX_PATTERN_LEN:
+                raise SpanMatchError(
+                    "regex_too_long",
+                    f"Literal start_text/end_text compiled beyond {MAX_REGEX_PATTERN_LEN} chars; use shorter boundary phrases (5-15 words).",
+                )
+            try:
+                matched_raw = match_regex_span(
+                    tracked_text, s_pat, e_pat, occurrence=occ_int, max_span_chars=max_span_chars
+                )
+                chosen_s_re, chosen_e_re = s_pat, e_pat
+                break
+            except SpanMatchError as exc:
+                last_err = exc
+                if exc.code not in {"start_no_match", "end_no_match"}:
+                    raise
+        if matched_raw is None:
+            assert last_err is not None
+            raise SpanMatchError(
+                last_err.code,
+                last_err.args[0].replace("start_regex", "start_text").replace("end_regex", "end_text"),
+            ) from last_err
+        c_start, c_end = matched_raw["char_start"], matched_raw["char_end"]
+        expanded = False
+        if expand_paragraphs:
+            c_start, c_end, expanded = _expand_to_paragraph_boundaries(
+                tracked_text, c_start, c_end, max_span_chars=max_span_chars
+            )
+            if expanded:
+                s_re, e_re, eff_occ, matched = _compile_self_healing_pair(
+                    tracked_text, c_start, c_end, max_span_chars=max_span_chars
+                )
+                return s_re, e_re, eff_occ, matched, True
+        return chosen_s_re, chosen_e_re, occ_int, matched_raw, False
+
+    # Canonical regex pair mode.
+    matched_re = match_regex_span(
+        tracked_text, start_regex, end_regex, occurrence=occ_int, max_span_chars=max_span_chars
+    )
+    if expand_paragraphs:
+        c_start, c_end, expanded = _expand_to_paragraph_boundaries(
+            tracked_text,
+            matched_re["char_start"],
+            matched_re["char_end"],
+            max_span_chars=max_span_chars,
+        )
+        if expanded:
+            s_re, e_re, eff_occ, matched_exp = _compile_self_healing_pair(
+                tracked_text, c_start, c_end, max_span_chars=max_span_chars
+            )
+            return s_re, e_re, eff_occ, matched_exp, True
+    return start_regex, end_regex, occ_int, matched_re, False
 
 
 def _build_regex_span_buffer_json(record: Mapping[str, Any]) -> str:
