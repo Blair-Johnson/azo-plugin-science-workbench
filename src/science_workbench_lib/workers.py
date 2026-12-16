@@ -47,7 +47,7 @@ from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
 from agent_utils.core.tool import Tool
 from agent_utils.features.interrupts import InterruptQueued, format_interrupt_batch
 from agent_zoo.core.config_helpers import llm_models_mapping, merged_named_profiles
-from agent_zoo.core.feature_state import inherited_session_spec_kwargs, session_state
+from agent_zoo.core.feature_state import inherited_session_spec_kwargs, session_state, turn_state
 from agent_zoo.core.profiles import enabled_profile_keys, resolve_agent_profile
 from agent_zoo.durability import session_cwd
 from agent_zoo.events import (
@@ -1390,8 +1390,9 @@ class ScienceReportDelivery:
     init: dict[str, Any] = {}
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
-        del event
         if getattr(state, "shutdown", False):
+            return
+        if isinstance(event, LLMFailed) and bool(getattr(event, "context_limit", False)):
             return
         if not state.readiness.is_ready:
             return
@@ -1403,7 +1404,11 @@ class ScienceReportDelivery:
             return
         if getattr(state, "active_llm", None) is not None:
             return
-        last_role = state.entries[-1].role if state.entries else ""
+        last_entry = next(
+            (e for e in reversed(state.entries) if not getattr(e, "forgotten", False)),
+            None,
+        )
+        last_role = last_entry.role if last_entry is not None else ""
         if last_role == "user":
             return
 
@@ -1413,17 +1418,29 @@ class ScienceReportDelivery:
         if not parts:
             return
 
+        std_copy: list[str] = []
+        if isinstance(event, SessionRestored):
+            saved_startup = state.features.pop("core.startup_interrupts", None)
+            if isinstance(saved_startup, list):
+                std_copy.extend(item for item in saved_startup if isinstance(item, str) and item)
         pending_std = getattr(state, "pending_interrupts", None)
         if isinstance(pending_std, list) and pending_std:
-            std_copy = list(pending_std)
+            std_copy.extend(item for item in pending_std if isinstance(item, str) and item)
             pending_std.clear()
+        if std_copy:
             _, std_merged = format_interrupt_batch(std_copy)
             if std_merged.strip():
+                # Avoid carrying InterruptDelivery's exact truncation trailer into an intentionally
+                # untruncated ScienceReportDelivery entry (which would trip Global Invariant 17).
+                std_merged = std_merged.replace(
+                    "[Interrupt truncated by safety cap before delivery.]",
+                    "[Standard interrupt notice truncated before merging with science reader report.]",
+                )
                 parts.insert(0, std_merged)
 
         merged_text = "\n\n".join(parts)
         entry_meta: dict[str, Any] = {
-            "interrupt_sources": ["science_reader_report"],
+            "science_delivery_source": "science_reader_report",
             "science_reader_reports": [
                 {
                     "source_id": str(it.get("source_id") or ""),
@@ -1444,9 +1461,16 @@ class ScienceReportDelivery:
         state.dirty = True
         state.done = False
         emit(RenderRequested(channels=(USER_RENDER_CHANNEL,)))
-        # Wake PacingScheduler (cancelling any parked await_interrupts timer) without
-        # enqueueing a duplicate message on InterruptDelivery (empty message is a no-op there).
-        emit(InterruptQueued(message="", source="science_reader_report"))
+        # Only wake PacingScheduler via empty-message InterruptQueued when PacingScheduler will not
+        # already reconcile on this event (or needs an active await timer cancelled).
+        is_awaiting = (
+            getattr(state, "activity", "active") == "awaiting"
+            or getattr(state, "await_timer_op", None) is not None
+        )
+        if isinstance(event, (SessionRestored, ScienceReportQueued, LLMFailed)) or (
+            isinstance(event, ReadinessReady) and is_awaiting
+        ):
+            emit(InterruptQueued(message="", source="science_reader_report"))
 
 
 def _apply_ask_result(
@@ -1457,7 +1481,6 @@ def _apply_ask_result(
     emit: EmitFn,
 ) -> None:
     durable = workbench_state(state)
-    cfg = workbench_config(state)
     sid = str(job.get("source_id") or "")
     job_id = str(job.get("job_id") or "")
     src = durable.sources.get(sid)
@@ -1842,8 +1865,12 @@ def cancel_science_job(state: State, job_id: str, reason: str = "") -> str:
     return f"Cancellation requested for science worker job {job_id}."
 
 
+def _has_pending_reader_reports(state: State) -> bool:
+    return bool(workbench_state(state).pending_reader_reports)
+
+
 def ensure_science_job_provider(state: State) -> None:
-    """Register the Science Workbench job provider on ``state`` (idempotent)."""
+    """Register the Science Workbench job provider and pending-report busy predicate on ``state`` (idempotent)."""
     register_external_rlm_job_provider(
         state,
         ExternalRLMJobProvider(
@@ -1852,6 +1879,7 @@ def ensure_science_job_provider(state: State) -> None:
             cancel_job=cancel_science_job,
         ),
     )
+    turn_state(state).busy_predicates["science_pending_reader_reports"] = _has_pending_reader_reports
 
 
 # ---------------------------------------------------------------------------
@@ -1877,11 +1905,9 @@ class ScienceJobHandler:
 
     @staticmethod
     def persistence_fingerprint(state: State) -> tuple[Any, ...]:
-        """Contribute active science worker states to ``SessionPersistenceController``."""
+        """Contribute active science worker states and queued reader reports to ``SessionPersistenceController``."""
         durable = workbench_state(state)
-        if not durable.active_jobs:
-            return ()
-        return tuple(
+        jobs_fp = tuple(
             sorted(
                 (
                     str(jid),
@@ -1891,6 +1917,13 @@ class ScienceJobHandler:
                 for jid, rec in durable.active_jobs.items()
             )
         )
+        reports_fp = tuple(
+            (str(r.get("job_id") or ""), str(r.get("source_id") or ""), str(r.get("buffer_id") or ""))
+            for r in durable.pending_reader_reports
+        )
+        if not jobs_fp and not reports_fp:
+            return ()
+        return (jobs_fp, reports_fp)
 
     def handle(self, event: Event, state: State, emit: EmitFn) -> None:
         if isinstance(event, SessionReady):

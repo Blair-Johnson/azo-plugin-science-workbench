@@ -293,9 +293,9 @@ def _safe_int(value: Any) -> int | None:
 
 
 _PROCEEDINGS_STUB_RE = re.compile(
-    r"\b(?:proceedings\s+of|annual\s+meeting\s+of|findings\s+of\s+the\s+association|"
+    r"(?:\b(?:proceedings\s+of|annual\s+meeting\s+of|findings\s+of\s+the\s+association|"
     r"transactions\s+of\s+the\s+association|conference\s+on\s+empirical\s+methods|"
-    r"volume\s+\d+\s*:|long\s+papers|short\s+papers|pages\s+\d+\s*[-–]\s*\d+)\b",
+    r"long\s+papers|short\s+papers|pages\s+\d+\s*[-–]\s*\d+)\b|\bvolume\s+\d+\s*:)",
     re.IGNORECASE,
 )
 _ABSTRACT_PROSE_CUE_RE = re.compile(
@@ -304,6 +304,11 @@ _ABSTRACT_PROSE_CUE_RE = re.compile(
     r"experiments\s+(?:show|demonstrate|reveal)|results\s+(?:show|demonstrate|indicate))\b",
     re.IGNORECASE,
 )
+
+
+def _fold_ascii_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", str(text or ""))
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn").lower()
 
 
 def _is_citation_header_abstract(text: str, *, authors: Sequence[str] = ()) -> bool:
@@ -317,17 +322,25 @@ def _is_citation_header_abstract(text: str, *, authors: Sequence[str] = ()) -> b
         return False
     if not re.search(r"\b(?:19|20)\d{2}\b", clean):
         return False
-    surnames = [
-        tok.lower()
-        for a in authors[:10]
-        if (tok := re.sub(r"[^A-Za-z]", "", str(a or "").strip().split()[-1] if str(a or "").strip() else ""))
-        and len(tok) >= 3
-    ]
+    folded = _fold_ascii_lower(clean)
+    surnames: list[str] = []
+    seen_surnames: set[str] = set()
+    for a in authors[:12]:
+        parts = str(a or "").strip().split()
+        if not parts:
+            continue
+        sn = re.sub(r"[^a-z]", "", _fold_ascii_lower(parts[-1]))
+        if len(sn) >= 2 and sn not in seen_surnames:
+            seen_surnames.add(sn)
+            surnames.append(sn)
     if len(surnames) >= 2:
-        low = clean.lower()
-        matched = sum(1 for sn in surnames if sn in low)
-        return matched >= min(2, len(surnames))
-    return len(clean) <= 260
+        matched = sum(1 for sn in surnames if re.search(rf"\b{re.escape(sn)}\b", folded))
+        return matched >= 2
+    if len(surnames) == 1:
+        sn = surnames[0]
+        head = folded[:120]
+        return bool(re.search(rf"\b{re.escape(sn)}\b", head)) and len(clean) <= 320
+    return False
 
 
 def _parse_openalex_work(work: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -969,12 +982,17 @@ def search_arxiv(
         if len(records) >= limit:
             break
 
-    if total_hits == 0 and not records:
+    if total_hits == 0 and not records and not warnings:
         clean_query = str(query or "").strip()
-        q_tokens = clean_query.split()
-        if len(q_tokens) >= 4 and ":" not in clean_query and " OR " not in clean_query:
+        if (
+            not _ARXIV_OPERATOR_RE.search(clean_query)
+            and " OR " not in q
+            and " ANDNOT " not in q
+            and q.count(" AND ") >= 3
+        ):
+            n_clauses = q.count(" AND ") + 1
             warnings.append(
-                f"arXiv returned 0 hits for {len(q_tokens)}-word query {clean_query!r} "
+                f"arXiv returned 0 hits for {n_clauses}-term query {clean_query!r} "
                 "(arXiv joins all words with strict AND — retry arXiv with 2-3 core keywords)."
             )
 
@@ -1569,63 +1587,6 @@ def _fetch_corpus_citation_graph(
     return pos_wids, ref_to_pos_count, pos_refs_by_wid, warnings
 
 
-def _build_rocchio_centroid(
-    pos_maps: Sequence[Mapping[str, float]],
-    neg_maps: Sequence[Mapping[str, float]],
-    all_maps: Sequence[Mapping[str, float]],
-    *,
-    beta: float = 0.35,
-) -> tuple[dict[str, float], Callable[[Mapping[str, float]], dict[str, float]]]:
-    """Build a unit-L2 Rocchio centroid from unit-normalized positive and negative mean vectors."""
-    n_docs = max(1, len(all_maps))
-    df: Counter[str] = Counter()
-    for wmap in all_maps:
-        for term in wmap:
-            df[term] += 1
-
-    def _vec(wmap: Mapping[str, float]) -> dict[str, float]:
-        vec: dict[str, float] = {}
-        norm_sq = 0.0
-        for term, raw_tf in wmap.items():
-            idf = math.log(1.0 + (n_docs + 1.0) / (df[term] + 1.0))
-            val = (1.0 + math.log(max(1.0, raw_tf))) * idf
-            vec[term] = val
-            norm_sq += val * val
-        if norm_sq <= 0.0:
-            return {}
-        inv_norm = 1.0 / math.sqrt(norm_sq)
-        return {t: v * inv_norm for t, v in vec.items()}
-
-    def _unit_mean(maps: Sequence[Mapping[str, float]]) -> dict[str, float]:
-        if not maps:
-            return {}
-        acc: dict[str, float] = {}
-        for m in maps:
-            v = _vec(m)
-            for t, w in v.items():
-                acc[t] = acc.get(t, 0.0) + w
-        n_sq = sum(w * w for w in acc.values())
-        if n_sq <= 0.0:
-            return {}
-        inv = 1.0 / math.sqrt(n_sq)
-        return {t: w * inv for t, w in acc.items()}
-
-    pos_unit = _unit_mean(pos_maps)
-    if not pos_unit:
-        return {}, _vec
-    neg_unit = _unit_mean(neg_maps)
-    centroid: dict[str, float] = {}
-    for t, w in pos_unit.items():
-        adj = w - beta * neg_unit.get(t, 0.0)
-        if adj > 0.0:
-            centroid[t] = adj
-    c_sq = sum(w * w for w in centroid.values())
-    if c_sq <= 0.0:
-        return {}, _vec
-    inv_c = 1.0 / math.sqrt(c_sq)
-    return {t: w * inv_c for t, w in centroid.items()}, _vec
-
-
 def _competition_ranks(ordered_indices: Sequence[int], key_fn: Callable[[int], Any]) -> dict[int, int]:
     """Assign standard competition ranks (1, 1, 3, ...) so tied scores share the exact same RRF rank."""
     ranks: dict[int, int] = {}
@@ -1699,21 +1660,54 @@ def parse_rerank_weights(raw: Any) -> dict[str, float]:
     return weights
 
 
-def _candidate_identity_keys(rec: Mapping[str, Any]) -> set[str]:
-    keys: set[str] = set()
+def _candidate_identity_keys(rec: Mapping[str, Any]) -> list[str]:
+    """Return deterministic identity keys ordered by specificity (DOI -> arXiv -> OpenAlex -> title)."""
+    keys: list[str] = []
     doi = normalize_doi(str(rec.get("doi") or ""))
     if doi:
-        keys.add(f"doi:{doi}")
-    arx = extract_arxiv_id(str(rec.get("arxiv_id") or "")) or extract_arxiv_id(str(rec.get("url") or "")) or extract_arxiv_id(str(rec.get("doi") or ""))
+        keys.append(f"doi:{doi}")
+    arx = (
+        extract_arxiv_id(str(rec.get("arxiv_id") or ""))
+        or extract_arxiv_id(str(rec.get("url") or ""))
+        or extract_arxiv_id(str(rec.get("doi") or ""))
+    )
     if arx:
-        keys.add(f"arxiv:{arx}")
+        keys.append(f"arxiv:{arx}")
     oa = str(rec.get("openalex_id") or "").strip().upper()
+    if not (oa and _OPENALEX_WORK_ID_RE.match(oa)):
+        m = _OA_NOTE_ID_RE.search(str(rec.get("notes") or ""))
+        oa = m.group(1).upper() if m else ""
     if oa and _OPENALEX_WORK_ID_RE.match(oa):
-        keys.add(f"oa:{oa}")
+        keys.append(f"oa:{oa}")
     tkey = normalize_title_key(str(rec.get("title") or ""))
     if len(tkey) >= 12:
-        keys.add(f"title:{tkey}")
+        keys.append(f"title:{tkey}")
     return keys
+
+
+def _unit_normalize_vec(vec: Mapping[str, float]) -> dict[str, float]:
+    norm_sq = sum(v * v for v in vec.values())
+    if norm_sq <= 0.0:
+        return {}
+    inv = 1.0 / math.sqrt(norm_sq)
+    return {t: v * inv for t, v in vec.items()}
+
+
+def _rocchio_from_sum(
+    pos_sum: Mapping[str, float],
+    neg_unit: Mapping[str, float],
+    *,
+    beta: float,
+) -> dict[str, float]:
+    pos_unit = _unit_normalize_vec(pos_sum)
+    if not pos_unit:
+        return {}
+    centroid: dict[str, float] = {}
+    for t, w in pos_unit.items():
+        val = w - (beta * neg_unit.get(t, 0.0) if neg_unit else 0.0)
+        if val > 0.0:
+            centroid[t] = val
+    return _unit_normalize_vec(centroid)
 
 
 def _build_rocchio_scorer(
@@ -1722,21 +1716,34 @@ def _build_rocchio_scorer(
     all_docs: Sequence[Mapping[str, float]],
     *,
     beta: float = 0.35,
-) -> tuple[dict[str, float], list[dict[str, float]], dict[str, float], Callable[[Mapping[str, float]], dict[str, float]]]:
-    """Build unit-normalized positive/negative Rocchio vectors plus per-positive vectors for exact leave-one-out."""
+) -> tuple[
+    dict[str, float],
+    dict[str, float],
+    list[dict[str, float]],
+    dict[str, float],
+    Callable[[Mapping[str, float]], dict[str, float]],
+]:
+    """Build unit-L2 sublinear-TF Rocchio centroids plus ``pos_sum`` and per-positive vectors for O(|V|) LOO."""
     n_docs = max(1, len(all_docs))
     df: Counter[str] = Counter()
     for doc in all_docs:
         for term in doc:
             df[term] += 1
-    idf = {term: math.log((n_docs + 1.0) / (freq + 1.0)) + 1.0 for term, freq in df.items()}
 
     def _tfidf_unit(doc: Mapping[str, float]) -> dict[str, float]:
-        vec = {t: w * idf.get(t, 1.0) for t, w in doc.items() if w > 0.0}
-        norm = math.sqrt(sum(v * v for v in vec.values()))
-        if norm <= 0.0:
+        vec: dict[str, float] = {}
+        norm_sq = 0.0
+        for term, raw_tf in doc.items():
+            if raw_tf <= 0.0:
+                continue
+            idf = math.log(1.0 + (n_docs + 1.0) / (df[term] + 1.0))
+            val = (1.0 + math.log(max(1.0, raw_tf))) * idf
+            vec[term] = val
+            norm_sq += val * val
+        if norm_sq <= 0.0:
             return {}
-        return {t: v / norm for t, v in vec.items()}
+        inv_norm = 1.0 / math.sqrt(norm_sq)
+        return {t: v * inv_norm for t, v in vec.items()}
 
     pos_vecs: list[dict[str, float]] = []
     pos_sum: dict[str, float] = {}
@@ -1747,39 +1754,22 @@ def _build_rocchio_scorer(
             pos_sum[t] = pos_sum.get(t, 0.0) + v
 
     neg_sum: dict[str, float] = {}
-    n_neg = 0
     for d in neg_docs:
         uv = _tfidf_unit(d)
-        if not uv:
-            continue
-        n_neg += 1
         for t, v in uv.items():
             neg_sum[t] = neg_sum.get(t, 0.0) + v
-    neg_mean = {t: (v / n_neg) for t, v in neg_sum.items()} if n_neg > 0 else {}
+    neg_unit = _unit_normalize_vec(neg_sum)
 
-    def _finalize(p_sum: Mapping[str, float], n_pos: int) -> dict[str, float]:
-        if n_pos <= 0:
-            return {}
-        centroid: dict[str, float] = {}
-        inv_p = 1.0 / float(n_pos)
-        for t, v in p_sum.items():
-            val = v * inv_p - (beta * neg_mean.get(t, 0.0) if neg_mean else 0.0)
-            if val > 0.0:
-                centroid[t] = val
-        cnorm = math.sqrt(sum(v * v for v in centroid.values()))
-        if cnorm <= 0.0:
-            return {}
-        return {t: v / cnorm for t, v in centroid.items()}
-
-    full_centroid = _finalize(pos_sum, sum(1 for v in pos_vecs if v))
-    return full_centroid, pos_vecs, neg_mean, _tfidf_unit
+    full_centroid = _rocchio_from_sum(pos_sum, neg_unit, beta=beta)
+    return full_centroid, pos_sum, pos_vecs, neg_unit, _tfidf_unit
 
 
 def _dot_with_loo_centroid(
     cand_vec: Mapping[str, float],
     full_centroid: Mapping[str, float],
+    pos_sum: Mapping[str, float],
     pos_vecs: Sequence[Mapping[str, float]],
-    neg_mean: Mapping[str, float],
+    neg_unit: Mapping[str, float],
     *,
     exclude_pos_idx: int | None,
     beta: float,
@@ -1788,27 +1778,22 @@ def _dot_with_loo_centroid(
         return 0.0
     if exclude_pos_idx is None or exclude_pos_idx < 0 or exclude_pos_idx >= len(pos_vecs):
         return sum(v * full_centroid.get(t, 0.0) for t, v in cand_vec.items()) if full_centroid else 0.0
-    # Leave-one-out centroid: exclude the candidate's own positive corpus vector so verified papers
-    # reappearing in search results do not inflate their own affinity and crush genuinely new papers.
-    non_empty = sum(1 for i, pv in enumerate(pos_vecs) if i != exclude_pos_idx and pv)
-    if non_empty <= 0:
+    # O(|pos_sum|) leave-one-out subtraction: remove this positive paper's vector from pos_sum
+    # so verified corpus papers reappearing in search results cannot inflate their own affinity.
+    own = pos_vecs[exclude_pos_idx]
+    if not own:
+        return sum(v * full_centroid.get(t, 0.0) for t, v in cand_vec.items()) if full_centroid else 0.0
+    loo_sum: dict[str, float] = {}
+    for t, total_v in pos_sum.items():
+        rem = total_v - own.get(t, 0.0)
+        if rem > 1e-12:
+            loo_sum[t] = rem
+    if not loo_sum:
         return 0.0
-    pos_sum: dict[str, float] = {}
-    for i, pv in enumerate(pos_vecs):
-        if i == exclude_pos_idx or not pv:
-            continue
-        for t, v in pv.items():
-            pos_sum[t] = pos_sum.get(t, 0.0) + v
-    inv_p = 1.0 / float(non_empty)
-    loo: dict[str, float] = {}
-    for t, v in pos_sum.items():
-        val = v * inv_p - (beta * neg_mean.get(t, 0.0) if neg_mean else 0.0)
-        if val > 0.0:
-            loo[t] = val
-    cnorm = math.sqrt(sum(v * v for v in loo.values()))
-    if cnorm <= 0.0:
+    loo_centroid = _rocchio_from_sum(loo_sum, neg_unit, beta=beta)
+    if not loo_centroid:
         return 0.0
-    return sum(v * (loo.get(t, 0.0) / cnorm) for t, v in cand_vec.items())
+    return sum(v * loo_centroid.get(t, 0.0) for t, v in cand_vec.items())
 
 
 def score_and_rerank_candidates(
@@ -1921,7 +1906,7 @@ def score_and_rerank_candidates(
                 matched_idx = pos_key_to_idx[k]
                 break
         cand_pos_idx.append(matched_idx)
-        is_exc = bool(ckeys & neg_keys) and matched_idx is None
+        is_exc = any(k in neg_keys for k in ckeys) and matched_idx is None
         cand_is_excluded.append(is_exc)
         if is_exc:
             rec["_corpus_excluded"] = True
@@ -1938,10 +1923,10 @@ def score_and_rerank_candidates(
         all_uni = [f[0] for f in pos_feats] + [f[0] for f in neg_feats] + [f[0] for f in cand_feats]
         all_bi = [f[1] for f in pos_feats] + [f[1] for f in neg_feats] + [f[1] for f in cand_feats]
         neg_beta = weights["neg_beta"]
-        uni_centroid, uni_pos_vecs, uni_neg_mean, uni_vec_fn = _build_rocchio_scorer(
+        uni_centroid, uni_pos_sum, uni_pos_vecs, uni_neg_unit, uni_vec_fn = _build_rocchio_scorer(
             [f[0] for f in pos_feats], [f[0] for f in neg_feats], all_uni, beta=neg_beta
         )
-        bi_centroid, bi_pos_vecs, bi_neg_mean, bi_vec_fn = _build_rocchio_scorer(
+        bi_centroid, bi_pos_sum, bi_pos_vecs, bi_neg_unit, bi_vec_fn = _build_rocchio_scorer(
             [f[1] for f in pos_feats], [f[1] for f in neg_feats], all_bi, beta=neg_beta
         )
         has_lexical_model = bool(uni_centroid or bi_centroid)
@@ -1950,16 +1935,18 @@ def score_and_rerank_candidates(
                 u_dot = _dot_with_loo_centroid(
                     uni_vec_fn(c_uni),
                     uni_centroid,
+                    uni_pos_sum,
                     uni_pos_vecs,
-                    uni_neg_mean,
+                    uni_neg_unit,
                     exclude_pos_idx=pidx,
                     beta=neg_beta,
                 )
                 b_dot = _dot_with_loo_centroid(
                     bi_vec_fn(c_bi),
                     bi_centroid,
+                    bi_pos_sum,
                     bi_pos_vecs,
-                    bi_neg_mean,
+                    bi_neg_unit,
                     exclude_pos_idx=pidx,
                     beta=neg_beta,
                 )
@@ -2017,12 +2004,13 @@ def score_and_rerank_candidates(
                 2 * int(candidates[i].get("seed_overlap") or 0) + int(candidates[i].get("corpus_links") or 0)
                 for i in idx_list
             ]
-            max_direct = max(raw_direct, default=0)
+            active_direct = [v for i, v in zip(idx_list, raw_direct) if not cand_is_excluded[i]]
+            max_direct = max(active_direct, default=0) or max(raw_direct, default=0)
             if w_cit > 0.0 and max_direct > 0:
                 denom_d = math.log1p(float(max_direct))
                 for idx, val in zip(idx_list, raw_direct):
                     if val > 0:
-                        cit_contrib[idx] = w_cit * (math.log1p(float(val)) / denom_d)
+                        cit_contrib[idx] = w_cit * min(1.0, math.log1p(float(val)) / denom_d)
 
             raw_coup: list[float] = []
             for i in idx_list:
@@ -2032,21 +2020,23 @@ def score_and_rerank_candidates(
                 else:
                     ref_len = max(1, len(candidates[i].get("referenced_works") or ()))
                     raw_coup.append(sr / math.sqrt(float(ref_len)))
-            max_coup = max(raw_coup, default=0.0)
+            active_coup = [v for i, v in zip(idx_list, raw_coup) if not cand_is_excluded[i]]
+            max_coup = max(active_coup, default=0.0) or max(raw_coup, default=0.0)
             if w_coup > 0.0 and max_coup > 0.0:
                 for idx, val in zip(idx_list, raw_coup):
                     if val > 0.0:
-                        coup_contrib[idx] = w_coup * (val / max_coup)
+                        coup_contrib[idx] = w_coup * min(1.0, val / max_coup)
 
         if has_lexical_model and w_lex > 0.0:
             raw_aff = [float(candidates[i].get("corpus_affinity") or 0.0) for i in idx_list]
-            max_aff = max(raw_aff, default=0.0)
+            active_aff = [v for i, v in zip(idx_list, raw_aff) if not cand_is_excluded[i]]
+            max_aff = max(active_aff, default=0.0) or max(raw_aff, default=0.0)
             if max_aff > 0.0:
                 # Floor denominator at 0.08 so a single tiny noisy match (e.g. 0.005) does not get full w_lex.
                 aff_denom = max(max_aff, 0.08)
                 for idx, val in zip(idx_list, raw_aff):
                     if val > 0.0:
-                        lex_contrib[idx] = w_lex * (val / aff_denom)
+                        lex_contrib[idx] = w_lex * min(1.0, val / aff_denom)
 
         rrf_scores: dict[int, float] = {}
         for idx in idx_list:
@@ -2081,6 +2071,7 @@ def score_and_rerank_candidates(
         candidates = sorted(
             candidates,
             key=lambda rec: (
+                1 if rec.get("_corpus_excluded") else 0,
                 -int(rec.get("seed_overlap") or 0),
                 -int(rec.get("corpus_links") or 0),
                 -int(rec.get("shared_refs") or 0),

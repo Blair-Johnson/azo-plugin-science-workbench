@@ -17,8 +17,8 @@ from agent_utils.core.pipeline import EmitFn, Feature
 from agent_utils.core.state import State
 from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider, CloseBuffer
-from agent_utils.features.core import IoFence, ToolRunner
-from agent_utils.features.interrupts import InterruptDelivery
+from agent_utils.features.core import IoFence, ToolRunner, TurnCounter
+from agent_utils.features.interrupts import InterruptCheck, InterruptDelivery
 from agent_zoo.events import EmitNotice, ReloadRequested
 from agent_zoo.features.turn.llm_caller import BeforeLLMGate, LLMCaller
 from agent_zoo.features.turn.pacing import PacingScheduler
@@ -173,6 +173,8 @@ def science_workbench_feature() -> Feature:
             ToolRunner,
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
+            TurnCounter,
+            InterruptCheck,
             ScienceReportDelivery,
             InterruptDelivery,
             PacingScheduler,

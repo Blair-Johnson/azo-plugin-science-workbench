@@ -545,3 +545,104 @@ def test_coverage_digest_and_scanned_reader_note_count_builtins(tmp_path: Path) 
     pred_unread_verified = compile_where_expr("verification_status == 'verified' and reader_count >= 1 and note_count >= 1")
     matched_v = [sid for sid, s in durable.sources.items() if pred_unread_verified(s, durable, None)]
     assert matched_v == ["src_01"]
+
+
+def test_list_sources_coverage_digest_bucketing_empty_match_and_builtin_sort(tmp_path: Path) -> None:
+    """End-to-end test of `ListSources.call` Coverage: line across verified (w/ and w/o abstract),
+    partial, unverified (scanned/unscanned/excluded/no-abstract), 0-match filters, and new sort_by builtins."""
+    from types import SimpleNamespace
+    from science_workbench_lib.state import ScienceWorkbenchRuntime, ScienceWorkbenchState, DURABLE_KEY, RUNTIME_KEY
+    from science_workbench_lib.tools import ListSources
+
+    durable = ScienceWorkbenchState(corpus_key="cov-test")
+    rt = ScienceWorkbenchRuntime()
+    durable.sources = {
+        "src_01": {
+            "id": "src_01",
+            "title": "Verified Read No-Abstract",
+            "authors": "Alice",
+            "year": 2026,
+            "verification_status": "verified",
+            "access_tier": "full_text",
+            "abstract": "",
+            "fields": {},
+            "reader_log": [{"job_id": "j1", "status": "completed", "question_count": 2}],
+            "tags": [],
+        },
+        "src_02": {
+            "id": "src_02",
+            "title": "Partial Paper",
+            "authors": "Bob",
+            "year": 2026,
+            "verification_status": "partial",
+            "access_tier": "abstract_only",
+            "abstract": "Partial abstract.",
+            "fields": {},
+            "reader_log": [],
+            "tags": [],
+        },
+        "src_03": {
+            "id": "src_03",
+            "title": "Unverified Scanned",
+            "authors": "Carol",
+            "year": 2026,
+            "verification_status": "unverified",
+            "access_tier": "abstract_only",
+            "abstract": "Scanned abstract.",
+            "fields": {"w5_score": 4},
+            "reader_log": [],
+            "tags": [],
+        },
+        "src_04": {
+            "id": "src_04",
+            "title": "Unverified Unscanned No-Abstract",
+            "authors": "Dave",
+            "year": 2026,
+            "verification_status": "unverified",
+            "access_tier": "none",
+            "abstract": "",
+            "fields": {"corpus_affinity": 0.12},
+            "reader_log": [],
+            "tags": [],
+        },
+        "src_05": {
+            "id": "src_05",
+            "title": "Unverified Excluded",
+            "authors": "Eve",
+            "year": 2025,
+            "verification_status": "unverified",
+            "access_tier": "abstract_only",
+            "abstract": "Excluded abstract.",
+            "fields": {"w5_score": 1},
+            "reader_log": [],
+            "tags": ["excluded"],
+        },
+    }
+    durable.spans = {
+        "span_01": {"id": "span_01", "source_id": "src_01", "claim": "Claim", "verification_status": "supported"},
+    }
+    durable.notes = {
+        "note_01": {"id": "note_01", "title": "Note", "body": "[src_01]", "source_ids": ["src_01"]},
+    }
+
+    fake_state = SimpleNamespace(
+        features={DURABLE_KEY: durable},
+        durable=lambda key, cls: durable if key == DURABLE_KEY else cls(),
+        runtime=lambda key, cls: rt if key == RUNTIME_KEY else cls(),
+    )
+    tool = ListSources()
+
+    out = tool.call(fake_state, sort_by="-reader_count")
+    assert "Coverage: 1 verified (1 read, 1 w/ spans, 1 no-abstract) | 1 partial | 3 unverified (1 scanned, 1 unscanned, 1 excluded, 1 no-abstract)" in out
+    # src_01 (reader_count=1) must sort first.
+    rows = [ln for ln in out.splitlines() if ln.startswith("- [src_")]
+    assert rows[0].startswith("- [src_01]")
+
+    out_scanned = tool.call(fake_state, sort_by="-scanned")
+    rows_s = [ln for ln in out_scanned.splitlines() if ln.startswith("- [src_")]
+    assert rows_s[0].startswith("- [src_03]") or rows_s[0].startswith("- [src_05]")
+
+    # Empty filter match still includes the 1-line Coverage: digest!
+    out_empty = tool.call(fake_state, where="verification_status == 'conflict'")
+    assert "No sources matched filter (5 total registered)." in out_empty
+    assert "Coverage: 1 verified (1 read, 1 w/ spans, 1 no-abstract) | 1 partial | 3 unverified (1 scanned, 1 unscanned, 1 excluded, 1 no-abstract)" in out_empty

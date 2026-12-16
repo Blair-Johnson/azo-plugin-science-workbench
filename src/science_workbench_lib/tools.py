@@ -960,6 +960,72 @@ class SetSourceText(_CasMutateTool):
         )
 
 
+def _format_corpus_coverage_line(durable: ScienceWorkbenchState, rt: Any) -> str:
+    """Build a compact 1-line coverage digest separating verified, unverified, and other statuses."""
+    if not durable.sources:
+        return ""
+    spanned_sids = {
+        str(sp.get("source_id") or "")
+        for sp in (durable.spans or {}).values()
+        if isinstance(sp, Mapping) and sp.get("source_id")
+    }
+    verified_n = 0
+    v_read = 0
+    v_spanned = 0
+    v_no_abs = 0
+    u_total = 0
+    u_scanned = 0
+    u_unscanned = 0
+    u_excluded = 0
+    u_no_abs = 0
+    other_counts: dict[str, int] = {}
+
+    for sid, s in durable.sources.items():
+        vstat = str(s.get("verification_status") or "unverified")
+        has_abs = bool(resolve_source_field(s, "has_abstract", durable=durable, rt=rt))
+        if vstat == "verified":
+            verified_n += 1
+            if int(resolve_source_field(s, "reader_count", durable=durable, rt=rt) or 0) > 0:
+                v_read += 1
+            if sid in spanned_sids:
+                v_spanned += 1
+            if not has_abs:
+                v_no_abs += 1
+        elif vstat == "unverified":
+            u_total += 1
+            if not has_abs:
+                u_no_abs += 1
+            if classify_corpus_polarity(s) == "negative":
+                u_excluded += 1
+            elif bool(resolve_source_field(s, "scanned", durable=durable, rt=rt)):
+                u_scanned += 1
+            else:
+                u_unscanned += 1
+        else:
+            other_counts[vstat] = other_counts.get(vstat, 0) + 1
+
+    v_bits = [f"{v_read} read", f"{v_spanned} w/ spans"]
+    if v_no_abs:
+        v_bits.append(f"{v_no_abs} no-abstract")
+    cov_parts = [f"{verified_n} verified ({', '.join(v_bits)})"]
+    if other_counts:
+        other_order = ("partial", "verifying", "unverifiable", "conflict", "failed")
+        ordered = [f"{other_counts[k]} {k}" for k in other_order if other_counts.get(k)]
+        for k, cnt in sorted(other_counts.items()):
+            if k not in other_order and cnt:
+                ordered.append(f"{cnt} {k}")
+        if ordered:
+            cov_parts.append(", ".join(ordered))
+    if u_total > 0:
+        u_bits = [f"{u_scanned} scanned", f"{u_unscanned} unscanned"]
+        if u_excluded:
+            u_bits.append(f"{u_excluded} excluded")
+        if u_no_abs:
+            u_bits.append(f"{u_no_abs} no-abstract")
+        cov_parts.append(f"{u_total} unverified ({', '.join(u_bits)})")
+    return "Coverage: " + " | ".join(cov_parts)
+
+
 class ListSources(_CasReadTool):
     """List, filter, rank, and group registered sources over metadata and persisted scan fields."""
 
@@ -1082,7 +1148,8 @@ class ListSources(_CasReadTool):
         if not matched_records:
             if total == 0:
                 return "No sources registered yet. Call register_source(...) or import_corpus(...) to populate."
-            return f"No sources matched filter ({total} total registered)."
+            cov = _format_corpus_coverage_line(durable, rt)
+            return f"No sources matched filter ({total} total registered).\n{cov}" if cov else f"No sources matched filter ({total} total registered)."
 
         sort_spec = ""
         if str(sort_by or "").strip():
@@ -1172,44 +1239,7 @@ class ListSources(_CasReadTool):
             f"Sources ({shown_count} shown / {matched_total} matched / {total} total | "
             f"{verified_n} verified, {ft_n} full_text{stale_bit}{org_str} | corpus={ckey}):"
         )
-
-        coverage_line = ""
-        if total > 0:
-            v_read = 0
-            v_spanned = 0
-            u_total = 0
-            u_scanned = 0
-            u_unscanned = 0
-            u_excluded = 0
-            no_abs = 0
-            for s in durable.sources.values():
-                has_abs = bool(resolve_source_field(s, "has_abstract", durable=durable, rt=rt))
-                if not has_abs:
-                    no_abs += 1
-                if s.get("verification_status") == "verified":
-                    if int(resolve_source_field(s, "reader_count", durable=durable, rt=rt) or 0) > 0:
-                        v_read += 1
-                    if int(resolve_source_field(s, "span_count", durable=durable, rt=rt) or 0) > 0:
-                        v_spanned += 1
-                else:
-                    u_total += 1
-                    if classify_corpus_polarity(s) == "negative":
-                        u_excluded += 1
-                    elif bool(resolve_source_field(s, "scanned", durable=durable, rt=rt)):
-                        u_scanned += 1
-                    else:
-                        u_unscanned += 1
-            cov_parts = [f"{verified_n} verified ({v_read} read, {v_spanned} w/ spans)"]
-            if u_total > 0:
-                u_bits = [f"{u_scanned} scanned", f"{u_unscanned} unscanned"]
-                if u_excluded:
-                    u_bits.append(f"{u_excluded} excluded")
-                if no_abs:
-                    u_bits.append(f"{no_abs} no-abstract")
-                cov_parts.append(f"{u_total} unverified ({', '.join(u_bits)})")
-            elif no_abs:
-                cov_parts.append(f"{no_abs} no-abstract")
-            coverage_line = "Coverage: " + " | ".join(cov_parts)
+        coverage_line = _format_corpus_coverage_line(durable, rt)
 
         breakdown_lines: list[str] = []
         if show_fields:

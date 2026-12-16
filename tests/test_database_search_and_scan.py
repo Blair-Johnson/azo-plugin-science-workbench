@@ -2488,3 +2488,97 @@ def test_cycle1_loo_affinity_excluded_demotion_stub_abstract_and_arxiv_warning(t
     # New candidate PARIS must NOT have its lexical score crushed by IntrAgent's self-match!
     by_t = {c["title"]: c for c in scored}
     assert by_t["PARIS: PRISMA Literature Review Agent"]["rrf_parts"]["lex"] >= 0.85
+
+
+def test_pass6_citation_header_diacritics_short_surnames_excluded_denom_and_arxiv_clauses() -> None:
+    from science_workbench_lib.databases import (
+        _candidate_identity_keys,
+        _is_citation_header_abstract,
+        score_and_rerank_candidates,
+        search_arxiv,
+    )
+
+    # M6: Volume N: clause, NFKD diacritics, 2-letter East Asian surnames, word-boundary matching, no zero-match false positives.
+    assert _is_citation_header_abstract(
+        "Wei Li, Jun Wu, Bo Xu, Hao Yu. Volume 1: 2026.",
+        authors=["Wei Li", "Jun Wu", "Bo Xu", "Hao Yu"],
+    ) is True
+    assert _is_citation_header_abstract(
+        "Lukas Müller, Anna García. Proceedings of ACL 2026.",
+        authors=["Lukas Muller", "Anna Garcia"],
+    ) is True
+    # Substring false positive ("lin" inside "linguistics", "man" inside "human") must NOT strip genuine short abstracts.
+    assert _is_citation_header_abstract(
+        "A shared task overview of human translation quality in computational linguistics at Proceedings of WMT 2024.",
+        authors=["Jimmy Lin", "Alex Man"],
+    ) is False
+    # Zero author matches must NOT blindly strip short <=260 char third-person abstracts.
+    assert _is_citation_header_abstract(
+        "An overview of multimodal evaluation benchmarks presented at Proceedings of ACL 2026.",
+        authors=[],
+    ) is False
+
+    # m2: _candidate_identity_keys extracts OpenAlex ID from stored corpus `notes` in deterministic priority order.
+    keys = _candidate_identity_keys(
+        {"title": "Some Long Enough Title Here", "notes": "OpenAlex: W7166830541 | OA URL: https://example.org"}
+    )
+    assert keys[0] == "oa:W7166830541"
+    assert keys[1].startswith("title:")
+
+    # m3: quoted 2-clause query and lowercase `or` must NOT trigger strict-AND warning.
+    empty_feed = b'<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"><opensearch:totalResults>0</opensearch:totalResults></feed>'
+    _, meta_quoted = search_arxiv(
+        '"deep research agent" memory',
+        http_get=lambda _u, _h, _t: (200, empty_feed, {}),
+    )
+    assert meta_quoted["warnings"] == []
+    _, meta_or = search_arxiv(
+        "agentic literature review or citation verification",
+        http_get=lambda _u, _h, _t: (200, empty_feed, {}),
+    )
+    assert meta_or["warnings"] == []
+
+    # M4: Excluded hit must NOT inflate max_coup/max_aff for active candidates and must be demoted in snowball-only relevance.
+    pos = [
+        {"id": "src_p1", "title": "Agentic Citation Verification", "abstract": "Verifying scientific citations with agents."},
+        {"id": "src_p2", "title": "Scholarly Literature Review Agents", "abstract": "Multi-agent literature review retrieval and verification."},
+    ]
+    neg = [
+        {"id": "src_n1", "title": "Excluded Mega Survey", "abstract": "Survey.", "doi": "10.1000/exc"},
+    ]
+    cands = [
+        {
+            "title": "Excluded Mega Survey",
+            "abstract": "Survey.",
+            "doi": "10.1000/exc",
+            "seed_overlap": 5,
+            "shared_refs": 20,
+            "referenced_works": [f"W{i}" for i in range(20)],
+            "_provider_rank": 1,
+        },
+        {
+            "title": "Active Target Paper",
+            "abstract": "Multi-agent literature review citation verification.",
+            "doi": "10.1000/active",
+            "seed_overlap": 1,
+            "shared_refs": 3,
+            "referenced_works": [f"W{i}" for i in range(9)],
+            "_provider_rank": 2,
+        },
+    ]
+    scored_corpus, _ = score_and_rerank_candidates(cands, corpus_positives=pos, corpus_negatives=neg, sort="corpus")
+    assert scored_corpus[0]["title"] == "Active Target Paper"
+    # Active Target Paper gets full normalized cit (1.35) and coup (0.45) — NOT crushed by excluded hit!
+    assert scored_corpus[0]["rrf_parts"]["cit"] == 1.35
+    assert scored_corpus[0]["rrf_parts"]["coup"] == 0.45
+
+    scored_sb, _ = score_and_rerank_candidates(
+        [dict(c) for c in cands],
+        corpus_positives=pos,
+        corpus_negatives=neg,
+        sort="relevance",
+        has_snowball=True,
+        has_queries=False,
+    )
+    assert scored_sb[0]["title"] == "Active Target Paper"
+    assert scored_sb[-1]["title"] == "Excluded Mega Survey"

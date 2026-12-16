@@ -1287,8 +1287,8 @@ def test_science_workers_job_ids_reader_log_status_cancel_and_batch_delivery(tmp
                 f"ft_{i}",
             )
 
-        # Even if user's config.yaml had a legacy high max_inline_answer_chars=24000,
-        # reader delivery MUST still clamp inline answers safely and ALWAYS create a scratch buffer.
+        # Legacy max_inline_answer_chars in config.yaml is silently ignored; reader reports
+        # are always delivered in full via ScienceReportDelivery and archived in a scratch buffer.
         workbench_runtime(sess.state).config = ScienceWorkbenchConfig.from_dict(
             {"limits": {"max_inline_answer_chars": 24_000}}
         )
@@ -2997,11 +2997,22 @@ def test_science_report_delivery_untruncated_multireport_co_drain_and_reload_dur
         sim.inject(IoCompleted(op_id=op2, value={"summary": "Paper 2 full report.", "outputs": {"answers": huge_2}}))
         sim.run_until_idle()
 
-        # Held durably in pending_reader_reports while shutdown=True.
-        assert len(workbench_state(sess.state).pending_reader_reports) == 2
+        # Held durably in pending_reader_reports while shutdown=True; persistence_fingerprint & busy predicate reflect it.
+        from agent_utils.core.events import TurnSettled
+        from agent_zoo.core.feature_state import turn_state
+        from agent_zoo.events import LLMFailed
+        from science_workbench_lib.workers import ScienceJobHandler, ScienceReportDelivery
 
-        # Co-queue a standard interrupt and simulate SessionRestored after reload.
-        sess.state.pending_interrupts.append("[Standard notice] Co-delivered with full reports.")
+        assert len(workbench_state(sess.state).pending_reader_reports) == 2
+        fp_queued = ScienceJobHandler.persistence_fingerprint(sess.state)
+        assert fp_queued and len(fp_queued) == 2 and len(fp_queued[1]) == 2
+        assert turn_state(sess.state).busy_predicates["science_pending_reader_reports"](sess.state) is True
+
+        # Co-queue a startup interrupt (M1) AND an over-length standard interrupt (C1) that triggers format_interrupt_batch truncation.
+        sess.state.features["core.startup_interrupts"] = ["[Startup notice] Reloaded onto new plugin."]
+        sess.state.pending_interrupts.append(
+            "[Huge std notice]\n" + "\n".join(f"std-line-{i}: " + ("payload " * 10) for i in range(200))
+        )
         sess.state.shutdown = False
         entries_before = len(sess.state.entries)
         sim.inject(SessionRestored())
@@ -3009,15 +3020,42 @@ def test_science_report_delivery_untruncated_multireport_co_drain_and_reload_dur
 
         # Exactly ONE merged system-generated user entry appended (no consecutive user entries).
         assert len(sess.state.entries) == entries_before + 1
-        delivered = sess.state.entries[-1].messages[0]["content"]
-        assert sess.state.entries[-1].system_generated is True
-        assert sess.state.entries[-1].role == "user"
-        assert "[Standard notice] Co-delivered with full reports." in delivered
+        last_e = sess.state.entries[-1]
+        delivered = last_e.messages[0]["content"]
+        assert last_e.system_generated is True
+        assert last_e.role == "user"
+        # C1: must NOT carry InterruptDelivery's interrupt_sources key or exact truncation trailer!
+        assert "interrupt_sources" not in (last_e.metadata or {})
+        assert (last_e.metadata or {}).get("science_delivery_source") == "science_reader_report"
+        assert "[Interrupt truncated by safety cap before delivery.]" not in delivered
+        assert "[Standard interrupt notice truncated before merging with science reader report.]" in delivered
+        # M1: startup_interrupts was co-drained into the same entry!
+        assert "[Startup notice] Reloaded onto new plugin." in delivered
+        assert "core.startup_interrupts" not in sess.state.features
         assert huge_1 in delivered
         assert huge_2 in delivered
-        assert "[Interrupt truncated by safety cap before delivery.]" not in delivered
         assert workbench_state(sess.state).pending_reader_reports == []
         assert sess.state.pending_interrupts == []
+        assert turn_state(sess.state).busy_predicates["science_pending_reader_reports"](sess.state) is False
+
+        # C2 + LLMFailed(context_limit=True): verify TurnSettled does NOT emit duplicate InterruptQueued,
+        # and LLMFailed(context_limit=True) defers report delivery until after compaction/retry.
+        sess.state.entries.append(
+            Entry(messages=[{"role": "assistant", "content": "Next turn."}], index=len(sess.state.entries), step=2)
+        )
+        workbench_state(sess.state).pending_reader_reports.append(
+            {"text": "[Science reader complete: src_01]\nFull body.", "source_id": "src_01", "job_id": "j_ctx", "buffer_id": "b_ctx"}
+        )
+        delivery = ScienceReportDelivery()
+        emitted_ctx: list[Any] = []
+        delivery.handle(LLMFailed(error="context limit", context_limit=True), sess.state, emitted_ctx.append)
+        assert len(workbench_state(sess.state).pending_reader_reports) == 1
+        assert emitted_ctx == []
+
+        emitted_ts: list[Any] = []
+        delivery.handle(TurnSettled(), sess.state, emitted_ts.append)
+        assert workbench_state(sess.state).pending_reader_reports == []
+        assert not any(type(ev).__name__ == "InterruptQueued" for ev in emitted_ts)
     finally:
         drv.close()
         fs_drv.close()

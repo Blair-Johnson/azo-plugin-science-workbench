@@ -42,8 +42,8 @@ from agent_utils.core.pipeline import EmitFn, Feature
 from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
 from agent_utils.core.tool import Tool
 from agent_utils.features.buffers import BufferManagerProvider
-from agent_utils.features.core import IoFence, RenderTransformRegistrar, ToolRunner
-from agent_utils.features.interrupts import InterruptDelivery
+from agent_utils.features.core import IoFence, RenderTransformRegistrar, ToolRunner, TurnCounter
+from agent_utils.features.interrupts import InterruptCheck, InterruptDelivery
 from agent_zoo.core.feature_state import rlm_state, session_contract, session_state
 from agent_zoo.durability import acquire_turn_blocker, release_turn_blocker
 from agent_zoo.events import HistoryEdited, PacingCheck, SessionReady, UserEntriesAppended
@@ -382,6 +382,8 @@ def science_rlm_bridge_feature() -> Feature:
             ToolRunner,
             {ScienceBufferSync, CloseScienceSpan},
             Tool,
+            TurnCounter,
+            InterruptCheck,
             ScienceReportDelivery,
             InterruptDelivery,
             PacingScheduler,
