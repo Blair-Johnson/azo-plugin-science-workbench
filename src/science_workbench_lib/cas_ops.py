@@ -1970,11 +1970,20 @@ def apply_batch_ingest_sources(
                             safe_updates["corpus_affinity"] = retrieval_fields["corpus_affinity"]
                     if safe_updates and merge_source_fields(dup, safe_updates):
                         mutated = True
+            vstat = str(dup.get("verification_status") or "unverified")
+            polarity = classify_corpus_polarity(dup)
+            if polarity == "negative":
+                corpus_label = "excluded"
+            elif vstat == "verified":
+                corpus_label = "verified"
+            else:
+                corpus_label = "existing"
             summary_rows.append(
                 {
                     "source_id": sid,
                     "status": "existing",
-                    "verification_status": str(dup.get("verification_status") or "unverified"),
+                    "corpus_label": corpus_label,
+                    "verification_status": vstat,
                     "access_tier": str(dup.get("access_tier") or "none"),
                     "year": dup.get("year"),
                     "citations": dup.get("citations"),

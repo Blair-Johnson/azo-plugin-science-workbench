@@ -2388,3 +2388,103 @@ def test_review_pass5_m1_through_m4_and_minors(tmp_path: Path) -> None:
     assert rt.citation_cache == {}
     assert rt.citation_cache_chars == 0
     assert rt.citation_cache_sets is None
+
+
+def test_cycle1_loo_affinity_excluded_demotion_stub_abstract_and_arxiv_warning(tmp_path: Path) -> None:
+    from science_workbench_lib.databases import (
+        _is_citation_header_abstract,
+        _parse_openalex_work,
+        score_and_rerank_candidates,
+        search_arxiv,
+    )
+
+    # 1. OpenAlex bibliographic citation-header abstract is stripped, while real abstracts are preserved.
+    bogus = (
+        "Zijian Chen, Xueguang Ma, Shengyao Zhuang, Ping Nie, Jimmy Lin. "
+        "Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers). 2026."
+    )
+    assert _is_citation_header_abstract(bogus, authors=["Zijian Chen", "Xueguang Ma", "Jimmy Lin"]) is True
+    real = (
+        "We introduce BrowseComp-Plus, a fair and disentangled evaluation benchmark for deep search agents. "
+        "Presented at Proceedings of the 64th Annual Meeting of the ACL 2026."
+    )
+    assert _is_citation_header_abstract(real, authors=["Zijian Chen", "Xueguang Ma"]) is False
+
+    parsed_oa = _parse_openalex_work(
+        {
+            "id": "https://openalex.org/W7166830541",
+            "display_name": "BrowseComp-Plus",
+            "publication_year": 2026,
+            "authorships": [
+                {"author": {"display_name": "Zijian Chen"}},
+                {"author": {"display_name": "Xueguang Ma"}},
+                {"author": {"display_name": "Jimmy Lin"}},
+            ],
+            "abstract_inverted_index": {w: [i] for i, w in enumerate(bogus.split())},
+        }
+    )
+    assert parsed_oa is not None
+    assert parsed_oa["abstract"] == ""
+    assert "bibliographic citation header only" in parsed_oa["notes"]
+
+    # 2. arXiv 0-hit warning on >=4-word strict-AND query.
+    empty_feed = b'<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"><opensearch:totalResults>0</opensearch:totalResults></feed>'
+    recs, ameta = search_arxiv(
+        "deep research agent harness memory context engineering",
+        http_get=lambda _u, _h, _t: (200, empty_feed, {}),
+    )
+    assert recs == []
+    assert any("strict AND" in w and "2-3 core keywords" in w for w in ameta["warnings"])
+
+    # 3. Leave-one-out positive affinity prevents a self-matched verified paper from crushing new candidates,
+    #    and already-excluded candidates are demoted below non-excluded hits in sort="corpus".
+    pos = [
+        {
+            "id": "src_p1",
+            "title": "IntrAgent: Content-Grounded Literature Review Agent",
+            "abstract": "Multi-agent literature review verification with verbatim section reading and citation grounding.",
+            "doi": "10.1000/intragent",
+        },
+        {
+            "id": "src_p2",
+            "title": "Deep Research Agent Harness",
+            "abstract": "Agentic literature review retrieval and citation verification harness for scholarly discovery.",
+            "doi": "10.1000/harness",
+        },
+    ]
+    neg = [
+        {
+            "id": "src_n1",
+            "title": "Agentic Software Engineering: A Systematic Literature Review",
+            "abstract": "Systematic literature review of software engineering testing tools.",
+            "doi": "10.1000/se-slr",
+        }
+    ]
+    cands = [
+        {
+            "title": "IntrAgent: Content-Grounded Literature Review Agent",
+            "abstract": "Multi-agent literature review verification with verbatim section reading and citation grounding.",
+            "doi": "10.1000/intragent",
+            "_provider_rank": 1,
+        },
+        {
+            "title": "Agentic Software Engineering: A Systematic Literature Review",
+            "abstract": "Systematic literature review of software engineering testing tools.",
+            "doi": "10.1000/se-slr",
+            "shared_refs": 15,
+            "referenced_works": [f"W{i}" for i in range(15)],
+            "_provider_rank": 1,
+        },
+        {
+            "title": "PARIS: PRISMA Literature Review Agent",
+            "abstract": "Multi-agent literature review and citation verification harness for systematic scholarly synthesis.",
+            "doi": "10.1000/paris",
+            "_provider_rank": 2,
+        },
+    ]
+    scored, _ = score_and_rerank_candidates(cands, corpus_positives=pos, corpus_negatives=neg, sort="corpus")
+    # Already-excluded survey MUST be demoted to the end!
+    assert scored[-1]["title"] == "Agentic Software Engineering: A Systematic Literature Review"
+    # New candidate PARIS must NOT have its lexical score crushed by IntrAgent's self-match!
+    by_t = {c["title"]: c for c in scored}
+    assert by_t["PARIS: PRISMA Literature Review Agent"]["rrf_parts"]["lex"] >= 0.85

@@ -1001,7 +1001,7 @@ def _format_database_results_buffer(
     for row in rows:
         sid = str(row.get("source_id") or "")
         sid_disp = f"[{sid}]" if sid else "—"
-        st = _md_cell(row.get("status") or "")
+        st = _md_cell(row.get("corpus_label") or row.get("status") or "")
         yr = str(row.get("year") if row.get("year") is not None else "—")
         ct = str(row.get("citations") if row.get("citations") is not None else "—")
         has_abs = "yes" if row.get("has_abstract") else "no"
@@ -1788,7 +1788,8 @@ class _DatabaseSearchBaseTool(Tool):
             lines.append("Preview:")
             for r in preview_rows:
                 sid = str(r.get("source_id") or "")
-                prefix = f"[{sid}] ({r.get('status', '')})" if sid else f"({r.get('status', '')})"
+                state_lbl = str(r.get("corpus_label") or r.get("status") or "")
+                prefix = f"[{sid}] ({state_lbl})" if sid else f"({state_lbl})"
                 yr = r.get("year") if r.get("year") is not None else "n.d."
                 cites = f", {r['citations']} cites" if r.get("citations") is not None else ""
                 sig_bits = ["abs" if r.get("has_abstract") else "no-abs"]
