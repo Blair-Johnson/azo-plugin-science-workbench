@@ -51,7 +51,7 @@ survivable = false
 
 [modes.science]
 base = "default"
-description = "Research workbench with verified corpus, database search, abstract scanning, span citations, and reader/verifier workers"
+description = "Research workbench with verified corpus, search, spans, and workers"
 isolation = "standard"
 visible = true
 
