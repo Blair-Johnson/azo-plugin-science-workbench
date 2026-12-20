@@ -2087,6 +2087,7 @@ pub fn release_verifier_slot(job_id: &str, rt: &mut WorkbenchRuntime) {
             op_id.to_wire(),
             json_obj([("kind", json_str("verify_pool_release"))]),
         );
+        rt.save();
     }
 }
 
@@ -2111,6 +2112,7 @@ pub fn request_verifier_queue_drain(rt: &mut WorkbenchRuntime) {
             op_id.to_wire(),
             json_obj([("kind", json_str("verify_pool_claim"))]),
         );
+        rt.save();
     }
 }
 

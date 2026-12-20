@@ -341,7 +341,7 @@ impl Default for WorkbenchState {
             last_docked_view: String::from("split"),
             active_sources_tab: String::from("sources"),
             active_catalog_tab: String::from("all"),
-            opened_seq: 0,
+            opened_seq: 1,
             job_seq: 0,
             cas_version: 0,
             source_ids: Vec::new(),
@@ -449,7 +449,11 @@ impl WorkbenchState {
         if let Some(s) = v.get("active_catalog_tab").and_then(JsonValue::as_str) {
             st.active_catalog_tab = s.to_string();
         }
-        st.opened_seq = v.get("opened_seq").and_then(JsonValue::as_u64).unwrap_or(0);
+        st.opened_seq = v
+            .get("opened_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+            .max(1);
         st.job_seq = v.get("job_seq").and_then(JsonValue::as_u64).unwrap_or(0);
         st.cas_version = v
             .get("cas_version")

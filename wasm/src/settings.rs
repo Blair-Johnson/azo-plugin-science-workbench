@@ -621,10 +621,6 @@ pub fn handle_config_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRu
             .get("request_id")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        let cap_changed = meta
-            .get("cap_changed")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
         if status == "completed"
             && let Some(r) = res
             && !r.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false)
@@ -640,9 +636,9 @@ pub fn handle_config_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRu
             }
             rt.save();
             emit_intercept_done(req_id, true, None);
-            if cap_changed {
-                crate::workers::request_verifier_queue_drain(rt);
-            }
+            // Note: verifier pool limit update + queue drain is already triggered strictly after
+            // `set_limit` completes (`verifier_pool_set_limit` in `workers.rs`), avoiding a race
+            // with `save_config` or dropping `verify_pool_claim`'s `op_id` before `rt.save()`.
         } else {
             if let Some(prev) = meta.get("prev_config") {
                 rt.config = ScienceConfig::from_json(prev);
