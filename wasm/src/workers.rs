@@ -1,0 +1,2206 @@
+#![forbid(unsafe_code)]
+
+//! Visible worker orchestration for Science Workbench:
+//! - `verify_source`: tree-scoped `science.corpus.verifier_pool` FIFO queue + `science-verifier` child via `ms.session.run`
+//! - `ask_source`: `science-reader` child via `ms.session.run` (`fresh` or `resume_last` when SHA-256 unchanged),
+//!   untruncated report delivery via `l1.interrupts.format_channel` (`"science_reader_report"`)
+//! - Interactive reader (`a` key): `ms.session.spawn` + `l3.frontend.set_attach`
+//! - `l2.session_control` (`collect_sessions` / `cancel_session`), `l1.interrupts.active_sources`,
+//!   `l1.context.working_set`, `ms.resolve_owned_child`, and restore reconciliation.
+
+use std::collections::BTreeMap;
+
+use azo_plugin_sdk::{
+    JsonValue, UniqueId, cancel, decode_base64, emit_json, encode_base64, json_i64, json_obj,
+    json_str, json_u64, parse_json_str, session_id, stringify_json, submit_json,
+};
+
+use crate::citations::sync_summary_and_reproject;
+use crate::panels::{emit_panel_notice, request_panel_refresh};
+use crate::prompts::format_local_tools_guidance;
+use crate::state::{
+    CHANNEL_READER_REPORT, CHANNEL_SCIENCE, DIRECT_LAUNCH_INLINE_BYTES, EFFECT_CAS_MUTATE,
+    EFFECT_QUERY, EFFECT_VERIFIER_POOL, LastReaderRecord, MODE_READER, MODE_VERIFIER,
+    PARAM_READER_SOURCE, PendingToolCall, WorkbenchJobsState, WorkbenchRuntime, WorkbenchState,
+    WorkerJobRecord, current_session_cwd, sha256_hex,
+};
+use crate::subagent_wire::{
+    ChildContractWire, FinishLifecycleWire, PARAM_KEY_SUBAGENT_CONTRACT, WIRE_KIND_SUBAGENT_START,
+    decode_child_result, encode_child_contract, encode_start_payload,
+};
+
+pub const VERIFIER_DRAIN_POLL_MS: u64 = 1_000;
+
+fn effective_root_sid(rt: &WorkbenchRuntime, st: &WorkbenchState) -> String {
+    if !rt.root_session_id.trim().is_empty() {
+        return rt.root_session_id.trim().to_string();
+    }
+    if let Some(sid) = session_id()
+        && !sid.trim().is_empty()
+    {
+        return sid;
+    }
+    st.effective_corpus_key()
+}
+
+fn allocate_job_id(prefix: &str, st: &mut WorkbenchState) -> String {
+    st.job_seq = st.job_seq.saturating_add(1);
+    let own = session_id().unwrap_or_else(|| String::from("s"));
+    let digest = sha256_hex(format!("{own}:{prefix}:{}", st.job_seq).as_bytes());
+    format!("{prefix}_{:03}_{}", st.job_seq, &digest[..8])
+}
+
+fn worker_session_id(prefix: &str, job_id: &str, source_id: &str) -> String {
+    let own = session_id().unwrap_or_else(|| String::from("s"));
+    let digest = sha256_hex(format!("{own}:{prefix}:{job_id}:{source_id}").as_bytes());
+    format!("{prefix}_{}", &digest[..10])
+}
+
+fn finish_tool_call(
+    batch_id: &str,
+    call_id: &str,
+    call_index: usize,
+    text: &str,
+    is_error: bool,
+) {
+    let _ = emit_json(
+        "l1.tools.finished",
+        &json_obj([
+            ("batch_id", json_str(batch_id)),
+            ("call_id", json_str(call_id)),
+            ("call_index", json_u64(call_index as u64)),
+            (
+                "outcome",
+                json_obj([
+                    ("kind", json_str("output")),
+                    (
+                        "content",
+                        JsonValue::Array(vec![json_obj([
+                            ("kind", json_str("text")),
+                            ("text", json_str(text)),
+                        ])]),
+                    ),
+                    ("is_error", JsonValue::Bool(is_error)),
+                ]),
+            ),
+            ("meta", json_obj([])),
+        ]),
+    );
+}
+
+// --- Prompt Builders ---
+
+pub fn build_verifier_prompt(src: &JsonValue, notes: &str, local_tools_block: &str) -> String {
+    let sid = src.get("id").and_then(JsonValue::as_str).unwrap_or("src");
+    let title = src.get("title").and_then(JsonValue::as_str).unwrap_or("(missing)");
+    let authors = src
+        .get("authors")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(missing)");
+    let year = src
+        .get("year")
+        .and_then(JsonValue::as_i64)
+        .map(|y| y.to_string())
+        .unwrap_or_else(|| String::from("(missing)"));
+    let venue = src
+        .get("venue")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(missing)");
+    let doi = src
+        .get("doi")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(missing)");
+    let url = src
+        .get("url")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(missing)");
+    let local_path = src
+        .get("local_path")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(none)");
+    let vstatus = src
+        .get("verification_status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unverified");
+    let access_tier = src
+        .get("access_tier")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("none");
+
+    let mut meta_lines = vec![
+        format!("- **Source ID:** `{sid}`"),
+        format!("- **Title:** {title}"),
+        format!("- **Authors:** {authors}"),
+        format!("- **Year:** {year}"),
+        format!("- **Venue:** {venue}"),
+        format!("- **DOI:** {doi}"),
+        format!("- **URL:** {url}"),
+        format!("- **Local path:** {local_path}"),
+        format!("- **Current verification_status:** {vstatus}"),
+        format!("- **Current access_tier:** {access_tier}"),
+    ];
+    if let Some(abs) = src.get("abstract").and_then(JsonValue::as_str)
+        && !abs.trim().is_empty()
+    {
+        let preview: String = if abs.chars().count() <= 1000 {
+            abs.trim().to_string()
+        } else {
+            format!("{}…", abs.trim().chars().take(1000).collect::<String>())
+        };
+        meta_lines.push(format!("- **Current abstract:** {preview}"));
+    }
+
+    let notes_section = if notes.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n### Focus Notes from Main Researcher\n{}\n", notes.trim())
+    };
+
+    format!(
+        "## Reference Due-Diligence & Full-Text Acquisition Task\n\n\
+Verify the bibliographic metadata and acquire the best publicly available abstract and full text for `{sid}`.\n\n\
+### Current Record\n\
+{}\n\
+{notes_section}\n\
+{local_tools_block}\n\n\
+### Rigor & Honesty Rules\n\
+1. **Multi-point independent verification**: Cross-check canonical metadata (exact title, full author list, publication year, venue, DOI, canonical URL) across **at least two independent authoritative sources** (e.g., Crossref, Semantic Scholar, OpenAlex, arXiv, PubMed/PMC, ACL Anthology, IEEE/ACM/publisher landing pages, DBLP).\n\
+2. **Acquire best available text**:\n\
+   - Prefer official HTML, XML/JATS, or LaTeX source when available.\n\
+   - Otherwise download the official PDF (or use `local_path` if provided) and extract clean UTF-8 text/Markdown using the local extraction tools above.\n\
+   - Verify that the acquired full text / abstract ACTUALLY belongs to the canonical paper (same title, authors, year — catch wrong PDFs, errata, or title collisions!).\n\
+3. **Be strictly honest about gaps or failures**:\n\
+   - Set `\"verification_status\"` to `\"verified\"`, `\"partial\"`, `\"unverifiable\"`, or `\"conflict\"`.\n\
+   - **Never fabricate DOIs, venues, authors, abstracts, or full text.**\n\n\
+### Required Output Contract (`finish`)\n\
+Create a local buffer containing ONLY valid JSON for `verification_report`:\n\
+```json\n\
+{{\n\
+  \"verification_status\": \"verified | partial | unverifiable | conflict\",\n\
+  \"access_tier\": \"full_text | abstract_only | none\",\n\
+  \"source_format\": \"markdown | text | html | latex | pdf_extracted | ocr_markdown\",\n\
+  \"canonical_metadata\": {{\n\
+    \"title\": \"\",\n\
+    \"authors\": \"\",\n\
+    \"year\": null,\n\
+    \"venue\": \"\",\n\
+    \"doi\": \"\",\n\
+    \"url\": \"\",\n\
+    \"local_path\": \"\",\n\
+    \"citations\": null\n\
+  }},\n\
+  \"sources_consulted\": [\"https://...\"],\n\
+  \"content_matches_metadata\": true,\n\
+  \"reason\": \"Concise, honest summary of verification evidence, discrepancies, or access limits.\",\n\
+  \"fulltext_path\": \"\",\n\
+  \"abstract_text\": \"\"\n\
+}}\n\
+```\n\
+- **Delivering full text**: Place the full unabbreviated UTF-8 text/Markdown in a local buffer mapped to `\"acquired_fulltext\"` in `finish(result={{\"outputs\": {{...}}}}, summary=...)`, OR write it to a local UTF-8 text/Markdown file and put its path in `\"fulltext_path\"`. Never put ephemeral `/tmp/...` paths into `canonical_metadata.local_path`.\n\
+- **Delivering abstract**: Put the clean verbatim abstract in `\"abstract_text\"` inside `verification_report` (or map a local buffer to `\"acquired_abstract\"`).\n\
+- Call `finish(result={{\"outputs\": {{\"<local_buf>\": \"verification_report\"}}}}, summary=\"...\")`.",
+        meta_lines.join("\n")
+    )
+}
+
+pub fn build_reader_header(src: &JsonValue, buffer_kind: &str, chars: usize) -> String {
+    let sid = src.get("id").and_then(JsonValue::as_str).unwrap_or("src");
+    let title = src
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(untitled)");
+    let authors = src
+        .get("authors")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(unknown)");
+    let year = src
+        .get("year")
+        .and_then(JsonValue::as_i64)
+        .map(|y| y.to_string())
+        .unwrap_or_else(|| String::from("n.d."));
+    let venue = src
+        .get("venue")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(unspecified)");
+    let vstatus = src
+        .get("verification_status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unverified");
+    let tier_note = if buffer_kind == "fulltext" {
+        "FULL UNABBREVIATED TEXT"
+    } else {
+        "ABSTRACT ONLY (full text not yet acquired — state clearly whenever a question requires full-text details not present in the abstract)"
+    };
+    let mut parts = vec![
+        format!("## Source Context: `{sid}` — {title}"),
+        format!("- **Authors:** {authors}"),
+        format!("- **Year / Venue:** {year} · {venue}"),
+    ];
+    if let Some(doi) = src.get("doi").and_then(JsonValue::as_str)
+        && !doi.is_empty()
+    {
+        parts.push(format!("- **DOI:** {doi}"));
+    }
+    if let Some(url) = src.get("url").and_then(JsonValue::as_str)
+        && !url.is_empty()
+    {
+        parts.push(format!("- **URL:** {url}"));
+    }
+    parts.push(format!(
+        "- **Verification:** {vstatus} | **Material:** {tier_note} ({chars} chars)"
+    ));
+    parts.join("\n")
+}
+
+pub fn build_ask_prompt(
+    src: &JsonValue,
+    questions: &[String],
+    buffer_kind: &str,
+    text: &str,
+    inline_in_prompt: bool,
+    is_resume: bool,
+) -> String {
+    let sid = src.get("id").and_then(JsonValue::as_str).unwrap_or("src");
+    let q_lines: String = questions
+        .iter()
+        .enumerate()
+        .map(|(i, q)| format!("{}. {q}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let instructions = "### Answering Requirements\n\
+- The complete unabbreviated source text is provided directly in your prompt context — read all of it carefully.\n\
+- Answer EVERY numbered question thoroughly, precisely, and grounded strictly in the provided text.\n\
+- Quote exact figures, equations, hyperparameters, sample sizes, tables, limitations, and caveats verbatim where relevant.\n\
+- For each key factual point, include exact verbatim quote snippets (10-30 words) and section/table/line cues so the main researcher can anchor verbatim spans via `attribute_span`.\n\
+- Organize your report with clear `##` Markdown headings (one per question) and include a dedicated final `## Limitations, Scope Conditions & Counter-Evidence` section summarizing boundary conditions, negative results, and methodological caveats.\n\
+- If a question is ambiguous or depends on undefined terminology/scope from the parent research discussion, inspect `view(buffer=\"parent_transcript\", line_ranges=\"-150:\")` to disambiguate intent — never cite `parent_transcript` as paper evidence.\n\
+- If the text does NOT state the answer to a question, explicitly say **\"Not stated in the provided text.\"** — never speculate or fill in from outside memory.\n\
+- Write your complete structured answers into a local scratch buffer and call `finish(result={\"outputs\": {\"<local_buf>\": \"answers\"}}, summary=\"...\")` with a brief 1-2 sentence summary for the reader log (your full report will be delivered verbatim to the main researcher).";
+
+    if is_resume {
+        return format!(
+            "## Follow-Up Questions on `{sid}`\n\n\
+Using the full text already loaded in this session, answer these follow-up question(s):\n\n\
+{q_lines}\n\n\
+{instructions}"
+        );
+    }
+
+    let header = build_reader_header(src, buffer_kind, text.len());
+    if inline_in_prompt {
+        format!(
+            "{header}\n\n\
+### Questions to Answer ({})\n\
+{q_lines}\n\n\
+{instructions}\n\n\
+### Full Unabbreviated Source Text (`ref_{sid}_{buffer_kind}`)\n\
+<<<BEGIN_SOURCE_TEXT>>>\n\
+{text}\n\
+<<<END_SOURCE_TEXT>>>",
+            questions.len()
+        )
+    } else {
+        format!(
+            "{header}\n\n\
+### Questions to Answer ({})\n\
+{q_lines}\n\n\
+{instructions}\n\n\
+(The full unabbreviated source text has been hydrated directly into your system prompt context above.)",
+            questions.len()
+        )
+    }
+}
+
+// --- Verify Source Flow ---
+
+pub fn start_verify_source_tool(
+    batch_id: &str,
+    call_id: &str,
+    call_index: usize,
+    args: &JsonValue,
+) {
+    let source_id = args
+        .get("source_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    if source_id.is_empty() {
+        finish_tool_call(
+            batch_id,
+            call_id,
+            call_index,
+            "ERROR: verify_source requires a non-empty 'source_id'.",
+            true,
+        );
+        return;
+    }
+    let notes = args
+        .get("notes")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    let profile = args
+        .get("profile")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+
+    submit_verify_acquire(
+        source_id,
+        notes,
+        profile,
+        Some((batch_id, call_id, call_index)),
+        None,
+    );
+}
+
+pub fn launch_verify_from_panel(source_id: &str, panel_id: &str) {
+    submit_verify_acquire(source_id, "", "", None, Some(panel_id));
+}
+
+fn submit_verify_acquire(
+    source_id: &str,
+    notes: &str,
+    profile_override: &str,
+    tool_ctx: Option<(&str, &str, usize)>,
+    panel_id: Option<&str>,
+) {
+    let mut st = WorkbenchState::load();
+    let mut rt = WorkbenchRuntime::load();
+    let job_id = allocate_job_id("sciver", &mut st);
+    st.save();
+
+    let child_sid = worker_session_id("verif", &job_id, source_id);
+    let root_sid = effective_root_sid(&rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    let profile = if !profile_override.is_empty() {
+        profile_override.to_string()
+    } else {
+        rt.config.profile_verifier.clone()
+    };
+
+    let req = json_obj([
+        ("action", json_str("acquire")),
+        ("root_session_id", json_str(&root_sid)),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        ("job_id", json_str(&job_id)),
+        ("source_id", json_str(source_id)),
+        ("owner_session_id", json_str(&own_sid)),
+        ("child_session_id", json_str(&child_sid)),
+        ("notes", json_str(notes)),
+        (
+            "max_concurrent",
+            json_i64(rt.config.max_concurrent_verifiers),
+        ),
+    ]);
+    match submit_json(EFFECT_VERIFIER_POOL, &req) {
+        Ok(op_id) => {
+            let op_wire = op_id.to_wire();
+            let mut meta = BTreeMap::new();
+            meta.insert("kind".into(), json_str("verify_pool_acquire"));
+            meta.insert("job_id".into(), json_str(&job_id));
+            meta.insert("source_id".into(), json_str(source_id));
+            meta.insert("child_session_id".into(), json_str(&child_sid));
+            meta.insert("notes".into(), json_str(notes));
+            meta.insert("profile".into(), json_str(&profile));
+            if let Some((bid, cid, cidx)) = tool_ctx {
+                meta.insert("batch_id".into(), json_str(bid));
+                meta.insert("call_id".into(), json_str(cid));
+                meta.insert("call_index".into(), json_u64(cidx as u64));
+                rt.active_tool_calls.push(PendingToolCall {
+                    batch_id: bid.to_string(),
+                    call_id: cid.to_string(),
+                    call_index: cidx,
+                    tool_name: String::from("verify_source"),
+                    op_id: op_wire.clone(),
+                    extra: JsonValue::Null,
+                });
+            }
+            if let Some(pid) = panel_id {
+                meta.insert("panel_id".into(), json_str(pid));
+            }
+            rt.in_flight_ops.insert(op_wire, JsonValue::Object(meta));
+            rt.save();
+        }
+        Err(_) => {
+            let msg = "ERROR: Science Workbench corpus driver unavailable.";
+            if let Some((bid, cid, cidx)) = tool_ctx {
+                finish_tool_call(bid, cid, cidx, msg, true);
+            } else if let Some(pid) = panel_id {
+                emit_panel_notice(pid, msg);
+            }
+        }
+    }
+}
+
+pub fn handle_verifier_pool_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    rt.active_tool_calls.retain(|c| c.op_id != op_id_str);
+    let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+
+    match kind {
+        "verify_pool_acquire" => {
+            handle_verify_acquire_result(&meta, res, rt);
+            true
+        }
+        "verify_pool_claim" => {
+            if let Some(r) = res
+                && r.get("status").and_then(JsonValue::as_str) == Some("launch")
+            {
+                let job_id = r.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+                let source_id = r.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+                let child_sid = r
+                    .get("child_session_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("");
+                let notes = r.get("notes").and_then(JsonValue::as_str).unwrap_or("");
+                let jobs = WorkbenchJobsState::load();
+                let profile = jobs
+                    .active_jobs
+                    .get(job_id)
+                    .map(|j| j.profile.clone())
+                    .unwrap_or_else(|| rt.config.profile_verifier.clone());
+                fetch_source_and_launch_verifier(job_id, source_id, child_sid, notes, &profile, rt);
+            } else if let Some(r) = res {
+                let queued = r.get("queued_count").and_then(JsonValue::as_u64).unwrap_or(0);
+                arm_verifier_drain_timer(rt, queued > 0);
+            }
+            rt.save();
+            true
+        }
+        "verify_pool_release" => {
+            let owner_has_queued = res
+                .and_then(|r| r.get("owner_has_queued"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let queued_count = res
+                .and_then(|r| r.get("queued_count"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            if owner_has_queued || queued_count > 0 {
+                request_verifier_queue_drain(rt);
+            } else {
+                arm_verifier_drain_timer(rt, false);
+            }
+            rt.save();
+            true
+        }
+        "verifier_pool_set_limit" | "verify_pool_reconcile" => {
+            let queued = res
+                .and_then(|r| r.get("queued_count"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0);
+            if queued > 0 {
+                request_verifier_queue_drain(rt);
+            }
+            rt.save();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_verify_acquire_result(
+    meta: &JsonValue,
+    res: Option<&JsonValue>,
+    rt: &mut WorkbenchRuntime,
+) {
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let notes = meta.get("notes").and_then(JsonValue::as_str).unwrap_or("");
+    let profile = meta.get("profile").and_then(JsonValue::as_str).unwrap_or("");
+    let batch_id = meta.get("batch_id").and_then(JsonValue::as_str);
+    let call_id = meta.get("call_id").and_then(JsonValue::as_str);
+    let call_index = meta.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+    let panel_id = meta.get("panel_id").and_then(JsonValue::as_str);
+
+    let reply = |msg: &str, is_err: bool| {
+        if let (Some(bid), Some(cid)) = (batch_id, call_id) {
+            finish_tool_call(bid, cid, call_index, msg, is_err);
+        } else if let Some(pid) = panel_id {
+            emit_panel_notice(pid, msg);
+            let _ = emit_json("l3.frontend.set_notice", &json_str(msg));
+        }
+    };
+
+    let Some(r) = res else {
+        reply("ERROR: Verifier pool acquisition failed.", true);
+        return;
+    };
+    let status = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
+    let mut st = WorkbenchState::load();
+    let mut jobs = WorkbenchJobsState::load();
+
+    match status {
+        "not_found" => {
+            reply(&format!("ERROR: Unknown source_id '{source_id}'."), true);
+        }
+        "duplicate" => {
+            let existing = r
+                .get("existing_job_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            reply(
+                &format!("Source [{source_id}] is already being verified (job_id={existing})."),
+                false,
+            );
+        }
+        "queued" => {
+            let pos = r.get("queue_position").and_then(JsonValue::as_u64).unwrap_or(1);
+            let limit = r.get("limit").and_then(JsonValue::as_i64).unwrap_or(4);
+            jobs.active_jobs.insert(
+                job_id.to_string(),
+                WorkerJobRecord {
+                    job_id: job_id.to_string(),
+                    job_type: String::from("verify"),
+                    source_id: source_id.to_string(),
+                    source_label: source_id.to_string(),
+                    child_session_id: child_sid.to_string(),
+                    status: String::from("queued"),
+                    notes: notes.to_string(),
+                    profile: profile.to_string(),
+                    buffer_kind: String::new(),
+                    text_sha256: String::new(),
+                    question_count: 0,
+                    is_resume: false,
+                    active_op_id: None,
+                    summary: format!("Queued for verification (position #{pos}, cap={limit})"),
+                    error: String::new(),
+                    created_seq: st.job_seq,
+                    finished_seq: None,
+                },
+            );
+            jobs.save();
+            arm_verifier_drain_timer(rt, true);
+            request_panel_refresh(&mut st, rt, false, false, false);
+            rt.save();
+            reply(
+                &format!(
+                    "Queued verification for [{source_id}] (job_id={job_id}, position #{pos}, cap={limit}). Will launch automatically as soon as a verifier slot opens."
+                ),
+                false,
+            );
+        }
+        "launch" => {
+            jobs.active_jobs.insert(
+                job_id.to_string(),
+                WorkerJobRecord {
+                    job_id: job_id.to_string(),
+                    job_type: String::from("verify"),
+                    source_id: source_id.to_string(),
+                    source_label: source_id.to_string(),
+                    child_session_id: child_sid.to_string(),
+                    status: String::from("launching"),
+                    notes: notes.to_string(),
+                    profile: profile.to_string(),
+                    buffer_kind: String::new(),
+                    text_sha256: String::new(),
+                    question_count: 0,
+                    is_resume: false,
+                    active_op_id: None,
+                    summary: String::from("Launching science-verifier worker"),
+                    error: String::new(),
+                    created_seq: st.job_seq,
+                    finished_seq: None,
+                },
+            );
+            jobs.save();
+            fetch_source_and_launch_verifier(job_id, source_id, child_sid, notes, profile, rt);
+            request_panel_refresh(&mut st, rt, false, false, false);
+            rt.save();
+            reply(
+                &format!(
+                    "Dispatched visible science-verifier worker for [{source_id}] | job_id={job_id} | session={child_sid} (auto-notifies on completion)."
+                ),
+                false,
+            );
+        }
+        other => {
+            let msg = r
+                .get("message")
+                .and_then(JsonValue::as_str)
+                .unwrap_or(other);
+            reply(&format!("ERROR: verifier_pool returned '{msg}'."), true);
+        }
+    }
+}
+
+fn fetch_source_and_launch_verifier(
+    job_id: &str,
+    source_id: &str,
+    child_sid: &str,
+    notes: &str,
+    profile: &str,
+    rt: &mut WorkbenchRuntime,
+) {
+    let st = WorkbenchState::load();
+    let req = json_obj([
+        ("action", json_str("get_source")),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        ("args", json_obj([("source_id", json_str(source_id))])),
+    ]);
+    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([
+                ("kind", json_str("verify_fetch_source")),
+                ("job_id", json_str(job_id)),
+                ("source_id", json_str(source_id)),
+                ("child_session_id", json_str(child_sid)),
+                ("notes", json_str(notes)),
+                ("profile", json_str(profile)),
+            ]),
+        );
+    }
+}
+
+pub fn handle_verify_fetch_source_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let notes = meta.get("notes").and_then(JsonValue::as_str).unwrap_or("");
+    let profile = meta.get("profile").and_then(JsonValue::as_str).unwrap_or("");
+
+    let src = frame
+        .get("outcome")
+        .and_then(|o| o.get("res"))
+        .and_then(|r| r.get("source"))
+        .cloned()
+        .unwrap_or_else(|| json_obj([("id", json_str(source_id))]));
+
+    let tools_block = if !rt.local_tools_guidance.trim().is_empty() {
+        rt.local_tools_guidance.clone()
+    } else {
+        format_local_tools_guidance(&rt.config, &rt.config_path)
+    };
+    let prompt = build_verifier_prompt(&src, notes, &tools_block);
+
+    let st = WorkbenchState::load();
+    let root_sid = effective_root_sid(rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    let cwd = current_session_cwd();
+    let contract = ChildContractWire {
+        job_id: job_id.to_string(),
+        contract_seq: 1,
+        parent_session_id: own_sid,
+        root_session_id: root_sid,
+        tree_depth: 1,
+        task_name: Some(format!("Verify {source_id}")),
+        expected_outputs: vec![String::from("verification_report")],
+        working_directory: if cwd.is_empty() { None } else { Some(cwd) },
+        model_profile_override: if profile.is_empty() {
+            None
+        } else {
+            Some(profile.to_string())
+        },
+        system_prompt_override: None,
+        is_resume: false,
+        lifecycle: FinishLifecycleWire::Terminate,
+    };
+
+    let contract_b64 = encode_base64(&encode_child_contract(&contract));
+    let start_b64 = encode_base64(&encode_start_payload(1, &prompt));
+
+    let spec = json_obj([
+        (
+            "init",
+            json_obj([
+                ("kind", json_str("fresh")),
+                ("session_id", json_str(child_sid)),
+                ("pipeline_id", json_str(MODE_VERIFIER)),
+                (
+                    "params",
+                    json_obj([(PARAM_KEY_SUBAGENT_CONTRACT, json_str(contract_b64))]),
+                ),
+                (
+                    "labels",
+                    json_obj([
+                        ("session_kind", json_str("subagent")),
+                        ("subagent.job_id", json_str(job_id)),
+                        ("subagent.profile", json_str(MODE_VERIFIER)),
+                        ("science.source_id", json_str(source_id)),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "bootstrap",
+            JsonValue::Array(vec![json_obj([
+                ("kind", json_str(WIRE_KIND_SUBAGENT_START)),
+                ("payload_base64", json_str(start_b64)),
+                ("headers", json_obj([])),
+                ("blob_refs", JsonValue::Array(Vec::new())),
+            ])]),
+        ),
+    ]);
+
+    match submit_json("ms.session.run", &spec) {
+        Ok(run_op) => {
+            let run_op_wire = run_op.to_wire();
+            let mut jobs = WorkbenchJobsState::load();
+            if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+                j.status = String::from("running");
+                j.active_op_id = Some(run_op_wire.clone());
+                j.summary = format!("Verifying [{source_id}]...");
+            }
+            jobs.save();
+            rt.in_flight_ops.insert(
+                run_op_wire,
+                json_obj([
+                    ("kind", json_str("verify_session_run")),
+                    ("job_id", json_str(job_id)),
+                    ("source_id", json_str(source_id)),
+                    ("child_session_id", json_str(child_sid)),
+                ]),
+            );
+            rt.save();
+        }
+        Err(_) => {
+            release_verifier_slot(job_id, rt);
+            let mut jobs = WorkbenchJobsState::load();
+            if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+                j.status = String::from("failed");
+                j.error = String::from("Failed to launch science-verifier session.");
+            }
+            jobs.save();
+            rt.save();
+        }
+    }
+    true
+}
+
+// --- Ask Source & Interactive Reader Flow ---
+
+pub fn start_ask_source_tool(
+    batch_id: &str,
+    call_id: &str,
+    call_index: usize,
+    args: &JsonValue,
+) {
+    let source_id = args
+        .get("source_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    if source_id.is_empty() {
+        finish_tool_call(
+            batch_id,
+            call_id,
+            call_index,
+            "ERROR: ask_source requires a non-empty 'source_id'.",
+            true,
+        );
+        return;
+    }
+
+    let mut questions: Vec<String> = Vec::new();
+    match args.get("questions") {
+        Some(JsonValue::String(s)) if !s.trim().is_empty() => {
+            questions.push(s.trim().to_string());
+        }
+        Some(JsonValue::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str()
+                    && !s.trim().is_empty()
+                {
+                    questions.push(s.trim().to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    if questions.is_empty() {
+        finish_tool_call(
+            batch_id,
+            call_id,
+            call_index,
+            "ERROR: ask_source requires at least one non-empty question in 'questions'.",
+            true,
+        );
+        return;
+    }
+
+    let mut rt = WorkbenchRuntime::load();
+    let max_q = rt.config.max_batch_questions.max(1) as usize;
+    if questions.len() > max_q {
+        finish_tool_call(
+            batch_id,
+            call_id,
+            call_index,
+            &format!(
+                "ERROR: Too many questions ({} > max_batch_questions={max_q}). Split into batches of <= {max_q}.",
+                questions.len()
+            ),
+            true,
+        );
+        return;
+    }
+
+    let allow_abs = args
+        .get("allow_abstract_only")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let resume_last = args
+        .get("resume_last")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let profile = args
+        .get("profile")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    let effective_profile = if !profile.is_empty() {
+        profile.to_string()
+    } else {
+        rt.config.profile_reader.clone()
+    };
+
+    let st = WorkbenchState::load();
+    let req = json_obj([
+        ("action", json_str("get_source_for_reader")),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        (
+            "args",
+            json_obj([
+                ("source_id", json_str(source_id)),
+                ("allow_abstract_only", JsonValue::Bool(allow_abs)),
+                (
+                    "max_reader_inline_chars",
+                    json_i64(rt.config.max_reader_inline_chars),
+                ),
+            ]),
+        ),
+    ]);
+    match submit_json(EFFECT_QUERY, &req) {
+        Ok(op_id) => {
+            let op_wire = op_id.to_wire();
+            rt.in_flight_ops.insert(
+                op_wire.clone(),
+                json_obj([
+                    ("kind", json_str("ask_prepare")),
+                    ("source_id", json_str(source_id)),
+                    (
+                        "questions",
+                        JsonValue::Array(questions.iter().map(json_str).collect()),
+                    ),
+                    ("allow_abstract_only", JsonValue::Bool(allow_abs)),
+                    ("resume_last", JsonValue::Bool(resume_last)),
+                    ("profile", json_str(effective_profile)),
+                    ("batch_id", json_str(batch_id)),
+                    ("call_id", json_str(call_id)),
+                    ("call_index", json_u64(call_index as u64)),
+                ]),
+            );
+            rt.active_tool_calls.push(PendingToolCall {
+                batch_id: batch_id.to_string(),
+                call_id: call_id.to_string(),
+                call_index,
+                tool_name: String::from("ask_source"),
+                op_id: op_wire,
+                extra: JsonValue::Null,
+            });
+            rt.save();
+        }
+        Err(_) => {
+            finish_tool_call(
+                batch_id,
+                call_id,
+                call_index,
+                "ERROR: Science Workbench corpus driver unavailable.",
+                true,
+            );
+        }
+    }
+}
+
+pub fn launch_interactive_reader(source_id: &str, panel_id: &str) {
+    let st = WorkbenchState::load();
+    let mut rt = WorkbenchRuntime::load();
+    let req = json_obj([
+        ("action", json_str("get_source_for_reader")),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        (
+            "args",
+            json_obj([
+                ("source_id", json_str(source_id)),
+                ("allow_abstract_only", JsonValue::Bool(true)),
+                (
+                    "max_reader_inline_chars",
+                    json_i64(rt.config.max_reader_inline_chars),
+                ),
+            ]),
+        ),
+    ]);
+    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([
+                ("kind", json_str("interactive_reader_prepare")),
+                ("source_id", json_str(source_id)),
+                ("panel_id", json_str(panel_id)),
+            ]),
+        );
+        rt.save();
+    }
+}
+
+pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRuntime) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    rt.active_tool_calls.retain(|c| c.op_id != op_id_str);
+    let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+
+    if kind == "interactive_reader_prepare" {
+        let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
+        let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+        let Some(r) = res else {
+            emit_panel_notice(panel_id, "Failed to prepare interactive reader.");
+            rt.save();
+            return true;
+        };
+        if r.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false) {
+            let err = r
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Source has no tracked text.");
+            emit_panel_notice(panel_id, err);
+            let _ = emit_json("l3.frontend.set_notice", &json_str(err));
+            rt.save();
+            return true;
+        }
+        let mut st = WorkbenchState::load();
+        let job_id = allocate_job_id("sciint", &mut st);
+        st.save();
+        let child_sid = worker_session_id("iread", &job_id, source_id);
+        let root_sid = effective_root_sid(rt, &st);
+        let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+        let buffer_kind = r
+            .get("buffer_kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("fulltext");
+
+        let reader_param = stringify_json(&json_obj([
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("source_id", json_str(source_id)),
+            ("buffer_kind", json_str(buffer_kind)),
+            ("allow_abstract_only", JsonValue::Bool(true)),
+            ("interactive", JsonValue::Bool(true)),
+            ("parent_session_id", json_str(&own_sid)),
+            ("root_session_id", json_str(&root_sid)),
+        ]));
+
+        let spawn_spec = json_obj([
+            (
+                "init",
+                json_obj([
+                    ("kind", json_str("fresh")),
+                    ("session_id", json_str(&child_sid)),
+                    ("pipeline_id", json_str(MODE_READER)),
+                    ("persistence", json_obj([("kind", json_str("durable"))])),
+                    (
+                        "params",
+                        json_obj([(
+                            PARAM_READER_SOURCE,
+                            json_str(encode_base64(reader_param.as_bytes())),
+                        )]),
+                    ),
+                    (
+                        "labels",
+                        json_obj([
+                            ("session_kind", json_str("science_interactive_reader")),
+                            ("science.source_id", json_str(source_id)),
+                        ]),
+                    ),
+                ]),
+            ),
+            ("bootstrap", JsonValue::Array(Vec::new())),
+        ]);
+        if let Ok(spawn_op) = submit_json("ms.session.spawn", &spawn_spec) {
+            rt.in_flight_ops.insert(
+                spawn_op.to_wire(),
+                json_obj([
+                    ("kind", json_str("interactive_reader_spawn")),
+                    ("child_session_id", json_str(&child_sid)),
+                    ("source_id", json_str(source_id)),
+                    ("panel_id", json_str(panel_id)),
+                ]),
+            );
+        }
+        rt.save();
+        return true;
+    }
+
+    // Standard `ask_source`
+    let batch_id = meta.get("batch_id").and_then(JsonValue::as_str).unwrap_or("");
+    let call_id = meta.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
+    let call_index = meta.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let profile = meta.get("profile").and_then(JsonValue::as_str).unwrap_or("");
+    let resume_last = meta
+        .get("resume_last")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let questions: Vec<String> = meta
+        .get("questions")
+        .and_then(JsonValue::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let Some(r) = res else {
+        finish_tool_call(
+            batch_id,
+            call_id,
+            call_index,
+            "ERROR: Failed to load source text for reader.",
+            true,
+        );
+        rt.save();
+        return true;
+    };
+    if r.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false) {
+        let err = r
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Source unavailable for reading.");
+        finish_tool_call(batch_id, call_id, call_index, err, true);
+        rt.save();
+        return true;
+    }
+
+    let src = r
+        .get("source")
+        .cloned()
+        .unwrap_or_else(|| json_obj([("id", json_str(source_id))]));
+    let buffer_kind = r
+        .get("buffer_kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("fulltext");
+    let text = r.get("text").and_then(JsonValue::as_str).unwrap_or("");
+    let text_sha = r
+        .get("text_sha256")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    let mut st = WorkbenchState::load();
+    let job_id = allocate_job_id("sciask", &mut st);
+    let prev_reader = st.last_reader_by_source.get(source_id).cloned();
+    let (child_sid, is_resume) = if resume_last
+        && let Some(prev) = prev_reader
+        && !prev.session_id.is_empty()
+        && prev.text_sha256 == text_sha
+    {
+        (prev.session_id, true)
+    } else {
+        (worker_session_id("read", &job_id, source_id), false)
+    };
+    st.save();
+
+    let inline_in_prompt = !is_resume && text.len() <= DIRECT_LAUNCH_INLINE_BYTES;
+    let prompt = build_ask_prompt(
+        &src,
+        &questions,
+        buffer_kind,
+        text,
+        inline_in_prompt,
+        is_resume,
+    );
+
+    let root_sid = effective_root_sid(rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    let cwd = current_session_cwd();
+    let contract = ChildContractWire {
+        job_id: job_id.clone(),
+        contract_seq: 1,
+        parent_session_id: own_sid.clone(),
+        root_session_id: root_sid.clone(),
+        tree_depth: 1,
+        task_name: Some(format!("Read {source_id} ({}q)", questions.len())),
+        expected_outputs: vec![String::from("answers")],
+        working_directory: if cwd.is_empty() { None } else { Some(cwd) },
+        model_profile_override: if profile.is_empty() {
+            None
+        } else {
+            Some(profile.to_string())
+        },
+        system_prompt_override: None,
+        is_resume,
+        lifecycle: FinishLifecycleWire::Terminate,
+    };
+
+    let contract_b64 = encode_base64(&encode_child_contract(&contract));
+    let start_b64 = encode_base64(&encode_start_payload(1, &prompt));
+
+    let mut params = BTreeMap::new();
+    params.insert(
+        String::from(PARAM_KEY_SUBAGENT_CONTRACT),
+        json_str(contract_b64),
+    );
+    if !inline_in_prompt && !is_resume {
+        let reader_param = stringify_json(&json_obj([
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("source_id", json_str(source_id)),
+            ("buffer_kind", json_str(buffer_kind)),
+            (
+                "allow_abstract_only",
+                JsonValue::Bool(buffer_kind == "abstract"),
+            ),
+            ("interactive", JsonValue::Bool(false)),
+            ("parent_session_id", json_str(&own_sid)),
+            ("root_session_id", json_str(&root_sid)),
+        ]));
+        params.insert(
+            String::from(PARAM_READER_SOURCE),
+            json_str(encode_base64(reader_param.as_bytes())),
+        );
+    }
+
+    let labels = json_obj([
+        ("session_kind", json_str("subagent")),
+        ("subagent.job_id", json_str(&job_id)),
+        ("subagent.profile", json_str(MODE_READER)),
+        ("science.source_id", json_str(source_id)),
+    ]);
+
+    let init = if is_resume {
+        json_obj([
+            ("kind", json_str("restore")),
+            ("session_id", json_str(&child_sid)),
+            ("pipeline_id", json_str(MODE_READER)),
+            ("params", JsonValue::Object(params)),
+            ("labels", labels),
+        ])
+    } else {
+        json_obj([
+            ("kind", json_str("fresh")),
+            ("session_id", json_str(&child_sid)),
+            ("pipeline_id", json_str(MODE_READER)),
+            ("params", JsonValue::Object(params)),
+            ("labels", labels),
+        ])
+    };
+
+    let spec = json_obj([
+        ("init", init),
+        (
+            "bootstrap",
+            JsonValue::Array(vec![json_obj([
+                ("kind", json_str(WIRE_KIND_SUBAGENT_START)),
+                ("payload_base64", json_str(start_b64)),
+                ("headers", json_obj([])),
+                ("blob_refs", JsonValue::Array(Vec::new())),
+            ])]),
+        ),
+    ]);
+
+    match submit_json("ms.session.run", &spec) {
+        Ok(run_op) => {
+            let run_op_wire = run_op.to_wire();
+            let mut jobs = WorkbenchJobsState::load();
+            jobs.active_jobs.insert(
+                job_id.clone(),
+                WorkerJobRecord {
+                    job_id: job_id.clone(),
+                    job_type: String::from("ask"),
+                    source_id: source_id.to_string(),
+                    source_label: source_id.to_string(),
+                    child_session_id: child_sid.clone(),
+                    status: String::from("running"),
+                    notes: String::new(),
+                    profile: profile.to_string(),
+                    buffer_kind: buffer_kind.to_string(),
+                    text_sha256: text_sha.to_string(),
+                    question_count: questions.len() as u64,
+                    is_resume,
+                    active_op_id: Some(run_op_wire.clone()),
+                    summary: format!("Reading [{source_id}] ({} question(s))...", questions.len()),
+                    error: String::new(),
+                    created_seq: st.job_seq,
+                    finished_seq: None,
+                },
+            );
+            jobs.save();
+            rt.in_flight_ops.insert(
+                run_op_wire,
+                json_obj([
+                    ("kind", json_str("ask_session_run")),
+                    ("job_id", json_str(&job_id)),
+                    ("source_id", json_str(source_id)),
+                    ("child_session_id", json_str(&child_sid)),
+                    ("buffer_kind", json_str(buffer_kind)),
+                    ("text_sha256", json_str(text_sha)),
+                    ("question_count", json_u64(questions.len() as u64)),
+                ]),
+            );
+            request_panel_refresh(&mut st, rt, false, false, false);
+            rt.save();
+            finish_tool_call(
+                batch_id,
+                call_id,
+                call_index,
+                &format!(
+                    "Dispatched visible science-reader for [{source_id}] ({}, {} question(s)) | job_id={job_id} | session={child_sid} (full report will be delivered verbatim on completion).",
+                    if is_resume { "resumed" } else { "fresh" },
+                    questions.len()
+                ),
+                false,
+            );
+        }
+        Err(_) => {
+            finish_tool_call(
+                batch_id,
+                call_id,
+                call_index,
+                "ERROR: Failed to launch science-reader session.",
+                true,
+            );
+            rt.save();
+        }
+    }
+    true
+}
+
+// --- Session Run & Spawn Completion Handlers ---
+
+pub fn handle_session_spawn_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    rt.save();
+    let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+    if let Some(ok_info) = res.and_then(|r| r.get("ok")) {
+        let actual_sid = ok_info
+            .get("session_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or(child_sid);
+        let _ = emit_json(
+            "l3.frontend.set_attach",
+            &json_obj([
+                ("session_id", json_str(actual_sid)),
+                ("kind", json_str("default")),
+            ]),
+        );
+        let msg = format!("Opened interactive reader for [{source_id}] (session {actual_sid}).");
+        emit_panel_notice(panel_id, &msg);
+        let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
+    } else {
+        let msg = format!("Failed to spawn interactive reader for [{source_id}].");
+        emit_panel_notice(panel_id, &msg);
+        let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
+    }
+    true
+}
+
+pub fn handle_session_run_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    let outcome = frame.get("outcome");
+    let status = outcome
+        .and_then(|o| o.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let run_ok = outcome
+        .and_then(|o| o.get("res"))
+        .and_then(|r| r.get("ok"));
+
+    let decoded = run_ok
+        .and_then(|ok| ok.get("output_base64"))
+        .and_then(JsonValue::as_str)
+        .and_then(|b64| decode_base64(b64).ok())
+        .and_then(|bytes| decode_child_result(&bytes).ok());
+
+    // Roll up child usage into `l3.usage.record_child`
+    if let Some(ref cr) = decoded {
+        for u in &cr.usage_entries {
+            let _ = emit_json(
+                "l3.usage.record_child",
+                &json_obj([
+                    ("kind", json_str(if kind == "verify_session_run" { "science_verifier" } else { "science_reader" })),
+                    ("child_session_id", json_str(child_sid)),
+                    (
+                        "target",
+                        json_obj([
+                            ("provider", json_str(&u.target_provider())),
+                            ("api", json_str(&u.api)),
+                            ("endpoint", json_str(&u.endpoint)),
+                            ("model", json_str(&u.model)),
+                        ]),
+                    ),
+                    (
+                        "usage",
+                        json_obj([
+                            ("fresh_input", json_u64(u.fresh_input)),
+                            ("cached_input", json_u64(u.cached_input)),
+                            ("cache_creation", json_u64(u.cache_creation)),
+                            ("output", json_u64(u.output)),
+                            ("reasoning", json_u64(u.reasoning)),
+                        ]),
+                    ),
+                    ("llm_calls", json_u64(u.llm_calls)),
+                    ("jobs", json_u64(u.jobs.max(1))),
+                ]),
+            );
+        }
+    }
+
+    if kind == "verify_session_run" {
+        finalize_verifier_run(job_id, source_id, status, run_ok, decoded.as_ref(), rt);
+        return true;
+    }
+    if kind == "ask_session_run" {
+        finalize_reader_run(&meta, status, run_ok, decoded.as_ref(), rt);
+        return true;
+    }
+    false
+}
+
+impl crate::subagent_wire::ChildUsageWire {
+    fn target_provider(&self) -> String {
+        if !self.provider.is_empty() {
+            self.provider.clone()
+        } else {
+            self.api.clone()
+        }
+    }
+}
+
+fn finalize_verifier_run(
+    job_id: &str,
+    source_id: &str,
+    op_status: &str,
+    run_ok: Option<&JsonValue>,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+    rt: &mut WorkbenchRuntime,
+) {
+    let st = WorkbenchState::load();
+    let mut jobs = WorkbenchJobsState::load();
+    if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+        j.active_op_id = None;
+        j.finished_seq = Some(st.job_seq);
+        if op_status == "cancelled" {
+            j.status = String::from("cancelled");
+        } else if decoded.is_some_and(|d| d.ok) {
+            j.status = String::from("completed");
+            j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
+        } else {
+            j.status = String::from("failed");
+            j.error = decoded
+                .and_then(|d| d.error.clone())
+                .or_else(|| {
+                    run_ok
+                        .and_then(|o| o.get("exit_reason"))
+                        .and_then(JsonValue::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| format!("Verifier worker {op_status}."));
+        }
+    }
+    jobs.prune_terminal_jobs();
+    jobs.save();
+
+    release_verifier_slot(job_id, rt);
+
+    // Build `ingest_verification` CAS mutation payload
+    let mut payload = BTreeMap::new();
+    payload.insert("source_id".into(), json_str(source_id));
+    payload.insert("job_id".into(), json_str(job_id));
+    let cwd = current_session_cwd();
+    if !cwd.is_empty() {
+        payload.insert("cwd".into(), json_str(&cwd));
+    }
+    payload.insert("ocr_command".into(), json_str(&rt.config.ocr_command));
+    payload.insert(
+        "pdf_text_command".into(),
+        json_str(&rt.config.pdf_text_command),
+    );
+
+    if let Some(cr) = decoded
+        && cr.ok
+    {
+        payload.insert("outcome".into(), json_str("complete"));
+        if let Some(raw_rep) = cr.outputs.get("verification_report")
+            && let Ok(rep) = parse_json_str(raw_rep.trim())
+            && let Some(rep_obj) = rep.as_object()
+        {
+            for k in [
+                "verification_status",
+                "reason",
+                "sources_consulted",
+                "source_format",
+                "content_matches_metadata",
+                "canonical_metadata",
+                "fulltext_path",
+            ] {
+                if let Some(v) = rep_obj.get(k) {
+                    payload.insert(k.to_string(), v.clone());
+                }
+            }
+            if let Some(abs) = rep_obj.get("abstract_text").and_then(JsonValue::as_str)
+                && !abs.trim().is_empty()
+            {
+                payload.insert("acquired_abstract".into(), json_str(abs));
+            }
+        }
+        if let Some(abs_buf) = cr.outputs.get("acquired_abstract")
+            && !abs_buf.trim().is_empty()
+        {
+            payload.insert("acquired_abstract".into(), json_str(abs_buf));
+        }
+        if let Some(ft_buf) = cr.outputs.get("acquired_fulltext")
+            && !ft_buf.trim().is_empty()
+        {
+            payload.insert("acquired_fulltext".into(), json_str(ft_buf));
+        }
+    } else {
+        payload.insert("outcome".into(), json_str("failed"));
+        let err = decoded
+            .and_then(|d| d.error.as_deref())
+            .unwrap_or("Verification worker exited without a report.");
+        payload.insert("reason".into(), json_str(err));
+        payload.insert("fallback_status".into(), json_str("failed"));
+    }
+
+    if let Ok(mut_op) = submit_json(
+        EFFECT_CAS_MUTATE,
+        &json_obj([
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("op", json_str("ingest_verification")),
+            ("payload", JsonValue::Object(payload)),
+            ("max_span_chars", json_i64(rt.config.max_span_chars)),
+        ]),
+    ) {
+        rt.in_flight_ops.insert(
+            mut_op.to_wire(),
+            json_obj([
+                ("kind", json_str("verify_ingest_cas")),
+                ("job_id", json_str(job_id)),
+                ("source_id", json_str(source_id)),
+            ]),
+        );
+    }
+    rt.save();
+}
+
+pub fn handle_verify_ingest_cas_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+    let mut st = WorkbenchState::load();
+    if let Some(summary) = res.and_then(|r| r.get("summary")) {
+        sync_summary_and_reproject(&mut st, summary);
+    }
+    let result_text = res
+        .and_then(|r| r.get("result_text"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("Verification completed.");
+    request_panel_refresh(&mut st, rt, false, false, false);
+    rt.save();
+
+    let _ = emit_json(
+        "l1.interrupts.enqueue",
+        &json_obj([
+            ("channel", json_str(CHANNEL_SCIENCE)),
+            ("source", json_str(job_id)),
+            (
+                "body",
+                json_str(format!(
+                    "[Science verification finished | {source_id} | {job_id}]\n{result_text}"
+                )),
+            ),
+            ("metadata", json_obj([])),
+        ]),
+    );
+    true
+}
+
+fn finalize_reader_run(
+    meta: &JsonValue,
+    op_status: &str,
+    run_ok: Option<&JsonValue>,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+    rt: &mut WorkbenchRuntime,
+) {
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let buffer_kind = meta
+        .get("buffer_kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("fulltext");
+    let text_sha = meta
+        .get("text_sha256")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let q_count = meta
+        .get("question_count")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(1);
+
+    let mut st = WorkbenchState::load();
+    let mut jobs = WorkbenchJobsState::load();
+
+    let ok = decoded.is_some_and(|d| d.ok) && op_status != "cancelled";
+    let report_body = if ok {
+        let cr = decoded.unwrap();
+        let answers = cr
+            .outputs
+            .get("answers")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cr.summary.clone());
+        let buf_id = format!("reader_report_{job_id}");
+        let _ = emit_json(
+            "l3.buffers.mutate",
+            &json_obj([
+                ("op", json_str("put_scratch")),
+                ("id", json_str(&buf_id)),
+                ("text", json_str(&answers)),
+                (
+                    "source_label",
+                    json_str(format!("science://reader_report/{source_id}/{job_id}")),
+                ),
+                ("editable", JsonValue::Bool(false)),
+                ("mirrorable", JsonValue::Bool(true)),
+                ("live", JsonValue::Null),
+            ]),
+        );
+        st.last_reader_by_source.insert(
+            source_id.to_string(),
+            LastReaderRecord {
+                session_id: child_sid.to_string(),
+                text_sha256: text_sha.to_string(),
+                buffer_kind: buffer_kind.to_string(),
+            },
+        );
+        st.save();
+        format!(
+            "[Science reader report | {source_id} | job_id={job_id} | buffer={buf_id}]\n\n{answers}"
+        )
+    } else {
+        let err = decoded
+            .and_then(|d| d.error.as_deref())
+            .or_else(|| {
+                run_ok
+                    .and_then(|o| o.get("exit_reason"))
+                    .and_then(JsonValue::as_str)
+            })
+            .unwrap_or("Reader worker failed.");
+        format!("[Science reader failed | {source_id} | job_id={job_id}]\nERROR: {err}")
+    };
+
+    if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+        j.active_op_id = None;
+        j.finished_seq = Some(st.job_seq);
+        j.status = if op_status == "cancelled" {
+            String::from("cancelled")
+        } else if ok {
+            String::from("completed")
+        } else {
+            String::from("failed")
+        };
+        j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
+        if !ok {
+            j.error = report_body.clone();
+        }
+    }
+    jobs.pending_reader_reports
+        .insert(job_id.to_string(), report_body.clone());
+    jobs.prune_terminal_jobs();
+    jobs.save();
+
+    // Persist reader run log in CAS
+    let _ = submit_json(
+        EFFECT_CAS_MUTATE,
+        &json_obj([
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("op", json_str("record_reader_run")),
+            (
+                "payload",
+                json_obj([
+                    ("source_id", json_str(source_id)),
+                    ("job_id", json_str(job_id)),
+                    ("status", json_str(if ok { "completed" } else { "failed" })),
+                    ("buffer_kind", json_str(buffer_kind)),
+                    ("question_count", json_u64(q_count)),
+                    ("child_session_id", json_str(child_sid)),
+                    ("text_sha256", json_str(text_sha)),
+                    (
+                        "summary",
+                        json_str(decoded.map(|d| d.summary.as_str()).unwrap_or("")),
+                    ),
+                ]),
+            ),
+        ]),
+    );
+
+    request_panel_refresh(&mut st, rt, false, false, false);
+    rt.save();
+
+    // Deliver UNTRUNCATED report on claimed `"science_reader_report"` channel!
+    let _ = emit_json(
+        "l1.interrupts.enqueue",
+        &json_obj([
+            ("channel", json_str(CHANNEL_READER_REPORT)),
+            ("source", json_str(job_id)),
+            ("body", json_str(report_body)),
+            ("metadata", json_obj([])),
+        ]),
+    );
+}
+
+// --- Verifier Pool Helpers ---
+
+pub fn release_verifier_slot(job_id: &str, rt: &mut WorkbenchRuntime) {
+    let st = WorkbenchState::load();
+    let root_sid = effective_root_sid(rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    if let Ok(op_id) = submit_json(
+        EFFECT_VERIFIER_POOL,
+        &json_obj([
+            ("action", json_str("release")),
+            ("root_session_id", json_str(&root_sid)),
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("job_id", json_str(job_id)),
+            ("owner_session_id", json_str(&own_sid)),
+        ]),
+    ) {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([("kind", json_str("verify_pool_release"))]),
+        );
+    }
+}
+
+pub fn request_verifier_queue_drain(rt: &mut WorkbenchRuntime) {
+    let st = WorkbenchState::load();
+    let root_sid = effective_root_sid(rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    if let Ok(op_id) = submit_json(
+        EFFECT_VERIFIER_POOL,
+        &json_obj([
+            ("action", json_str("claim_next")),
+            ("root_session_id", json_str(&root_sid)),
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("owner_session_id", json_str(&own_sid)),
+            (
+                "max_concurrent",
+                json_i64(rt.config.max_concurrent_verifiers),
+            ),
+        ]),
+    ) {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([("kind", json_str("verify_pool_claim"))]),
+        );
+    }
+}
+
+pub fn arm_verifier_drain_timer(rt: &mut WorkbenchRuntime, needed: bool) {
+    if needed {
+        if rt.verifier_drain_timer_op.is_none()
+            && let Ok(op_id) = submit_json("l1.timer.sleep", &json_u64(VERIFIER_DRAIN_POLL_MS))
+        {
+            let wire = op_id.to_wire();
+            rt.verifier_drain_timer_op = Some(wire.clone());
+            rt.in_flight_ops.insert(
+                wire,
+                json_obj([("kind", json_str("verifier_drain_timer"))]),
+            );
+        }
+    } else if let Some(tid) = rt.verifier_drain_timer_op.take() {
+        rt.in_flight_ops.remove(&tid);
+        if let Some(uid) = UniqueId::from_wire(&tid) {
+            let _ = cancel(uid);
+        }
+    }
+}
+
+pub fn handle_verifier_drain_timer(op_id_str: &str, rt: &mut WorkbenchRuntime) -> bool {
+    if rt.verifier_drain_timer_op.as_deref() != Some(op_id_str) {
+        return false;
+    }
+    rt.verifier_drain_timer_op = None;
+    rt.in_flight_ops.remove(op_id_str);
+    let jobs = WorkbenchJobsState::load();
+    let has_queued = jobs
+        .active_jobs
+        .values()
+        .any(|j| j.job_type == "verify" && j.status == "queued");
+    if has_queued {
+        request_verifier_queue_drain(rt);
+        arm_verifier_drain_timer(rt, true);
+    }
+    rt.save();
+    true
+}
+
+// --- Restore Reconciliation ---
+
+pub fn reconcile_workers_on_restore(rt: &mut WorkbenchRuntime) {
+    let st = WorkbenchState::load();
+    let jobs = WorkbenchJobsState::load();
+    let mut live_verify_ids = Vec::new();
+    for job in jobs.active_jobs.values() {
+        if !job.is_active() {
+            continue;
+        }
+        if job.job_type == "verify" {
+            live_verify_ids.push(json_str(&job.job_id));
+        }
+        if !job.child_session_id.is_empty() && job.status != "queued" {
+            if let Ok(insp_op) = submit_json(
+                "ms.session.inspect",
+                &json_obj([
+                    ("kind", json_str("status")),
+                    ("session_id", json_str(&job.child_session_id)),
+                ]),
+            ) {
+                rt.in_flight_ops.insert(
+                    insp_op.to_wire(),
+                    json_obj([
+                        ("kind", json_str("reconcile_inspect")),
+                        ("job_id", json_str(&job.job_id)),
+                        ("child_session_id", json_str(&job.child_session_id)),
+                    ]),
+                );
+            }
+        }
+    }
+    let root_sid = effective_root_sid(rt, &st);
+    let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
+    if let Ok(rec_op) = submit_json(
+        EFFECT_VERIFIER_POOL,
+        &json_obj([
+            ("action", json_str("reconcile")),
+            ("root_session_id", json_str(&root_sid)),
+            ("corpus_key", json_str(st.effective_corpus_key())),
+            ("owner_session_id", json_str(&own_sid)),
+            ("live_job_ids", JsonValue::Array(live_verify_ids)),
+        ]),
+    ) {
+        rt.in_flight_ops.insert(
+            rec_op.to_wire(),
+            json_obj([("kind", json_str("verify_pool_reconcile"))]),
+        );
+    }
+}
+
+pub fn handle_reconcile_inspect_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let sess_status = frame
+        .get("outcome")
+        .and_then(|o| o.get("res"))
+        .and_then(|r| r.get("ok"))
+        .and_then(|ok| ok.get("session"))
+        .and_then(|s| s.get("status"))
+        .and_then(|st| st.get("kind"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    let mut jobs = WorkbenchJobsState::load();
+    if sess_status == "running" {
+        if let Ok(watch_op) = submit_json(
+            "ms.session.watch",
+            &json_obj([
+                (
+                    "scope",
+                    json_obj([
+                        ("kind", json_str("session")),
+                        ("session_id", json_str(child_sid)),
+                    ]),
+                ),
+                ("after_seq", json_u64(0)),
+            ]),
+        ) {
+            rt.in_flight_ops.insert(
+                watch_op.to_wire(),
+                json_obj([
+                    ("kind", json_str("reconcile_watch")),
+                    ("job_id", json_str(job_id)),
+                ]),
+            );
+        }
+    } else if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+        j.status = String::from("orphaned");
+        j.active_op_id = None;
+        if j.job_type == "verify" {
+            release_verifier_slot(job_id, rt);
+        }
+        jobs.save();
+    }
+    rt.save();
+    true
+}
+
+// --- Session Control, Interrupt Channels, Working Set, ResolveOwnedChild ---
+
+pub fn collect_controllable_sessions(
+    jobs: &WorkbenchJobsState,
+    rt: &WorkbenchRuntime,
+) -> JsonValue {
+    let mut items = Vec::new();
+    for job in jobs.active_jobs.values() {
+        let owner_kind = match job.job_type.as_str() {
+            "verify" => "science_verifier",
+            "ask" => "science_reader",
+            _ => "science_worker",
+        };
+        let mut entry = BTreeMap::new();
+        entry.insert("owner_kind".into(), json_str(owner_kind));
+        entry.insert("handle".into(), json_str(&job.job_id));
+        if !job.child_session_id.is_empty() {
+            entry.insert("session_id".into(), json_str(&job.child_session_id));
+        }
+        entry.insert(
+            "aliases".into(),
+            JsonValue::Array(vec![json_str(&job.source_id)]),
+        );
+        entry.insert("status".into(), json_str(&job.status));
+        entry.insert("active".into(), JsonValue::Bool(job.is_active()));
+        entry.insert(
+            "summary".into(),
+            json_str(format!("[{}] {}", job.source_id, job.summary)),
+        );
+        if !job.error.is_empty() {
+            entry.insert("details".into(), json_str(&job.error));
+        }
+        items.push(JsonValue::Object(entry));
+    }
+    for (run_key, run) in &rt.active_scans {
+        let total = run.get("total").and_then(JsonValue::as_u64).unwrap_or(0);
+        let done = run
+            .get("results")
+            .and_then(JsonValue::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        items.push(json_obj([
+            ("owner_kind", json_str("science_scanner")),
+            ("handle", json_str(run_key)),
+            ("aliases", JsonValue::Array(Vec::new())),
+            ("status", json_str("running")),
+            ("active", JsonValue::Bool(true)),
+            (
+                "summary",
+                json_str(format!("scan_abstracts {done}/{total}")),
+            ),
+        ]));
+    }
+    JsonValue::Array(items)
+}
+
+pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
+    let owner_kind = payload
+        .get("owner_kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if !matches!(
+        owner_kind,
+        "science_verifier" | "science_reader" | "science_worker" | "science_scanner"
+    ) {
+        return false;
+    }
+    let request_id = payload
+        .get("request_id")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    let handle = payload
+        .get("handle")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    let mut rt = WorkbenchRuntime::load();
+    if owner_kind == "science_scanner" {
+        let msg = crate::scanner::cancel_scan_jobs(&mut rt, handle);
+        let _ = emit_json(
+            "l2.session_control.cancel_outcome",
+            &json_obj([
+                ("request_id", json_u64(request_id)),
+                ("handle", json_str(handle)),
+                ("ok", JsonValue::Bool(true)),
+                ("message", json_str(msg)),
+            ]),
+        );
+        return true;
+    }
+
+    let mut jobs = WorkbenchJobsState::load();
+    if let Some(job) = jobs.active_jobs.get_mut(handle) {
+        let child_sid = job.child_session_id.clone();
+        let is_verify = job.job_type == "verify";
+        job.status = String::from("cancelled");
+        if let Some(op_w) = job.active_op_id.take()
+            && let Some(uid) = UniqueId::from_wire(&op_w)
+        {
+            let _ = cancel(uid);
+        }
+        jobs.save();
+        if !child_sid.is_empty() {
+            let _ = submit_json(
+                "ms.session.control",
+                &json_obj([
+                    (
+                        "target",
+                        json_obj([
+                            ("kind", json_str("session")),
+                            ("session_id", json_str(&child_sid)),
+                        ]),
+                    ),
+                    (
+                        "command",
+                        json_obj([
+                            ("kind", json_str("stop")),
+                            ("mode", json_str("terminate")),
+                        ]),
+                    ),
+                ]),
+            );
+        }
+        if is_verify {
+            release_verifier_slot(handle, &mut rt);
+        }
+        rt.save();
+        let _ = emit_json(
+            "l2.session_control.cancel_outcome",
+            &json_obj([
+                ("request_id", json_u64(request_id)),
+                ("handle", json_str(handle)),
+                ("ok", JsonValue::Bool(true)),
+                (
+                    "message",
+                    json_str(format!("Cancelled science worker '{handle}'.")),
+                ),
+            ]),
+        );
+        return true;
+    }
+
+    let _ = emit_json(
+        "l2.session_control.cancel_outcome",
+        &json_obj([
+            ("request_id", json_u64(request_id)),
+            ("handle", json_str(handle)),
+            ("ok", JsonValue::Bool(false)),
+            (
+                "message",
+                json_str(format!("Science worker '{handle}' not found.")),
+            ),
+        ]),
+    );
+    true
+}
+
+pub fn active_interrupt_sources(jobs: &WorkbenchJobsState, rt: &WorkbenchRuntime) -> JsonValue {
+    let mut out = Vec::new();
+    for job in jobs.active_jobs.values() {
+        if job.is_active() {
+            out.push(json_obj([
+                ("kind", json_str("science_workbench")),
+                ("id", json_str(&job.job_id)),
+                (
+                    "label",
+                    json_str(format!("{} [{}] ({})", job.job_type, job.source_id, job.status)),
+                ),
+            ]));
+        }
+    }
+    for (run_key, run) in &rt.active_scans {
+        let total = run.get("total").and_then(JsonValue::as_u64).unwrap_or(0);
+        let done = run
+            .get("results")
+            .and_then(JsonValue::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        out.push(json_obj([
+            ("kind", json_str("science_scanner")),
+            ("id", json_str(run_key)),
+            (
+                "label",
+                json_str(format!("scan_abstracts ({done}/{total})")),
+            ),
+        ]));
+    }
+    JsonValue::Array(out)
+}
+
+/// Claim `"science_reader_report"` channel so `interrupt_truncation` NEVER truncates reader reports!
+pub fn format_interrupt_channel(req: &JsonValue) -> JsonValue {
+    let channel = req.get("channel").and_then(JsonValue::as_str).unwrap_or("");
+    if channel != CHANNEL_READER_REPORT {
+        return JsonValue::Array(Vec::new());
+    }
+    let items = req
+        .get("items")
+        .and_then(JsonValue::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut parts = Vec::new();
+    for item in items {
+        let body = item.get("body").and_then(JsonValue::as_str).unwrap_or("");
+        if !body.is_empty() {
+            parts.push(json_obj([
+                ("kind", json_str("text")),
+                ("text", json_str(body)),
+            ]));
+        }
+    }
+    if parts.is_empty() {
+        return JsonValue::Array(Vec::new());
+    }
+    JsonValue::Array(vec![json_obj([("parts", JsonValue::Array(parts))])])
+}
+
+pub fn collect_working_set_sections(
+    st: &WorkbenchState,
+    jobs: &WorkbenchJobsState,
+    rt: &WorkbenchRuntime,
+) -> JsonValue {
+    if rt.is_rlm_bridge && !rt.rlm_science_bound {
+        return JsonValue::Array(Vec::new());
+    }
+    let mut lines = vec![format!(
+        "Corpus '{}': {} sources ({} verified, {} full_text), {} spans, {} notes",
+        st.effective_corpus_key(),
+        st.stats.sources,
+        st.stats.verified_sources,
+        st.stats.fulltext_sources,
+        st.stats.spans,
+        st.stats.notes
+    )];
+    for job in jobs.active_jobs.values() {
+        if job.is_active() {
+            lines.push(format!(
+                "Worker {} ({} [{}]): {}",
+                job.job_id, job.job_type, job.source_id, job.status
+            ));
+        }
+    }
+    for run_key in rt.active_scans.keys() {
+        lines.push(format!("Active abstract scan: {run_key}"));
+    }
+    JsonValue::Array(vec![json_obj([
+        ("kind", json_str("science_workbench")),
+        ("heading", json_str("Science Workbench")),
+        ("lines", JsonValue::Array(lines.into_iter().map(json_str).collect())),
+    ])])
+}
+
+pub fn resolve_owned_child(fold_env: &JsonValue, jobs: &WorkbenchJobsState) -> JsonValue {
+    if let Some(acc) = fold_env.get("acc")
+        && !matches!(acc, JsonValue::Null)
+    {
+        return acc.clone();
+    }
+    let op_wire = fold_env
+        .get("input")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if !op_wire.is_empty() {
+        for job in jobs.active_jobs.values() {
+            if job.active_op_id.as_deref() == Some(op_wire) && !job.child_session_id.is_empty() {
+                return json_obj([("session_id", json_str(&job.child_session_id))]);
+            }
+        }
+    }
+    JsonValue::Null
+}

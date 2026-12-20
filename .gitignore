@@ -1,5 +1,8 @@
 __pycache__/
-*.py[cod]
+*.pyc
 .pytest_cache/
+.ruff_cache/
 .pixi/
-sources.bib
+/target/
+/science_workbench.wasm
+.DS_Store

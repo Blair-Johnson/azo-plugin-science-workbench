@@ -1,0 +1,1160 @@
+#![forbid(unsafe_code)]
+
+//! Durable & ephemeral Sans-I/O state slices and shared constants for Science Workbench.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use azo_plugin_sdk::{
+    JsonValue, json_i64, json_obj, json_str, json_u64, query_json, session_id, state_get_json,
+    state_put_json,
+};
+
+// --- Slice IDs ---
+pub const SLICE_STATE: &str = "science_workbench.state";
+pub const SLICE_JOBS: &str = "science_workbench.jobs";
+pub const SLICE_RUNTIME: &str = "science_workbench.runtime";
+
+// --- Custom IPC Driver Effect IDs (9 total) ---
+pub const EFFECT_CAS_SYNC: &str = "science.corpus.cas_sync";
+pub const EFFECT_CAS_MUTATE: &str = "science.corpus.cas_mutate";
+pub const EFFECT_QUERY: &str = "science.corpus.query";
+pub const EFFECT_DB_SEARCH: &str = "science.corpus.db_search";
+pub const EFFECT_VERIFIER_POOL: &str = "science.corpus.verifier_pool";
+pub const EFFECT_BINDING: &str = "science.corpus.binding";
+pub const EFFECT_TRANSCRIPT: &str = "science.corpus.transcript";
+pub const EFFECT_CONFIG: &str = "science.corpus.config";
+pub const EFFECT_CLIP_SPAN: &str = "science.corpus.clip_span";
+
+pub const ALL_CUSTOM_EFFECTS: &[&str] = &[
+    EFFECT_CAS_SYNC,
+    EFFECT_CAS_MUTATE,
+    EFFECT_QUERY,
+    EFFECT_DB_SEARCH,
+    EFFECT_VERIFIER_POOL,
+    EFFECT_BINDING,
+    EFFECT_TRANSCRIPT,
+    EFFECT_CONFIG,
+    EFFECT_CLIP_SPAN,
+];
+
+// --- Modes & Panels ---
+pub const MODE_SCIENCE: &str = "science";
+pub const MODE_VERIFIER: &str = "science-verifier";
+pub const MODE_READER: &str = "science-reader";
+pub const MODE_SUBAGENT: &str = "subagent";
+pub const MODE_SUBAGENT_READONLY: &str = "subagent_readonly";
+
+pub const PANEL_SOURCES_ID: &str = "science.sources";
+pub const PANEL_CATALOG_ID: &str = "science.catalog";
+pub const PARENT_TRANSCRIPT_BUFFER_ID: &str = "parent_transcript";
+pub const CHANNEL_READER_REPORT: &str = "science_reader_report";
+pub const CHANNEL_SCIENCE: &str = "science_workbench";
+pub const PARAM_READER_SOURCE: &str = "science.reader_source";
+pub const DIRECT_LAUNCH_INLINE_BYTES: usize = 600_000;
+pub const MAX_TERMINAL_JOBS: usize = 25;
+
+// --- Config Struct (mirrors config.yaml) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScienceConfig {
+    pub profile_verifier: String,
+    pub profile_reader: String,
+    pub profile_interactive_reader: String,
+    pub profile_scanner: String,
+    pub contact_email: String,
+    pub pdf_text_command: String,
+    pub ocr_command: String,
+    pub max_batch_questions: i64,
+    pub max_span_chars: i64,
+    pub max_concurrent_verifiers: i64,
+    pub max_concurrent_scanners: i64,
+    pub tool_preview_chars: i64,
+    pub max_reader_inline_chars: i64,
+}
+
+impl Default for ScienceConfig {
+    fn default() -> Self {
+        Self {
+            profile_verifier: String::new(),
+            profile_reader: String::new(),
+            profile_interactive_reader: String::new(),
+            profile_scanner: String::new(),
+            contact_email: String::new(),
+            pdf_text_command: String::from("pdftotext -layout"),
+            ocr_command: String::from("marker_single"),
+            max_batch_questions: 12,
+            max_span_chars: 16_000,
+            max_concurrent_verifiers: 4,
+            max_concurrent_scanners: 8,
+            tool_preview_chars: 1_500,
+            max_reader_inline_chars: 1_200_000,
+        }
+    }
+}
+
+impl ScienceConfig {
+    pub fn to_json(&self) -> JsonValue {
+        json_obj([
+            (
+                "profiles",
+                json_obj([
+                    ("verifier", json_str(&self.profile_verifier)),
+                    ("reader", json_str(&self.profile_reader)),
+                    (
+                        "interactive_reader",
+                        json_str(&self.profile_interactive_reader),
+                    ),
+                    ("scanner", json_str(&self.profile_scanner)),
+                ]),
+            ),
+            (
+                "databases",
+                json_obj([("contact_email", json_str(&self.contact_email))]),
+            ),
+            (
+                "local_tools",
+                json_obj([
+                    ("pdf_text_command", json_str(&self.pdf_text_command)),
+                    ("ocr_command", json_str(&self.ocr_command)),
+                ]),
+            ),
+            (
+                "limits",
+                json_obj([
+                    ("max_batch_questions", json_i64(self.max_batch_questions)),
+                    ("max_span_chars", json_i64(self.max_span_chars)),
+                    (
+                        "max_concurrent_verifiers",
+                        json_i64(self.max_concurrent_verifiers),
+                    ),
+                    (
+                        "max_concurrent_scanners",
+                        json_i64(self.max_concurrent_scanners),
+                    ),
+                    ("tool_preview_chars", json_i64(self.tool_preview_chars)),
+                    (
+                        "max_reader_inline_chars",
+                        json_i64(self.max_reader_inline_chars),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut cfg = Self::default();
+        if let Some(p) = v.get("profiles") {
+            if let Some(s) = p.get("verifier").and_then(JsonValue::as_str) {
+                cfg.profile_verifier = s.trim().to_string();
+            }
+            if let Some(s) = p.get("reader").and_then(JsonValue::as_str) {
+                cfg.profile_reader = s.trim().to_string();
+            }
+            if let Some(s) = p.get("interactive_reader").and_then(JsonValue::as_str) {
+                cfg.profile_interactive_reader = s.trim().to_string();
+            }
+            if let Some(s) = p.get("scanner").and_then(JsonValue::as_str) {
+                cfg.profile_scanner = s.trim().to_string();
+            }
+        }
+        if let Some(d) = v.get("databases")
+            && let Some(s) = d.get("contact_email").and_then(JsonValue::as_str)
+        {
+            cfg.contact_email = s.trim().to_string();
+        }
+        if let Some(lt) = v.get("local_tools") {
+            if let Some(s) = lt.get("pdf_text_command").and_then(JsonValue::as_str) {
+                cfg.pdf_text_command = s.trim().to_string();
+            }
+            if let Some(s) = lt.get("ocr_command").and_then(JsonValue::as_str) {
+                cfg.ocr_command = s.trim().to_string();
+            }
+        }
+        if let Some(lim) = v.get("limits") {
+            if let Some(n) = lim.get("max_batch_questions").and_then(JsonValue::as_i64) {
+                cfg.max_batch_questions = n.clamp(1, 64);
+            }
+            if let Some(n) = lim.get("max_span_chars").and_then(JsonValue::as_i64) {
+                cfg.max_span_chars = n.clamp(256, 100_000);
+            }
+            if let Some(n) = lim
+                .get("max_concurrent_verifiers")
+                .and_then(JsonValue::as_i64)
+            {
+                cfg.max_concurrent_verifiers = n.clamp(0, 64);
+            }
+            if let Some(n) = lim
+                .get("max_concurrent_scanners")
+                .and_then(JsonValue::as_i64)
+            {
+                cfg.max_concurrent_scanners = n.clamp(1, 64);
+            }
+            if let Some(n) = lim.get("tool_preview_chars").and_then(JsonValue::as_i64)
+                && n > 0
+            {
+                cfg.tool_preview_chars = n;
+            }
+            if let Some(n) = lim
+                .get("max_reader_inline_chars")
+                .and_then(JsonValue::as_i64)
+                && n > 0
+            {
+                cfg.max_reader_inline_chars = n;
+            }
+        }
+        cfg
+    }
+}
+
+// --- Durable Slice 1: `science_workbench.state` (`on_fork: "clone"`) ---
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorpusStats {
+    pub sources: u64,
+    pub verified_sources: u64,
+    pub verifying_sources: u64,
+    pub fulltext_sources: u64,
+    pub pinned_sources: u64,
+    pub spans: u64,
+    pub supported_spans: u64,
+    pub disputed_spans: u64,
+    pub stale_spans: u64,
+    pub notes: u64,
+}
+
+impl CorpusStats {
+    pub fn to_json(&self) -> JsonValue {
+        json_obj([
+            ("sources", json_u64(self.sources)),
+            ("verified_sources", json_u64(self.verified_sources)),
+            ("verifying_sources", json_u64(self.verifying_sources)),
+            ("fulltext_sources", json_u64(self.fulltext_sources)),
+            ("pinned_sources", json_u64(self.pinned_sources)),
+            ("spans", json_u64(self.spans)),
+            ("supported_spans", json_u64(self.supported_spans)),
+            ("disputed_spans", json_u64(self.disputed_spans)),
+            ("stale_spans", json_u64(self.stale_spans)),
+            ("notes", json_u64(self.notes)),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        Self {
+            sources: v.get("sources").and_then(JsonValue::as_u64).unwrap_or(0),
+            verified_sources: v
+                .get("verified_sources")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            verifying_sources: v
+                .get("verifying_sources")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            fulltext_sources: v
+                .get("fulltext_sources")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            pinned_sources: v
+                .get("pinned_sources")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            spans: v.get("spans").and_then(JsonValue::as_u64).unwrap_or(0),
+            supported_spans: v
+                .get("supported_spans")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            disputed_spans: v
+                .get("disputed_spans")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            stale_spans: v
+                .get("stale_spans")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            notes: v.get("notes").and_then(JsonValue::as_u64).unwrap_or(0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastReaderRecord {
+    pub session_id: String,
+    pub text_sha256: String,
+    pub buffer_kind: String,
+}
+
+impl LastReaderRecord {
+    pub fn to_json(&self) -> JsonValue {
+        json_obj([
+            ("session_id", json_str(&self.session_id)),
+            ("text_sha256", json_str(&self.text_sha256)),
+            ("buffer_kind", json_str(&self.buffer_kind)),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let sid = v.get("session_id")?.as_str()?.to_string();
+        Some(Self {
+            session_id: sid,
+            text_sha256: v
+                .get("text_sha256")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            buffer_kind: v
+                .get("buffer_kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("fulltext")
+                .to_string(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkbenchState {
+    pub corpus_key: String,
+    pub active_view: String,
+    pub last_docked_view: String,
+    pub active_sources_tab: String,
+    pub active_catalog_tab: String,
+    pub opened_seq: u64,
+    pub job_seq: u64,
+    pub cas_version: u64,
+    pub source_ids: Vec<String>,
+    pub span_ids: Vec<String>,
+    pub note_ids: Vec<String>,
+    pub stats: CorpusStats,
+    pub last_reader_by_source: BTreeMap<String, LastReaderRecord>,
+}
+
+impl Default for WorkbenchState {
+    fn default() -> Self {
+        Self {
+            corpus_key: String::new(),
+            active_view: String::from("split"),
+            last_docked_view: String::from("split"),
+            active_sources_tab: String::from("sources"),
+            active_catalog_tab: String::from("all"),
+            opened_seq: 0,
+            job_seq: 0,
+            cas_version: 0,
+            source_ids: Vec::new(),
+            span_ids: Vec::new(),
+            note_ids: Vec::new(),
+            stats: CorpusStats::default(),
+            last_reader_by_source: BTreeMap::new(),
+        }
+    }
+}
+
+impl WorkbenchState {
+    pub fn load() -> Self {
+        state_get_json(SLICE_STATE)
+            .map(|v| Self::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = state_put_json(SLICE_STATE, &self.to_json());
+    }
+
+    pub fn effective_corpus_key(&self) -> String {
+        if !self.corpus_key.trim().is_empty() {
+            return self.corpus_key.trim().to_string();
+        }
+        if let Some(sid) = session_id()
+            && !sid.trim().is_empty()
+        {
+            return sid;
+        }
+        String::from("default")
+    }
+
+    /// Apply a driver `summary` object; returns `true` iff registered citation ID sets changed.
+    pub fn apply_summary(&mut self, summary: &JsonValue) -> bool {
+        if let Some(ck) = summary.get("corpus_key").and_then(JsonValue::as_str)
+            && !ck.trim().is_empty()
+            && self.corpus_key.trim().is_empty()
+        {
+            self.corpus_key = ck.trim().to_string();
+        }
+        if let Some(v) = summary.get("cas_version").and_then(JsonValue::as_u64) {
+            self.cas_version = v;
+        }
+        if let Some(st) = summary.get("stats") {
+            self.stats = CorpusStats::from_json(st);
+        }
+        let new_src = str_vec_from_field(summary, "source_ids");
+        let new_span = str_vec_from_field(summary, "span_ids");
+        let new_note = str_vec_from_field(summary, "note_ids");
+        let changed =
+            new_src != self.source_ids || new_span != self.span_ids || new_note != self.note_ids;
+        self.source_ids = new_src;
+        self.span_ids = new_span;
+        self.note_ids = new_note;
+        changed
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut readers = BTreeMap::new();
+        for (k, v) in &self.last_reader_by_source {
+            readers.insert(k.clone(), v.to_json());
+        }
+        json_obj([
+            ("corpus_key", json_str(&self.corpus_key)),
+            ("active_view", json_str(&self.active_view)),
+            ("last_docked_view", json_str(&self.last_docked_view)),
+            ("active_sources_tab", json_str(&self.active_sources_tab)),
+            ("active_catalog_tab", json_str(&self.active_catalog_tab)),
+            ("opened_seq", json_u64(self.opened_seq)),
+            ("job_seq", json_u64(self.job_seq)),
+            ("cas_version", json_u64(self.cas_version)),
+            (
+                "source_ids",
+                JsonValue::Array(self.source_ids.iter().map(json_str).collect()),
+            ),
+            (
+                "span_ids",
+                JsonValue::Array(self.span_ids.iter().map(json_str).collect()),
+            ),
+            (
+                "note_ids",
+                JsonValue::Array(self.note_ids.iter().map(json_str).collect()),
+            ),
+            ("stats", self.stats.to_json()),
+            ("last_reader_by_source", JsonValue::Object(readers)),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut st = Self::default();
+        if let Some(s) = v.get("corpus_key").and_then(JsonValue::as_str) {
+            st.corpus_key = s.to_string();
+        }
+        if let Some(s) = v.get("active_view").and_then(JsonValue::as_str) {
+            st.active_view = s.to_string();
+        }
+        if let Some(s) = v.get("last_docked_view").and_then(JsonValue::as_str) {
+            st.last_docked_view = s.to_string();
+        }
+        if let Some(s) = v.get("active_sources_tab").and_then(JsonValue::as_str) {
+            st.active_sources_tab = s.to_string();
+        }
+        if let Some(s) = v.get("active_catalog_tab").and_then(JsonValue::as_str) {
+            st.active_catalog_tab = s.to_string();
+        }
+        st.opened_seq = v.get("opened_seq").and_then(JsonValue::as_u64).unwrap_or(0);
+        st.job_seq = v.get("job_seq").and_then(JsonValue::as_u64).unwrap_or(0);
+        st.cas_version = v
+            .get("cas_version")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        st.source_ids = str_vec_from_field(v, "source_ids");
+        st.span_ids = str_vec_from_field(v, "span_ids");
+        st.note_ids = str_vec_from_field(v, "note_ids");
+        if let Some(stats) = v.get("stats") {
+            st.stats = CorpusStats::from_json(stats);
+        }
+        if let Some(obj) = v
+            .get("last_reader_by_source")
+            .and_then(JsonValue::as_object)
+        {
+            for (k, rv) in obj {
+                if let Some(rec) = LastReaderRecord::from_json(rv) {
+                    st.last_reader_by_source.insert(k.clone(), rec);
+                }
+            }
+        }
+        st
+    }
+}
+
+// --- Durable Slice 2: `science_workbench.jobs` (`on_fork: "reset"`) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerJobRecord {
+    pub job_id: String,
+    pub job_type: String, // "verify" | "ask" | "interactive"
+    pub source_id: String,
+    pub source_label: String,
+    pub child_session_id: String,
+    pub status: String, // "queued" | "launching" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "orphaned"
+    pub notes: String,
+    pub profile: String,
+    pub buffer_kind: String,
+    pub text_sha256: String,
+    pub question_count: u64,
+    pub is_resume: bool,
+    pub active_op_id: Option<String>,
+    pub summary: String,
+    pub error: String,
+    pub created_seq: u64,
+    pub finished_seq: Option<u64>,
+}
+
+impl WorkerJobRecord {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "launching" | "running" | "cancelling"
+        )
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "cancelled" | "orphaned"
+        )
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("job_id".into(), json_str(&self.job_id));
+        m.insert("job_type".into(), json_str(&self.job_type));
+        m.insert("source_id".into(), json_str(&self.source_id));
+        m.insert("source_label".into(), json_str(&self.source_label));
+        m.insert("child_session_id".into(), json_str(&self.child_session_id));
+        m.insert("status".into(), json_str(&self.status));
+        m.insert("notes".into(), json_str(&self.notes));
+        m.insert("profile".into(), json_str(&self.profile));
+        m.insert("buffer_kind".into(), json_str(&self.buffer_kind));
+        m.insert("text_sha256".into(), json_str(&self.text_sha256));
+        m.insert("question_count".into(), json_u64(self.question_count));
+        m.insert("is_resume".into(), JsonValue::Bool(self.is_resume));
+        if let Some(ref op) = self.active_op_id {
+            m.insert("active_op_id".into(), json_str(op));
+        }
+        m.insert("summary".into(), json_str(&self.summary));
+        m.insert("error".into(), json_str(&self.error));
+        m.insert("created_seq".into(), json_u64(self.created_seq));
+        if let Some(fs) = self.finished_seq {
+            m.insert("finished_seq".into(), json_u64(fs));
+        }
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            job_id: v.get("job_id")?.as_str()?.to_string(),
+            job_type: v
+                .get("job_type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("verify")
+                .to_string(),
+            source_id: v
+                .get("source_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            source_label: v
+                .get("source_label")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            child_session_id: v
+                .get("child_session_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            status: v
+                .get("status")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("running")
+                .to_string(),
+            notes: v
+                .get("notes")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            profile: v
+                .get("profile")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            buffer_kind: v
+                .get("buffer_kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("fulltext")
+                .to_string(),
+            text_sha256: v
+                .get("text_sha256")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            question_count: v
+                .get("question_count")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            is_resume: v
+                .get("is_resume")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            active_op_id: v
+                .get("active_op_id")
+                .and_then(JsonValue::as_str)
+                .map(String::from),
+            summary: v
+                .get("summary")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            error: v
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string(),
+            created_seq: v.get("created_seq").and_then(JsonValue::as_u64).unwrap_or(0),
+            finished_seq: v.get("finished_seq").and_then(JsonValue::as_u64),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchJobsState {
+    pub active_jobs: BTreeMap<String, WorkerJobRecord>,
+    pub scan_plans: BTreeMap<String, JsonValue>,
+    pub scan_seq: u64,
+    pub pending_reader_reports: BTreeMap<String, String>,
+}
+
+impl WorkbenchJobsState {
+    pub fn load() -> Self {
+        state_get_json(SLICE_JOBS)
+            .map(|v| Self::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = state_put_json(SLICE_JOBS, &self.to_json());
+    }
+
+    pub fn prune_terminal_jobs(&mut self) {
+        let mut terminal: Vec<(String, u64)> = self
+            .active_jobs
+            .iter()
+            .filter(|(_, rec)| rec.is_terminal())
+            .map(|(k, rec)| (k.clone(), rec.finished_seq.unwrap_or(rec.created_seq)))
+            .collect();
+        if terminal.len() <= MAX_TERMINAL_JOBS {
+            return;
+        }
+        terminal.sort_by_key(|(_, seq)| *seq);
+        let remove_count = terminal.len() - MAX_TERMINAL_JOBS;
+        for (jid, _) in terminal.into_iter().take(remove_count) {
+            self.active_jobs.remove(&jid);
+        }
+    }
+
+    pub fn active_jobs_panel_map(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        for (jid, rec) in &self.active_jobs {
+            if rec.is_active() {
+                map.insert(jid.clone(), rec.to_json());
+            }
+        }
+        JsonValue::Object(map)
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut jobs = BTreeMap::new();
+        for (k, v) in &self.active_jobs {
+            jobs.insert(k.clone(), v.to_json());
+        }
+        let mut reports = BTreeMap::new();
+        for (k, v) in &self.pending_reader_reports {
+            reports.insert(k.clone(), json_str(v));
+        }
+        json_obj([
+            ("active_jobs", JsonValue::Object(jobs)),
+            ("scan_plans", JsonValue::Object(self.scan_plans.clone())),
+            ("scan_seq", json_u64(self.scan_seq)),
+            ("pending_reader_reports", JsonValue::Object(reports)),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut st = Self::default();
+        if let Some(obj) = v.get("active_jobs").and_then(JsonValue::as_object) {
+            for (k, jv) in obj {
+                if let Some(rec) = WorkerJobRecord::from_json(jv) {
+                    st.active_jobs.insert(k.clone(), rec);
+                }
+            }
+        }
+        if let Some(obj) = v.get("scan_plans").and_then(JsonValue::as_object) {
+            st.scan_plans = obj.clone();
+        }
+        st.scan_seq = v.get("scan_seq").and_then(JsonValue::as_u64).unwrap_or(0);
+        if let Some(obj) = v
+            .get("pending_reader_reports")
+            .and_then(JsonValue::as_object)
+        {
+            for (k, rv) in obj {
+                if let Some(s) = rv.as_str() {
+                    st.pending_reader_reports.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        st
+    }
+}
+
+// --- Ephemeral Slice 3: `science_workbench.runtime` (`durable: false`) ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingToolCall {
+    pub batch_id: String,
+    pub call_id: String,
+    pub call_index: usize,
+    pub tool_name: String,
+    pub op_id: String,
+    pub extra: JsonValue,
+}
+
+impl PendingToolCall {
+    pub fn to_json(&self) -> JsonValue {
+        json_obj([
+            ("batch_id", json_str(&self.batch_id)),
+            ("call_id", json_str(&self.call_id)),
+            ("call_index", json_u64(self.call_index as u64)),
+            ("tool_name", json_str(&self.tool_name)),
+            ("op_id", json_str(&self.op_id)),
+            ("extra", self.extra.clone()),
+        ])
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        Some(Self {
+            batch_id: v.get("batch_id")?.as_str()?.to_string(),
+            call_id: v.get("call_id")?.as_str()?.to_string(),
+            call_index: v.get("call_index")?.as_u64()? as usize,
+            tool_name: v.get("tool_name")?.as_str()?.to_string(),
+            op_id: v.get("op_id")?.as_str()?.to_string(),
+            extra: v.get("extra").cloned().unwrap_or(JsonValue::Null),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkbenchRuntime {
+    pub stopping: bool,
+    pub mode: String,
+    pub root_session_id: String,
+    pub is_rlm_bridge: bool,
+    pub rlm_readonly: bool,
+    pub rlm_binding_checked: bool,
+    pub rlm_science_bound: bool,
+    pub config_loaded: bool,
+    pub config: ScienceConfig,
+    pub config_path: String,
+    pub config_warning: String,
+    pub local_tools_guidance: String,
+    /// Map of wire `op_id` -> JSON descriptor `{kind, ...}` for background/async ops.
+    pub in_flight_ops: BTreeMap<String, JsonValue>,
+    /// Active foreground tool calls keyed by `op_id` (or `call_id` for scanner).
+    pub active_tool_calls: Vec<PendingToolCall>,
+    /// Cached virtual buffer contents for `l3.buffers.specials.resolve`.
+    pub virtual_buffers: BTreeMap<String, String>,
+    /// Tool call IDs already refreshed via `cas_sync`/`query`/`transcript` before `view`/`grep`.
+    pub synced_tool_calls: Vec<String>,
+    /// Active `scan_abstracts` runs keyed by `run_key` (e.g. `scan_abstracts_1`).
+    pub active_scans: BTreeMap<String, JsonValue>,
+    /// Map of `l1.llm.start` wire `call_id` -> `[run_key, source_id]`.
+    pub llm_call_to_scan: BTreeMap<String, JsonValue>,
+    /// Active verifier queue drain timer `op_id`.
+    pub verifier_drain_timer_op: Option<String>,
+    /// Parent transcript mirror coalescing state.
+    pub parent_transcript_sha: String,
+    pub parent_transcript_seq: u64,
+    pub parent_transcript_inflight_op: Option<String>,
+    pub parent_transcript_inflight_sha: String,
+    pub parent_transcript_dirty: bool,
+    /// Reader-mode inline source hydration & live `parent_transcript` text.
+    pub reader_hydrating: bool,
+    pub reader_hydrated: bool,
+    pub reader_hydrated_source_text: String,
+    pub reader_hydrated_header: String,
+    pub reader_interactive: bool,
+    pub reader_parent_transcript_text: String,
+}
+
+impl WorkbenchRuntime {
+    pub fn load() -> Self {
+        state_get_json(SLICE_RUNTIME)
+            .map(|v| Self::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let _ = state_put_json(SLICE_RUNTIME, &self.to_json());
+    }
+
+    pub fn tools_available(&self, write: bool) -> bool {
+        if self.is_rlm_bridge {
+            if !self.rlm_science_bound {
+                return false;
+            }
+            if write && self.rlm_readonly {
+                return false;
+            }
+            return true;
+        }
+        true
+    }
+
+    pub fn mark_tool_synced(&mut self, call_id: &str) {
+        if self.synced_tool_calls.len() > 256 {
+            self.synced_tool_calls.clear();
+        }
+        if !self.synced_tool_calls.iter().any(|s| s == call_id) {
+            self.synced_tool_calls.push(call_id.to_string());
+        }
+    }
+
+    pub fn is_tool_synced(&self, call_id: &str) -> bool {
+        self.synced_tool_calls.iter().any(|s| s == call_id)
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("stopping".into(), JsonValue::Bool(self.stopping));
+        m.insert("mode".into(), json_str(&self.mode));
+        m.insert("root_session_id".into(), json_str(&self.root_session_id));
+        m.insert("is_rlm_bridge".into(), JsonValue::Bool(self.is_rlm_bridge));
+        m.insert("rlm_readonly".into(), JsonValue::Bool(self.rlm_readonly));
+        m.insert(
+            "rlm_binding_checked".into(),
+            JsonValue::Bool(self.rlm_binding_checked),
+        );
+        m.insert(
+            "rlm_science_bound".into(),
+            JsonValue::Bool(self.rlm_science_bound),
+        );
+        m.insert("config_loaded".into(), JsonValue::Bool(self.config_loaded));
+        m.insert("config".into(), self.config.to_json());
+        m.insert("config_path".into(), json_str(&self.config_path));
+        m.insert("config_warning".into(), json_str(&self.config_warning));
+        m.insert(
+            "local_tools_guidance".into(),
+            json_str(&self.local_tools_guidance),
+        );
+        m.insert(
+            "in_flight_ops".into(),
+            JsonValue::Object(self.in_flight_ops.clone()),
+        );
+        m.insert(
+            "active_tool_calls".into(),
+            JsonValue::Array(
+                self.active_tool_calls
+                    .iter()
+                    .map(PendingToolCall::to_json)
+                    .collect(),
+            ),
+        );
+        let mut vbufs = BTreeMap::new();
+        for (k, v) in &self.virtual_buffers {
+            vbufs.insert(k.clone(), json_str(v));
+        }
+        m.insert("virtual_buffers".into(), JsonValue::Object(vbufs));
+        m.insert(
+            "synced_tool_calls".into(),
+            JsonValue::Array(self.synced_tool_calls.iter().map(json_str).collect()),
+        );
+        m.insert(
+            "active_scans".into(),
+            JsonValue::Object(self.active_scans.clone()),
+        );
+        m.insert(
+            "llm_call_to_scan".into(),
+            JsonValue::Object(self.llm_call_to_scan.clone()),
+        );
+        if let Some(ref op) = self.verifier_drain_timer_op {
+            m.insert("verifier_drain_timer_op".into(), json_str(op));
+        }
+        m.insert(
+            "parent_transcript_sha".into(),
+            json_str(&self.parent_transcript_sha),
+        );
+        m.insert(
+            "parent_transcript_seq".into(),
+            json_u64(self.parent_transcript_seq),
+        );
+        if let Some(ref op) = self.parent_transcript_inflight_op {
+            m.insert("parent_transcript_inflight_op".into(), json_str(op));
+        }
+        m.insert(
+            "parent_transcript_inflight_sha".into(),
+            json_str(&self.parent_transcript_inflight_sha),
+        );
+        m.insert(
+            "parent_transcript_dirty".into(),
+            JsonValue::Bool(self.parent_transcript_dirty),
+        );
+        m.insert(
+            "reader_hydrating".into(),
+            JsonValue::Bool(self.reader_hydrating),
+        );
+        m.insert(
+            "reader_hydrated".into(),
+            JsonValue::Bool(self.reader_hydrated),
+        );
+        m.insert(
+            "reader_hydrated_source_text".into(),
+            json_str(&self.reader_hydrated_source_text),
+        );
+        m.insert(
+            "reader_hydrated_header".into(),
+            json_str(&self.reader_hydrated_header),
+        );
+        m.insert(
+            "reader_interactive".into(),
+            JsonValue::Bool(self.reader_interactive),
+        );
+        m.insert(
+            "reader_parent_transcript_text".into(),
+            json_str(&self.reader_parent_transcript_text),
+        );
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut rt = Self::default();
+        rt.stopping = v.get("stopping").and_then(JsonValue::as_bool).unwrap_or(false);
+        rt.mode = str_field(v, "mode");
+        rt.root_session_id = str_field(v, "root_session_id");
+        rt.is_rlm_bridge = v
+            .get("is_rlm_bridge")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.rlm_readonly = v
+            .get("rlm_readonly")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.rlm_binding_checked = v
+            .get("rlm_binding_checked")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.rlm_science_bound = v
+            .get("rlm_science_bound")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.config_loaded = v
+            .get("config_loaded")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if let Some(cfg) = v.get("config") {
+            rt.config = ScienceConfig::from_json(cfg);
+        }
+        rt.config_path = str_field(v, "config_path");
+        rt.config_warning = str_field(v, "config_warning");
+        rt.local_tools_guidance = str_field(v, "local_tools_guidance");
+        if let Some(obj) = v.get("in_flight_ops").and_then(JsonValue::as_object) {
+            rt.in_flight_ops = obj.clone();
+        }
+        if let Some(arr) = v.get("active_tool_calls").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(p) = PendingToolCall::from_json(item) {
+                    rt.active_tool_calls.push(p);
+                }
+            }
+        }
+        if let Some(obj) = v.get("virtual_buffers").and_then(JsonValue::as_object) {
+            for (k, bv) in obj {
+                if let Some(s) = bv.as_str() {
+                    rt.virtual_buffers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        rt.synced_tool_calls = str_vec_from_field(v, "synced_tool_calls");
+        if let Some(obj) = v.get("active_scans").and_then(JsonValue::as_object) {
+            rt.active_scans = obj.clone();
+        }
+        if let Some(obj) = v.get("llm_call_to_scan").and_then(JsonValue::as_object) {
+            rt.llm_call_to_scan = obj.clone();
+        }
+        rt.verifier_drain_timer_op = v
+            .get("verifier_drain_timer_op")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        rt.parent_transcript_sha = str_field(v, "parent_transcript_sha");
+        rt.parent_transcript_seq = v
+            .get("parent_transcript_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        rt.parent_transcript_inflight_op = v
+            .get("parent_transcript_inflight_op")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
+        rt.parent_transcript_inflight_sha = str_field(v, "parent_transcript_inflight_sha");
+        rt.parent_transcript_dirty = v
+            .get("parent_transcript_dirty")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.reader_hydrating = v
+            .get("reader_hydrating")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.reader_hydrated = v
+            .get("reader_hydrated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.reader_hydrated_source_text = str_field(v, "reader_hydrated_source_text");
+        rt.reader_hydrated_header = str_field(v, "reader_hydrated_header");
+        rt.reader_interactive = v
+            .get("reader_interactive")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        rt.reader_parent_transcript_text = str_field(v, "reader_parent_transcript_text");
+        rt
+    }
+}
+
+// --- Host Query Helpers ---
+
+pub fn current_pipeline_id() -> String {
+    if let Ok(meta) = query_json("ms.current_meta", &JsonValue::Null)
+        && let Some(pid) = meta.get("pipeline_id").and_then(JsonValue::as_str)
+        && !pid.trim().is_empty()
+    {
+        return pid.trim().to_ascii_lowercase();
+    }
+    String::from(MODE_SCIENCE)
+}
+
+pub fn current_session_cwd() -> String {
+    if let Ok(info) = query_json("l3.cwd.resolve", &JsonValue::Null)
+        && let Some(cwd) = info.get("cwd").and_then(JsonValue::as_str)
+    {
+        return cwd.to_string();
+    }
+    String::new()
+}
+
+pub fn str_field(v: &JsonValue, key: &str) -> String {
+    v.get(key)
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn str_vec_from_field(v: &JsonValue, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(JsonValue::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn validate_corpus_segment(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 120 {
+        return Err(String::from(
+            "corpus_key must be a non-empty identifier (1-120 chars: letters, digits, '.', '_', '-').",
+        ));
+    }
+    if s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains("..") {
+        return Err(format!("Invalid corpus_key '{s}': path separators or '..' are not allowed."));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(format!(
+            "Invalid corpus_key '{s}': only ASCII letters, digits, '.', '_', '-' are allowed."
+        ));
+    }
+    Ok(s.to_string())
+}
+
+pub fn id_set(ids: &[String]) -> BTreeSet<String> {
+    ids.iter().cloned().collect()
+}
+
+/// Pure-Rust SHA-256 hex digest (zero dependencies).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let hex = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for word in h {
+        for b in word.to_be_bytes() {
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0xf) as usize] as char);
+        }
+    }
+    out
+}
