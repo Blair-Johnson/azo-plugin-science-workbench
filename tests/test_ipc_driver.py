@@ -1335,3 +1335,149 @@ def test_dual_pool_isolation_and_cancel_with_reconcile(tmp_path: Path) -> None:
                 fh.close()
             except Exception:
                 pass
+
+
+def test_span_panel_actions_and_custom_actor_reason(tmp_path: Path) -> None:
+    """Verify span_* cycling (skipping stale), custom actor/reason, and span->source resolution."""
+    state_root = tmp_path / "state"
+    config_dir = tmp_path / "config"
+    ck = "span_panel_ck"
+    client = SubprocessRpcClient(state_root=state_root, config_dir=config_dir)
+    try:
+        client.initialize_and_start()
+        reg = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "register_source",
+                "payload": {
+                    "title": "Attention Is All You Need",
+                    "authors": "Vaswani et al.",
+                    "year": 2017,
+                },
+            },
+        )
+        assert reg["mutated"] is True
+        sid = reg["extra"]["source_id"]
+
+        ft = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "set_source_text",
+                "payload": {
+                    "source_id": sid,
+                    "kind": "fulltext",
+                    "text": "The Transformer dispenses with recurrence and convolutions entirely.",
+                },
+            },
+        )
+        assert ft["mutated"] is True
+
+        sp = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "attribute_span",
+                "payload": {
+                    "source_id": sid,
+                    "claim": "Transformer avoids recurrence.",
+                    "quote": "dispenses with recurrence and convolutions entirely.",
+                },
+            },
+        )
+        span_id = sp["extra"]["span_id"]
+
+        # 1. Cycle span status: unverified -> supported -> disputed -> unverified
+        c1 = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {
+                    "action": "cycle_status",
+                    "target_ids": [span_id],
+                    "actor": "human",
+                    "reason": "Checked table 1.",
+                },
+            },
+        )
+        assert c1["mutated"] is True
+        assert c1["extra"]["status"] == "supported"
+        assert c1["extra"]["updated_spans"] == 1
+
+        c2 = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {"action": "cycle_status", "target_ids": [span_id]},
+            },
+        )
+        assert c2["extra"]["status"] == "disputed"
+
+        # 2. Custom actor/reason honored on source cycle_status
+        cs = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {
+                    "action": "cycle_status",
+                    "target_ids": [sid],
+                    "actor": "human",
+                    "reason": "Manual audit override",
+                },
+            },
+        )
+        assert cs["extra"]["status"] == "verified"
+        src_detail = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "get_source", "args": {"source_id": sid}},
+        )
+        vlog = src_detail["source"]["verification_log"][-1]
+        assert vlog["actor"] == "human"
+        assert vlog["reason"] == "Manual audit override"
+
+        # 3. export_bibtex and get_source_for_reader resolve span_* -> parent source_id
+        bib = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "export_bibtex", "args": {"source_ids": [span_id]}},
+        )
+        assert bib["count"] == 1
+        assert "Attention Is All You Need" in bib["bibtex"]
+
+        rdr = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "get_source_for_reader", "args": {"source_id": span_id}},
+        )
+        assert rdr["is_error"] is False
+        assert rdr["source"]["id"] == sid
+        assert "dispenses with recurrence" in rdr["text"]
+
+        # 4. Stale span is skipped on cycle_status
+        client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "set_source_text",
+                "payload": {
+                    "source_id": sid,
+                    "kind": "fulltext",
+                    "text": "Completely unrelated replacement text.",
+                },
+            },
+        )
+        c_stale = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {"action": "cycle_status", "target_ids": [span_id]},
+            },
+        )
+        assert c_stale["mutated"] is False
+        assert c_stale["extra"]["skipped_stale"] == 1
+    finally:
+        client.close()
+

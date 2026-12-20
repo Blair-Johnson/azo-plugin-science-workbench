@@ -168,7 +168,9 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                     "on_messages",
                     JsonValue::Array(vec![
                         json_str("kernel.session_started"),
+                        json_str("l1.session.stopping"),
                         json_str("l1.tools.start"),
+                        json_str("l1.tools.cancel"),
                     ]),
                 ),
                 (
@@ -193,6 +195,10 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                         json_obj([
                             ("kind", json_str("fold")),
                             ("id", json_str("l3.buffers.specials.resolve")),
+                        ]),
+                        json_obj([
+                            ("kind", json_str("collect")),
+                            ("id", json_str("l1.tools.active_calls")),
                         ]),
                     ]),
                 ),
@@ -559,7 +565,12 @@ fn on_science_session_started(payload: &JsonValue) {
     rt.save();
 }
 
-fn on_rlm_bridge_session_started(mode: &str) {
+fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
+    let origin = payload
+        .get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("fresh");
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = false;
     rt.mode = mode.to_string();
@@ -591,7 +602,10 @@ fn on_rlm_bridge_session_started(mode: &str) {
         Ok(op_id) => {
             rt.in_flight_ops.insert(
                 op_id.to_wire(),
-                json_obj([("kind", json_str("bridge_resolve_binding"))]),
+                json_obj([
+                    ("kind", json_str("bridge_resolve_binding")),
+                    ("restored", JsonValue::Bool(origin == "restored")),
+                ]),
             );
             rt.save();
         }
@@ -608,6 +622,7 @@ fn on_reader_session_started() {
     rt.stopping = false;
     rt.mode = String::from(MODE_READER);
     rt.in_flight_ops.clear();
+    rt.active_tool_calls.clear();
 
     let Ok(meta) = query_json("ms.current_meta", &JsonValue::Null) else {
         rt.save();
@@ -646,6 +661,24 @@ fn on_reader_session_started() {
         .get("interactive")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    if let Some(profile) = spec
+        .get("profile")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = emit_json(
+            "l1.config.set",
+            &json_obj([
+                ("key", json_str("llm.profile")),
+                (
+                    "value",
+                    json_obj([("type", json_str("str")), ("v", json_str(profile))]),
+                ),
+                ("scope", json_str("session")),
+            ]),
+        );
+    }
 
     if source_id.is_empty() {
         rt.save();
@@ -838,10 +871,21 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                     let _ = workers::handle_ask_prepare_io(&op_wire, frame, &mut rt);
                 }
                 "render_panels" => {
-                    rt.in_flight_ops.remove(&op_wire);
+                    let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
                     if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
                         let mut st = WorkbenchState::load();
                         panels::publish_panel_data_result(res, &mut st);
+                        if let Some(nav) = meta.get("pending_navigate") {
+                            let nav_panel = nav
+                                .get("panel_id")
+                                .and_then(JsonValue::as_str)
+                                .unwrap_or("");
+                            if !nav_panel.is_empty() {
+                                let nav_tab = nav.get("tab_id").and_then(JsonValue::as_str);
+                                let nav_item = nav.get("item_id").and_then(JsonValue::as_str);
+                                panels::emit_panel_navigate(nav_panel, nav_tab, nav_item);
+                            }
+                        }
                     }
                     rt.save();
                 }
@@ -964,6 +1008,13 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                         st.apply_summary(summary);
                     }
                     st.save();
+                    if meta
+                        .get("restored")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false)
+                    {
+                        workers::reconcile_workers_on_restore(&mut rt);
+                    }
                 } else {
                     rt.rlm_science_bound = false;
                 }
@@ -998,6 +1049,11 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
         // 11: ms.session.spawn
         11 => {
             let _ = workers::handle_session_spawn_io(&op_wire, frame, &mut rt);
+            CONTROL_CONTINUE
+        }
+        // 14: ms.session.watch
+        14 => {
+            let _ = workers::handle_reconcile_watch_io(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
         // 15: ms.session.inspect
@@ -1151,13 +1207,22 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                 on_reader_session_started();
                 CONTROL_CONTINUE
             }
-            (0, 1) => tools::handle_buffer_guard_tool_start(&payload, MODE_READER),
+            (0, 1) => {
+                on_session_stopping();
+                CONTROL_CONTINUE
+            }
+            (0, 2) => tools::handle_buffer_guard_tool_start(&payload, MODE_READER),
+            (0, 3) => {
+                let mut rt = WorkbenchRuntime::load();
+                tools::handle_tool_cancel(&payload, &mut rt);
+                CONTROL_CONTINUE
+            }
             _ => CONTROL_CONTINUE,
         },
         MODE_SUBAGENT | MODE_SUBAGENT_READONLY => match (comp_idx, msg_idx) {
             (0, 0) => tools::handle_buffer_guard_tool_start(&payload, &mode),
             (1, 0) => {
-                on_rlm_bridge_session_started(&mode);
+                on_rlm_bridge_session_started(&mode, &payload);
                 CONTROL_CONTINUE
             }
             (1, 1) => {
@@ -1172,11 +1237,9 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
             }
             (1, 4) => {
                 let mut rt = WorkbenchRuntime::load();
-                if scanner::handle_llm_finished(&payload, &mut rt) {
-                    CONTROL_STOP
-                } else {
-                    CONTROL_CONTINUE
-                }
+                let _ = scanner::handle_llm_finished(&payload, &mut rt);
+                // `l1.llm.finished` is a Broadcast message; always return CONTROL_CONTINUE (0).
+                CONTROL_CONTINUE
             }
             (1, 5) => {
                 let mut rt = WorkbenchRuntime::load();
@@ -1211,11 +1274,9 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
             }
             (1, 4) => {
                 let mut rt = WorkbenchRuntime::load();
-                if scanner::handle_llm_finished(&payload, &mut rt) {
-                    CONTROL_STOP
-                } else {
-                    CONTROL_CONTINUE
-                }
+                let _ = scanner::handle_llm_finished(&payload, &mut rt);
+                // `l1.llm.finished` is a Broadcast message; always return CONTROL_CONTINUE (0).
+                CONTROL_CONTINUE
             }
             (1, 5) => {
                 let mut rt = WorkbenchRuntime::load();
@@ -1333,6 +1394,10 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
                     let stop = !matches!(out, JsonValue::Null);
                     write_output_json(&out);
                     if stop { CONTROL_STOP } else { CONTROL_CONTINUE }
+                }
+                (0, 4) => {
+                    write_output_json(&query_active_tool_calls(&rt));
+                    CONTROL_CONTINUE
                 }
                 _ => CONTROL_CONTINUE,
             }
@@ -1549,7 +1614,8 @@ mod tests {
         let r_feats = reg_rdr.get("features").unwrap().as_array().unwrap();
         assert_eq!(r_feats[0].get("id").unwrap().as_str(), Some("science_reader"));
         let r_comp = &r_feats[0].get("components").unwrap().as_array().unwrap()[0];
-        assert_eq!(r_comp.get("on_queries").unwrap().as_array().unwrap().len(), 4);
+        assert_eq!(r_comp.get("on_queries").unwrap().as_array().unwrap().len(), 5);
+        assert_eq!(r_comp.get("on_messages").unwrap().as_array().unwrap().len(), 4);
 
         // 4 & 5. subagent & subagent_readonly
         for sub_mode in [MODE_SUBAGENT, MODE_SUBAGENT_READONLY] {
@@ -1589,9 +1655,9 @@ mod tests {
         );
         assert_eq!(
             s1,
-            "See [src_01](azo://panel/science.sources/sources/src_01) and \
-             [src_01](azo://panel/science.sources/sources/src_01), \
-             [span_02](azo://panel/science.sources/claims/span_02), [src_99] and [src_88]."
+            "See [src_01](azo://panel/science.sources/tab/sources/item/src_01) and \
+             [src_01](azo://panel/science.sources/tab/sources/item/src_01), \
+             [span_02](azo://panel/science.sources/tab/claims/item/span_02), [src_99] and [src_88]."
         );
 
         // @-handles and bare prose IDs
@@ -1603,9 +1669,9 @@ mod tests {
         );
         assert_eq!(
             s2,
-            "Compare [@src_01](azo://panel/science.sources/sources/src_01) with \
-             [src_04](azo://panel/science.sources/sources/src_04) and \
-             [note_01](azo://panel/science.sources/notes/note_01) (not src_99)."
+            "Compare [@src_01](azo://panel/science.sources/tab/sources/item/src_01) with \
+             [src_04](azo://panel/science.sources/tab/sources/item/src_04) and \
+             [note_01](azo://panel/science.sources/tab/notes/item/note_01) (not src_99)."
         );
 
         // Standalone backticked citation tokens expand, multi-token inline code preserved
@@ -1617,9 +1683,9 @@ mod tests {
         );
         assert_eq!(
             s3,
-            "Token [src_01](azo://panel/science.sources/sources/src_01) and \
-             [span_02](azo://panel/science.sources/claims/span_02) and \
-             [@note_01](azo://panel/science.sources/notes/note_01) vs \
+            "Token [src_01](azo://panel/science.sources/tab/sources/item/src_01) and \
+             [span_02](azo://panel/science.sources/tab/claims/item/span_02) and \
+             [@note_01](azo://panel/science.sources/tab/notes/item/note_01) vs \
              `get_source(\"src_01\")` and `ref_src_01_fulltext`."
         );
 
@@ -1632,7 +1698,7 @@ mod tests {
             &spans,
             &notes,
         );
-        assert!(s4.starts_with("Before [src_01](azo://panel/science.sources/sources/src_01)\n```python\nprint('src_01', '[src_04]')\n```"));
+        assert!(s4.starts_with("Before [src_01](azo://panel/science.sources/tab/sources/item/src_01)\n```python\nprint('src_01', '[src_04]')\n```"));
         assert!(s4.contains("Existing [label](https://example.com/src_01)"));
         assert!(s4.contains("https://example.com/@src_01"));
         assert!(s4.contains("ref_src_01_fulltext"));
@@ -1646,7 +1712,7 @@ mod tests {
         ]);
         assert_eq!(
             citations::transform_projected_item(&env_asst, &srcs, &spans, &notes).as_str(),
-            Some("[src_01](azo://panel/science.sources/sources/src_01)")
+            Some("[src_01](azo://panel/science.sources/tab/sources/item/src_01)")
         );
         let env_sys = json_obj([
             ("input", json_obj([("role", json_str("system")), ("body", json_str("[src_01]"))])),
@@ -1858,6 +1924,7 @@ mod tests {
                 text_sha256: String::new(),
                 question_count: 0,
                 is_resume: false,
+                contract_seq: 1,
                 active_op_id: Some(String::from("1:42")),
                 summary: String::from("Verifying src_01"),
                 error: String::new(),
@@ -2055,6 +2122,163 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn verification_report_extraction_and_interrupt_formatting_regressions() {
+        // Raw JSON object
+        let raw = r#"{"verification_status":"verified","reason":"Matched Crossref + arXiv"}"#;
+        let v1 = workers::extract_verification_report_json(raw).unwrap();
+        assert_eq!(
+            v1.get("verification_status").and_then(JsonValue::as_str),
+            Some("verified")
+        );
+
+        // Markdown fenced JSON
+        let fenced = "```json\n{\"verification_status\":\"partial\",\"reason\":\"Abstract only\"}\n```";
+        let v2 = workers::extract_verification_report_json(fenced).unwrap();
+        assert_eq!(
+            v2.get("verification_status").and_then(JsonValue::as_str),
+            Some("partial")
+        );
+
+        // Prose-wrapped JSON
+        let wrapped = "Here is the report:\n{\"verification_status\":\"conflict\",\"reason\":\"Year mismatch\"}\nDone.";
+        let v3 = workers::extract_verification_report_json(wrapped).unwrap();
+        assert_eq!(
+            v3.get("verification_status").and_then(JsonValue::as_str),
+            Some("conflict")
+        );
+
+        // Malformed / non-object rejected
+        assert!(workers::extract_verification_report_json("").is_none());
+        assert!(workers::extract_verification_report_json("[1,2,3]").is_none());
+        assert!(workers::extract_verification_report_json("not json").is_none());
+
+        // Rich interrupt formatting from `ingest_verification` extra payload
+        let extra = parse_json_str(
+            r#"{
+                "source_id": "src_01",
+                "job_id": "sciver_001",
+                "status": "verified",
+                "updated_meta": ["doi", "venue"],
+                "stale_spans": ["span_01"],
+                "reason": "Confirmed on Crossref and arXiv",
+                "source": {
+                    "id": "src_01",
+                    "title": "Scaling Laws",
+                    "year": 2020,
+                    "verification_status": "verified",
+                    "access_tier": "full_text",
+                    "fulltext_chars": 42000,
+                    "fulltext_lines": 800
+                }
+            }"#,
+        )
+        .unwrap();
+        let body = workers::format_verification_interrupt(Some(&extra), "sciver_001", "src_01", "");
+        assert!(body.contains("[Science verification: [src_01] \"Scaling Laws\" (2020) -> verified | access=full_text | job=sciver_001]"));
+        assert!(body.contains("Full text ready: ref_src_01_fulltext (42000 chars, 800 lines)"));
+        assert!(body.contains("Metadata updated: doi, venue"));
+        assert!(body.contains("WARNING: Stale spans invalidated"));
+        assert!(body.contains("Evidence: Confirmed on Crossref and arXiv"));
+    }
+
+    #[test]
+    fn scanner_api_matching_bounded_caches_and_last_reader_contract_seq() {
+        let schema = parse_json_str(
+            r#"{"type":"object","properties":{"match":{"type":"boolean"}}}"#,
+        )
+        .unwrap();
+
+        // anthropic_messages & empty-api provider fallback
+        for raw in [
+            r#"{"target":{"provider":"anthropic","api":"anthropic_messages","model":"claude-haiku"}}"#,
+            r#"{"target":{"provider":"anthropic","api":"","model":"claude-haiku"}}"#,
+        ] {
+            let cfg = scanner::build_scanner_llm_config(&parse_json_str(raw).unwrap(), &schema);
+            let ej = parse_json_str(cfg.get("extra_json").unwrap().as_str().unwrap()).unwrap();
+            assert!(ej.get("params").unwrap().get("output_config").is_some(), "failed for {raw}");
+        }
+
+        // google / google_genai / empty-api provider fallback
+        for raw in [
+            r#"{"target":{"provider":"google","api":"google_genai","model":"gemini-2.5-flash"}}"#,
+            r#"{"target":{"provider":"google","api":"google","model":"gemini-2.5-flash"}}"#,
+            r#"{"target":{"provider":"google","api":"","model":"gemini-2.5-flash"}}"#,
+        ] {
+            let cfg = scanner::build_scanner_llm_config(&parse_json_str(raw).unwrap(), &schema);
+            let ej = parse_json_str(cfg.get("extra_json").unwrap().as_str().unwrap()).unwrap();
+            assert!(ej.get("params").unwrap().get("generationConfig").is_some(), "failed for {raw}");
+        }
+
+        // openai empty-api provider fallback -> Responses API `text.format`
+        let cfg_oai = scanner::build_scanner_llm_config(
+            &parse_json_str(r#"{"target":{"provider":"openai","api":"","model":"gpt-5-mini"}}"#)
+                .unwrap(),
+            &schema,
+        );
+        let ej_oai = parse_json_str(cfg_oai.get("extra_json").unwrap().as_str().unwrap()).unwrap();
+        assert!(ej_oai.get("params").unwrap().get("text").is_some());
+
+        // LastReaderRecord contract_seq round-trip + backward-compat default=1
+        let old = parse_json_str(
+            r#"{"session_id":"read_1","text_sha256":"abc","buffer_kind":"fulltext"}"#,
+        )
+        .unwrap();
+        let rec_old = state::LastReaderRecord::from_json(&old).unwrap();
+        assert_eq!(rec_old.contract_seq, 1);
+
+        let rec_resumed = state::LastReaderRecord {
+            session_id: String::from("read_1"),
+            text_sha256: String::from("abc"),
+            buffer_kind: String::from("fulltext"),
+            contract_seq: 3,
+        };
+        assert_eq!(
+            state::LastReaderRecord::from_json(&rec_resumed.to_json()).unwrap(),
+            rec_resumed
+        );
+
+        // Bounded scan_plans & virtual_buffers
+        let mut jobs = WorkbenchJobsState::default();
+        for i in 1..=25u64 {
+            jobs.scan_plans
+                .insert(format!("plan_{i:02}"), json_obj([("saved_seq", json_u64(i))]));
+        }
+        jobs.prune_scan_plans(16);
+        assert_eq!(jobs.scan_plans.len(), 16);
+        assert!(!jobs.scan_plans.contains_key("plan_01"));
+        assert!(jobs.scan_plans.contains_key("plan_25"));
+
+        let mut rt = WorkbenchRuntime::default();
+        rt.put_virtual_buffer("science_sources", "idx");
+        for i in 1..=35 {
+            rt.put_virtual_buffer(&format!("ref_src_{i:02}_fulltext"), "body");
+        }
+        assert!(rt.virtual_buffers.contains_key("science_sources"));
+        assert!(rt.virtual_buffers.len() <= 25);
+
+        // list_sources limit schema allows minimum: 0
+        let cat = tools::build_tools_catalog(&WorkbenchRuntime::default());
+        let list_spec = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t.get("name").and_then(JsonValue::as_str) == Some("list_sources"))
+            .unwrap();
+        let ls_schema =
+            parse_json_str(list_spec.get("parameters_json").unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(
+            ls_schema
+                .get("properties")
+                .unwrap()
+                .get("limit")
+                .unwrap()
+                .get("minimum")
+                .and_then(JsonValue::as_i64),
+            Some(0)
         );
     }
 }

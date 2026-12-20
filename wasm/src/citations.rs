@@ -24,13 +24,19 @@ pub fn uri_for_id(
     note_ids: &BTreeSet<String>,
 ) -> Option<String> {
     if token_id.starts_with("src_") && source_ids.contains(token_id) {
-        return Some(format!("azo://panel/science.sources/sources/{token_id}"));
+        return Some(format!(
+            "azo://panel/science.sources/tab/sources/item/{token_id}"
+        ));
     }
     if token_id.starts_with("span_") && span_ids.contains(token_id) {
-        return Some(format!("azo://panel/science.sources/claims/{token_id}"));
+        return Some(format!(
+            "azo://panel/science.sources/tab/claims/item/{token_id}"
+        ));
     }
     if token_id.starts_with("note_") && note_ids.contains(token_id) {
-        return Some(format!("azo://panel/science.sources/notes/{token_id}"));
+        return Some(format!(
+            "azo://panel/science.sources/tab/notes/item/{token_id}"
+        ));
     }
     None
 }

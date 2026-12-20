@@ -834,6 +834,10 @@ def run_get_source_for_reader(
 ) -> dict[str, Any]:
     """Prepare full-text (or opt-in abstract) context for ``ask_source`` / interactive reader."""
     sid = str(source_id or "").strip()
+    if sid.startswith("span_"):
+        sp = durable.spans.get(sid)
+        if sp is not None and sp.get("source_id"):
+            sid = str(sp["source_id"]).strip()
     src = durable.sources.get(sid)
     if src is None:
         return {"is_error": True, "code": "not_found", "error": f"ERROR: Unknown source_id {sid!r}."}
@@ -902,9 +906,17 @@ def run_export_bibtex(
     source_ids: Sequence[str] | None = None,
     export_path: str = "",
 ) -> dict[str, Any]:
-    """Generate BibTeX for all or selected sources, optionally writing atomically to disk."""
+    """Generate BibTeX for all or selected sources (resolving span_* IDs to parent sources), optionally writing atomically to disk."""
     if source_ids is not None:
-        selected = [durable.sources[sid] for sid in source_ids if sid in durable.sources]
+        seen_sids: list[str] = []
+        for raw_id in source_ids:
+            tid = str(raw_id or "").strip()
+            if tid.startswith("span_"):
+                sp = durable.spans.get(tid)
+                tid = str(sp.get("source_id") or "").strip() if sp is not None else ""
+            if tid and tid in durable.sources and tid not in seen_sids:
+                seen_sids.append(tid)
+        selected = [durable.sources[sid] for sid in seen_sids]
     else:
         selected = list(durable.sources.values())
     doc = format_bibtex_document(selected)

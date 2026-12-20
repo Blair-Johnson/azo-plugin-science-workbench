@@ -2,7 +2,7 @@
 name = "azo-plugin-science-workbench"
 version = "0.2.0"
 channels = ["conda-forge"]
-platforms = ["linux-64", "osx-arm64", "osx-64"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64", "osx-64"]
 
 [dependencies]
 python = ">=3.11,<3.14"

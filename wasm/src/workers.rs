@@ -464,25 +464,98 @@ pub fn handle_verifier_pool_io(
         }
         "verify_pool_claim" => {
             if let Some(r) = res
-                && r.get("status").and_then(JsonValue::as_str) == Some("launch")
+                && r.get("status").and_then(JsonValue::as_str) == Some("complete")
             {
-                let job_id = r.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
-                let source_id = r.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
-                let child_sid = r
-                    .get("child_session_id")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                let notes = r.get("notes").and_then(JsonValue::as_str).unwrap_or("");
-                let jobs = WorkbenchJobsState::load();
-                let profile = jobs
-                    .active_jobs
-                    .get(job_id)
-                    .map(|j| j.profile.clone())
-                    .unwrap_or_else(|| rt.config.profile_verifier.clone());
-                fetch_source_and_launch_verifier(job_id, source_id, child_sid, notes, &profile, rt);
+                let mut jobs = WorkbenchJobsState::load();
+                let mut to_launch: Vec<(String, String, String, String, String, JsonValue)> =
+                    Vec::new();
+                let mut to_release: Vec<String> = Vec::new();
+                let mut jobs_dirty = false;
+
+                if let Some(claimed) = r.get("claimed").and_then(JsonValue::as_array) {
+                    for item in claimed {
+                        let job_id = item
+                            .get("job_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let source_id = item
+                            .get("source_id")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if job_id.is_empty() {
+                            continue;
+                        }
+                        let missing = item
+                            .get("missing_source")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let Some(job_rec) = jobs.active_jobs.get_mut(&job_id) else {
+                            // Local job already cancelled/removed; release claimed slot.
+                            if !missing {
+                                to_release.push(job_id);
+                            }
+                            continue;
+                        };
+                        if !job_rec.is_active() || job_rec.status == "cancelling" {
+                            if !missing {
+                                to_release.push(job_id);
+                            }
+                            continue;
+                        }
+                        if missing {
+                            job_rec.status = String::from("failed");
+                            job_rec.error = format!(
+                                "Source [{source_id}] was removed before verification could start."
+                            );
+                            job_rec.active_op_id = None;
+                            jobs_dirty = true;
+                            to_release.push(job_id);
+                            continue;
+                        }
+                        job_rec.status = String::from("launching");
+                        job_rec.summary = format!("Launching science-verifier worker for [{source_id}]");
+                        let child_sid = job_rec.child_session_id.clone();
+                        let notes = job_rec.notes.clone();
+                        let profile = if job_rec.profile.is_empty() {
+                            rt.config.profile_verifier.clone()
+                        } else {
+                            job_rec.profile.clone()
+                        };
+                        let src = item
+                            .get("source")
+                            .cloned()
+                            .unwrap_or_else(|| json_obj([("id", json_str(&source_id))]));
+                        jobs_dirty = true;
+                        to_launch.push((job_id, source_id, child_sid, notes, profile, src));
+                    }
+                }
+                if jobs_dirty {
+                    jobs.prune_terminal_jobs();
+                    jobs.save();
+                }
+                for rel_jid in to_release {
+                    release_verifier_slot(&rel_jid, rt);
+                }
+                for (jid, sid, csid, notes, profile, src) in to_launch {
+                    launch_verifier_with_source(&jid, &sid, &csid, &notes, &profile, &src, rt);
+                }
+                let queued = r.get("queued_count").and_then(JsonValue::as_u64).unwrap_or(0);
+                let owner_queued = r
+                    .get("owner_has_queued")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                arm_verifier_drain_timer(rt, queued > 0 || owner_queued);
+                let mut st = WorkbenchState::load();
+                request_panel_refresh(&mut st, rt, false, false, false);
             } else if let Some(r) = res {
                 let queued = r.get("queued_count").and_then(JsonValue::as_u64).unwrap_or(0);
-                arm_verifier_drain_timer(rt, queued > 0);
+                let owner_queued = r
+                    .get("owner_has_queued")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                arm_verifier_drain_timer(rt, queued > 0 || owner_queued);
             }
             rt.save();
             true
@@ -560,7 +633,8 @@ fn handle_verify_acquire_result(
         }
         "duplicate" => {
             let existing = r
-                .get("existing_job_id")
+                .get("job_id")
+                .or_else(|| r.get("existing_job_id"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
             reply(
@@ -569,7 +643,11 @@ fn handle_verify_acquire_result(
             );
         }
         "queued" => {
-            let pos = r.get("queue_position").and_then(JsonValue::as_u64).unwrap_or(1);
+            let pos = r
+                .get("position")
+                .or_else(|| r.get("queue_position"))
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1);
             let limit = r.get("limit").and_then(JsonValue::as_i64).unwrap_or(4);
             jobs.active_jobs.insert(
                 job_id.to_string(),
@@ -586,6 +664,7 @@ fn handle_verify_acquire_result(
                     text_sha256: String::new(),
                     question_count: 0,
                     is_resume: false,
+                    contract_seq: 1,
                     active_op_id: None,
                     summary: format!("Queued for verification (position #{pos}, cap={limit})"),
                     error: String::new(),
@@ -620,6 +699,7 @@ fn handle_verify_acquire_result(
                     text_sha256: String::new(),
                     question_count: 0,
                     is_resume: false,
+                    contract_seq: 1,
                     active_op_id: None,
                     summary: String::from("Launching science-verifier worker"),
                     error: String::new(),
@@ -628,15 +708,28 @@ fn handle_verify_acquire_result(
                 },
             );
             jobs.save();
-            fetch_source_and_launch_verifier(job_id, source_id, child_sid, notes, profile, rt);
+            let src = r
+                .get("source")
+                .cloned()
+                .unwrap_or_else(|| json_obj([("id", json_str(source_id))]));
+            let launched = launch_verifier_with_source(
+                job_id, source_id, child_sid, notes, profile, &src, rt,
+            );
             request_panel_refresh(&mut st, rt, false, false, false);
             rt.save();
-            reply(
-                &format!(
-                    "Dispatched visible science-verifier worker for [{source_id}] | job_id={job_id} | session={child_sid} (auto-notifies on completion)."
-                ),
-                false,
-            );
+            if launched {
+                reply(
+                    &format!(
+                        "Dispatched visible science-verifier worker for [{source_id}] | job_id={job_id} | session={child_sid} (auto-notifies on completion)."
+                    ),
+                    false,
+                );
+            } else {
+                reply(
+                    &format!("ERROR: Failed to launch science-verifier session for [{source_id}]."),
+                    true,
+                );
+            }
         }
         other => {
             let msg = r
@@ -648,73 +741,29 @@ fn handle_verify_acquire_result(
     }
 }
 
-fn fetch_source_and_launch_verifier(
+fn launch_verifier_with_source(
     job_id: &str,
     source_id: &str,
     child_sid: &str,
     notes: &str,
     profile: &str,
-    rt: &mut WorkbenchRuntime,
-) {
-    let st = WorkbenchState::load();
-    let req = json_obj([
-        ("action", json_str("get_source")),
-        ("corpus_key", json_str(st.effective_corpus_key())),
-        ("args", json_obj([("source_id", json_str(source_id))])),
-    ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
-        rt.in_flight_ops.insert(
-            op_id.to_wire(),
-            json_obj([
-                ("kind", json_str("verify_fetch_source")),
-                ("job_id", json_str(job_id)),
-                ("source_id", json_str(source_id)),
-                ("child_session_id", json_str(child_sid)),
-                ("notes", json_str(notes)),
-                ("profile", json_str(profile)),
-            ]),
-        );
-    }
-}
-
-pub fn handle_verify_fetch_source_io(
-    op_id_str: &str,
-    frame: &JsonValue,
+    src: &JsonValue,
     rt: &mut WorkbenchRuntime,
 ) -> bool {
-    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-        return true;
-    }
-    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
-        return false;
-    };
-    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
-    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
-    let child_sid = meta
-        .get("child_session_id")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    let notes = meta.get("notes").and_then(JsonValue::as_str).unwrap_or("");
-    let profile = meta.get("profile").and_then(JsonValue::as_str).unwrap_or("");
-
-    let src = frame
-        .get("outcome")
-        .and_then(|o| o.get("res"))
-        .and_then(|r| r.get("source"))
-        .cloned()
-        .unwrap_or_else(|| json_obj([("id", json_str(source_id))]));
-
     let tools_block = if !rt.local_tools_guidance.trim().is_empty() {
         rt.local_tools_guidance.clone()
     } else {
         format_local_tools_guidance(&rt.config, &rt.config_path)
     };
-    let prompt = build_verifier_prompt(&src, notes, &tools_block);
+    let prompt = build_verifier_prompt(src, notes, &tools_block);
 
     let st = WorkbenchState::load();
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     let cwd = current_session_cwd();
+    // Leave `expected_outputs` empty so `azo-subagents` accepts optional `acquired_fulltext`
+    // and `acquired_abstract` outputs alongside `verification_report`; we validate
+    // `verification_report` strictly in `finalize_verifier_run`.
     let contract = ChildContractWire {
         job_id: job_id.to_string(),
         contract_seq: 1,
@@ -722,7 +771,7 @@ pub fn handle_verify_fetch_source_io(
         root_session_id: root_sid,
         tree_depth: 1,
         task_name: Some(format!("Verify {source_id}")),
-        expected_outputs: vec![String::from("verification_report")],
+        expected_outputs: Vec::new(),
         working_directory: if cwd.is_empty() { None } else { Some(cwd) },
         model_profile_override: if profile.is_empty() {
             None
@@ -789,19 +838,80 @@ pub fn handle_verify_fetch_source_io(
                     ("child_session_id", json_str(child_sid)),
                 ]),
             );
-            rt.save();
+            true
         }
         Err(_) => {
             release_verifier_slot(job_id, rt);
             let mut jobs = WorkbenchJobsState::load();
             if let Some(j) = jobs.active_jobs.get_mut(job_id) {
                 j.status = String::from("failed");
+                j.active_op_id = None;
                 j.error = String::from("Failed to launch science-verifier session.");
             }
+            jobs.prune_terminal_jobs();
             jobs.save();
-            rt.save();
+            false
         }
     }
+}
+
+pub fn handle_verify_fetch_source_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let notes = meta.get("notes").and_then(JsonValue::as_str).unwrap_or("");
+    let profile = meta.get("profile").and_then(JsonValue::as_str).unwrap_or("");
+    let op_status = frame
+        .get("outcome")
+        .and_then(|o| o.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    let mut jobs = WorkbenchJobsState::load();
+    let still_active = jobs
+        .active_jobs
+        .get(job_id)
+        .is_some_and(|j| j.is_active() && j.status != "cancelling");
+    if op_status != "completed" || !still_active {
+        release_verifier_slot(job_id, rt);
+        if let Some(j) = jobs.active_jobs.get_mut(job_id)
+            && j.is_active()
+        {
+            j.status = if op_status == "cancelled" {
+                String::from("cancelled")
+            } else {
+                String::from("failed")
+            };
+            j.active_op_id = None;
+            j.error = format!("Source fetch {op_status} before verifier launch.");
+        }
+        jobs.prune_terminal_jobs();
+        jobs.save();
+        rt.save();
+        return true;
+    }
+
+    let src = frame
+        .get("outcome")
+        .and_then(|o| o.get("res"))
+        .and_then(|r| r.get("source"))
+        .cloned()
+        .unwrap_or_else(|| json_obj([("id", json_str(source_id))]));
+    let _ = launch_verifier_with_source(job_id, source_id, child_sid, notes, profile, &src, rt);
+    rt.save();
     true
 }
 
@@ -993,7 +1103,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
 
     if kind == "interactive_reader_prepare" {
         let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
-        let source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+        let raw_source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
         let Some(r) = res else {
             emit_panel_notice(panel_id, "Failed to prepare interactive reader.");
             rt.save();
@@ -1009,6 +1119,12 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
             rt.save();
             return true;
         }
+        let source_id = r
+            .get("source")
+            .and_then(|s| s.get("id"))
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(raw_source_id);
         let mut st = WorkbenchState::load();
         let job_id = allocate_job_id("sciint", &mut st);
         st.save();
@@ -1020,15 +1136,21 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
             .and_then(JsonValue::as_str)
             .unwrap_or("fulltext");
 
-        let reader_param = stringify_json(&json_obj([
-            ("corpus_key", json_str(st.effective_corpus_key())),
-            ("source_id", json_str(source_id)),
-            ("buffer_kind", json_str(buffer_kind)),
-            ("allow_abstract_only", JsonValue::Bool(true)),
-            ("interactive", JsonValue::Bool(true)),
-            ("parent_session_id", json_str(&own_sid)),
-            ("root_session_id", json_str(&root_sid)),
-        ]));
+        let mut reader_param_obj = BTreeMap::new();
+        reader_param_obj.insert("corpus_key".into(), json_str(st.effective_corpus_key()));
+        reader_param_obj.insert("source_id".into(), json_str(source_id));
+        reader_param_obj.insert("buffer_kind".into(), json_str(buffer_kind));
+        reader_param_obj.insert("allow_abstract_only".into(), JsonValue::Bool(true));
+        reader_param_obj.insert("interactive".into(), JsonValue::Bool(true));
+        reader_param_obj.insert("parent_session_id".into(), json_str(&own_sid));
+        reader_param_obj.insert("root_session_id".into(), json_str(&root_sid));
+        if !rt.config.profile_interactive_reader.trim().is_empty() {
+            reader_param_obj.insert(
+                "profile".into(),
+                json_str(rt.config.profile_interactive_reader.trim()),
+            );
+        }
+        let reader_param = stringify_json(&JsonValue::Object(reader_param_obj));
 
         let spawn_spec = json_obj([
             (
@@ -1128,16 +1250,22 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
         .unwrap_or("");
 
     let mut st = WorkbenchState::load();
+    let existing_jobs = WorkbenchJobsState::load();
     let job_id = allocate_job_id("sciask", &mut st);
     let prev_reader = st.last_reader_by_source.get(source_id).cloned();
-    let (child_sid, is_resume) = if resume_last
+    let (child_sid, is_resume, contract_seq) = if resume_last
         && let Some(prev) = prev_reader
         && !prev.session_id.is_empty()
         && prev.text_sha256 == text_sha
+        && prev.buffer_kind == buffer_kind
+        && !existing_jobs
+            .active_jobs
+            .values()
+            .any(|j| j.is_active() && j.child_session_id == prev.session_id)
     {
-        (prev.session_id, true)
+        (prev.session_id, true, prev.contract_seq.saturating_add(1).max(2))
     } else {
-        (worker_session_id("read", &job_id, source_id), false)
+        (worker_session_id("read", &job_id, source_id), false, 1)
     };
     st.save();
 
@@ -1156,7 +1284,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
     let cwd = current_session_cwd();
     let contract = ChildContractWire {
         job_id: job_id.clone(),
-        contract_seq: 1,
+        contract_seq,
         parent_session_id: own_sid.clone(),
         root_session_id: root_sid.clone(),
         tree_depth: 1,
@@ -1174,7 +1302,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
     };
 
     let contract_b64 = encode_base64(&encode_child_contract(&contract));
-    let start_b64 = encode_base64(&encode_start_payload(1, &prompt));
+    let start_b64 = encode_base64(&encode_start_payload(contract_seq, &prompt));
 
     let mut params = BTreeMap::new();
     params.insert(
@@ -1257,6 +1385,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
                     text_sha256: text_sha.to_string(),
                     question_count: questions.len() as u64,
                     is_resume,
+                    contract_seq,
                     active_op_id: Some(run_op_wire.clone()),
                     summary: format!("Reading [{source_id}] ({} question(s))...", questions.len()),
                     error: String::new(),
@@ -1275,6 +1404,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
                     ("buffer_kind", json_str(buffer_kind)),
                     ("text_sha256", json_str(text_sha)),
                     ("question_count", json_u64(questions.len() as u64)),
+                    ("contract_seq", json_u64(contract_seq)),
                 ]),
             );
             request_panel_refresh(&mut st, rt, false, false, false);
@@ -1438,6 +1568,176 @@ impl crate::subagent_wire::ChildUsageWire {
     }
 }
 
+/// Extract a JSON object from `verification_report`, stripping optional Markdown code fences
+/// (```` ```json ... ``` ````) or surrounding prose if present.
+pub fn extract_verification_report_json(raw: &str) -> Option<JsonValue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = parse_json_str(trimmed)
+        && v.as_object().is_some()
+    {
+        return Some(v);
+    }
+    // Strip ```[lang] ... ``` fences
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let body = match after_open.find('\n') {
+            Some(nl) => &after_open[nl + 1..],
+            None => after_open,
+        };
+        let body = body.trim_end();
+        let body = body.strip_suffix("```").unwrap_or(body).trim();
+        if let Ok(v) = parse_json_str(body)
+            && v.as_object().is_some()
+        {
+            return Some(v);
+        }
+    }
+    // Fallback: outermost `{ ... }` object slice
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(v) = parse_json_str(&trimmed[start..=end])
+        && v.as_object().is_some()
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn short_source_label(src: &JsonValue, fallback_id: &str) -> String {
+    let sid = src
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_id);
+    let title = src
+        .get("title")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    let year = src
+        .get("year")
+        .and_then(|y| y.as_i64().map(|n| n.to_string()).or_else(|| y.as_str().map(String::from)))
+        .unwrap_or_default();
+    if title.is_empty() {
+        format!("[{sid}]")
+    } else if year.is_empty() {
+        format!("[{sid}] \"{title}\"")
+    } else {
+        format!("[{sid}] \"{title}\" ({year})")
+    }
+}
+
+/// Format a rich verification completion interrupt from `ingest_verification`'s `res["extra"]`,
+/// matching legacy `_format_verification_interrupt` in `workers.py`.
+pub fn format_verification_interrupt(
+    extra: Option<&JsonValue>,
+    job_id: &str,
+    source_id: &str,
+    fallback_text: &str,
+) -> String {
+    let Some(ex) = extra else {
+        let body = if fallback_text.trim().is_empty() {
+            "Verification completed."
+        } else {
+            fallback_text.trim()
+        };
+        return format!("[Science verification finished | {source_id} | {job_id}]\n{body}");
+    };
+    if ex
+        .get("missing_source")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+    {
+        return format!(
+            "[Science verification: [{source_id}] -> skipped (source removed) | job={job_id}]"
+        );
+    }
+    let Some(src) = ex.get("source").filter(|v| v.as_object().is_some()) else {
+        let body = if fallback_text.trim().is_empty() {
+            "Verification completed."
+        } else {
+            fallback_text.trim()
+        };
+        return format!("[Science verification finished | {source_id} | {job_id}]\n{body}");
+    };
+    let sid = src
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(source_id);
+    let label = short_source_label(src, sid);
+    let vstatus = src
+        .get("verification_status")
+        .or_else(|| ex.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unverified");
+    let tier = src
+        .get("access_tier")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("none");
+    let job_part = if job_id.is_empty() {
+        String::new()
+    } else {
+        format!(" | job={job_id}")
+    };
+    let mut lines = vec![format!(
+        "[Science verification: {label} -> {vstatus} | access={tier}{job_part}]"
+    )];
+    if tier == "full_text" {
+        let chars = src
+            .get("fulltext_chars")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let lcount = src
+            .get("fulltext_lines")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        lines.push(format!(
+            "Full text ready: ref_{sid}_fulltext ({chars} chars, {lcount} lines)"
+        ));
+    } else if tier == "abstract_only" {
+        lines.push(format!(
+            "Abstract ready: ref_{sid}_abstract (full text not acquired)"
+        ));
+    }
+    if let Some(arr) = ex.get("updated_meta").and_then(JsonValue::as_array) {
+        let names: Vec<&str> = arr.iter().filter_map(JsonValue::as_str).collect();
+        if !names.is_empty() {
+            lines.push(format!("Metadata updated: {}", names.join(", ")));
+        }
+    }
+    if let Some(arr) = ex.get("stale_spans").and_then(JsonValue::as_array) {
+        let names: Vec<&str> = arr.iter().filter_map(JsonValue::as_str).collect();
+        if !names.is_empty() {
+            lines.push(format!(
+                "WARNING: Stale spans invalidated by updated text (re-attribute): {}",
+                names.join(", ")
+            ));
+        }
+    }
+    if let Some(warn) = ex.get("ingest_warning").and_then(JsonValue::as_str)
+        && !warn.trim().is_empty()
+    {
+        lines.push(format!("Ingestion warning: {}", warn.trim()));
+    }
+    let reason = ex
+        .get("reason")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            src.get("verification_summary")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(fallback_text.trim());
+    if !reason.is_empty() {
+        lines.push(format!("Evidence: {reason}"));
+    }
+    lines.join("\n")
+}
+
 fn finalize_verifier_run(
     job_id: &str,
     source_id: &str,
@@ -1447,26 +1747,43 @@ fn finalize_verifier_run(
     rt: &mut WorkbenchRuntime,
 ) {
     let st = WorkbenchState::load();
+    let parsed_report = if op_status != "cancelled"
+        && let Some(cr) = decoded
+        && cr.ok
+    {
+        cr.outputs
+            .get("verification_report")
+            .and_then(|raw| extract_verification_report_json(raw))
+    } else {
+        None
+    };
+
     let mut jobs = WorkbenchJobsState::load();
     if let Some(j) = jobs.active_jobs.get_mut(job_id) {
         j.active_op_id = None;
         j.finished_seq = Some(st.job_seq);
         if op_status == "cancelled" {
             j.status = String::from("cancelled");
-        } else if decoded.is_some_and(|d| d.ok) {
+        } else if parsed_report.is_some() {
             j.status = String::from("completed");
             j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
         } else {
             j.status = String::from("failed");
-            j.error = decoded
-                .and_then(|d| d.error.clone())
-                .or_else(|| {
-                    run_ok
-                        .and_then(|o| o.get("exit_reason"))
-                        .and_then(JsonValue::as_str)
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| format!("Verifier worker {op_status}."));
+            j.error = if decoded.is_some_and(|d| d.ok) {
+                String::from(
+                    "Verifier worker finished without a valid JSON verification_report output.",
+                )
+            } else {
+                decoded
+                    .and_then(|d| d.error.clone())
+                    .or_else(|| {
+                        run_ok
+                            .and_then(|o| o.get("exit_reason"))
+                            .and_then(JsonValue::as_str)
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| format!("Verifier worker {op_status}."))
+            };
         }
     }
     jobs.prune_terminal_jobs();
@@ -1488,32 +1805,29 @@ fn finalize_verifier_run(
         json_str(&rt.config.pdf_text_command),
     );
 
-    if let Some(cr) = decoded
+    if let (Some(cr), Some(rep)) = (decoded, parsed_report)
         && cr.ok
+        && op_status != "cancelled"
+        && let Some(rep_obj) = rep.as_object()
     {
         payload.insert("outcome".into(), json_str("complete"));
-        if let Some(raw_rep) = cr.outputs.get("verification_report")
-            && let Ok(rep) = parse_json_str(raw_rep.trim())
-            && let Some(rep_obj) = rep.as_object()
+        for k in [
+            "verification_status",
+            "reason",
+            "sources_consulted",
+            "source_format",
+            "content_matches_metadata",
+            "canonical_metadata",
+            "fulltext_path",
+        ] {
+            if let Some(v) = rep_obj.get(k) {
+                payload.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(abs) = rep_obj.get("abstract_text").and_then(JsonValue::as_str)
+            && !abs.trim().is_empty()
         {
-            for k in [
-                "verification_status",
-                "reason",
-                "sources_consulted",
-                "source_format",
-                "content_matches_metadata",
-                "canonical_metadata",
-                "fulltext_path",
-            ] {
-                if let Some(v) = rep_obj.get(k) {
-                    payload.insert(k.to_string(), v.clone());
-                }
-            }
-            if let Some(abs) = rep_obj.get("abstract_text").and_then(JsonValue::as_str)
-                && !abs.trim().is_empty()
-            {
-                payload.insert("acquired_abstract".into(), json_str(abs));
-            }
+            payload.insert("acquired_abstract".into(), json_str(abs));
         }
         if let Some(abs_buf) = cr.outputs.get("acquired_abstract")
             && !abs_buf.trim().is_empty()
@@ -1527,11 +1841,24 @@ fn finalize_verifier_run(
         }
     } else {
         payload.insert("outcome".into(), json_str("failed"));
-        let err = decoded
-            .and_then(|d| d.error.as_deref())
-            .unwrap_or("Verification worker exited without a report.");
+        let err = if op_status == "cancelled" {
+            "Verification cancelled before completion."
+        } else if decoded.is_some_and(|d| d.ok) {
+            "Verification worker exited without a valid JSON verification_report."
+        } else {
+            decoded
+                .and_then(|d| d.error.as_deref())
+                .unwrap_or("Verification worker exited without a report.")
+        };
         payload.insert("reason".into(), json_str(err));
-        payload.insert("fallback_status".into(), json_str("failed"));
+        payload.insert(
+            "fallback_status".into(),
+            json_str(if op_status == "cancelled" {
+                "unverified"
+            } else {
+                "failed"
+            }),
+        );
     }
 
     if let Ok(mut_op) = submit_json(
@@ -1573,10 +1900,16 @@ pub fn handle_verify_ingest_cas_io(
     if let Some(summary) = res.and_then(|r| r.get("summary")) {
         sync_summary_and_reproject(&mut st, summary);
     }
-    let result_text = res
+    let fallback_text = res
         .and_then(|r| r.get("result_text"))
         .and_then(JsonValue::as_str)
-        .unwrap_or("Verification completed.");
+        .unwrap_or("");
+    let body = format_verification_interrupt(
+        res.and_then(|r| r.get("extra")),
+        job_id,
+        source_id,
+        fallback_text,
+    );
     request_panel_refresh(&mut st, rt, false, false, false);
     rt.save();
 
@@ -1585,12 +1918,7 @@ pub fn handle_verify_ingest_cas_io(
         &json_obj([
             ("channel", json_str(CHANNEL_SCIENCE)),
             ("source", json_str(job_id)),
-            (
-                "body",
-                json_str(format!(
-                    "[Science verification finished | {source_id} | {job_id}]\n{result_text}"
-                )),
-            ),
+            ("body", json_str(body)),
             ("metadata", json_obj([])),
         ]),
     );
@@ -1622,6 +1950,11 @@ fn finalize_reader_run(
         .get("question_count")
         .and_then(JsonValue::as_u64)
         .unwrap_or(1);
+    let contract_seq = meta
+        .get("contract_seq")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(1)
+        .max(1);
 
     let mut st = WorkbenchState::load();
     let mut jobs = WorkbenchJobsState::load();
@@ -1657,6 +1990,7 @@ fn finalize_reader_run(
                 session_id: child_sid.to_string(),
                 text_sha256: text_sha.to_string(),
                 buffer_kind: buffer_kind.to_string(),
+                contract_seq,
             },
         );
         st.save();
@@ -1690,8 +2024,6 @@ fn finalize_reader_run(
             j.error = report_body.clone();
         }
     }
-    jobs.pending_reader_reports
-        .insert(job_id.to_string(), report_body.clone());
     jobs.prune_terminal_jobs();
     jobs.save();
 
@@ -1913,14 +2245,29 @@ pub fn handle_reconcile_inspect_io(
                 ("after_seq", json_u64(0)),
             ]),
         ) {
+            let watch_wire = watch_op.to_wire();
+            if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+                j.active_op_id = Some(watch_wire.clone());
+                jobs.save();
+            }
             rt.in_flight_ops.insert(
-                watch_op.to_wire(),
+                watch_wire,
                 json_obj([
                     ("kind", json_str("reconcile_watch")),
                     ("job_id", json_str(job_id)),
+                    ("child_session_id", json_str(child_sid)),
                 ]),
             );
         }
+    } else if sess_status == "closed" {
+        let outcome = frame
+            .get("outcome")
+            .and_then(|o| o.get("res"))
+            .and_then(|r| r.get("ok"))
+            .and_then(|ok| ok.get("session"))
+            .and_then(|s| s.get("status"))
+            .and_then(|st| st.get("outcome"));
+        finalize_reconciled_job(job_id, "completed", outcome, rt);
     } else if let Some(j) = jobs.active_jobs.get_mut(job_id) {
         j.status = String::from("orphaned");
         j.active_op_id = None;
@@ -1930,6 +2277,165 @@ pub fn handle_reconcile_inspect_io(
         jobs.save();
     }
     rt.save();
+    true
+}
+
+fn finalize_reconciled_job(
+    job_id: &str,
+    op_status: &str,
+    outcome_opt: Option<&JsonValue>,
+    rt: &mut WorkbenchRuntime,
+) {
+    let jobs = WorkbenchJobsState::load();
+    let Some(job) = jobs.active_jobs.get(job_id).cloned() else {
+        return;
+    };
+    if !job.is_active() {
+        return;
+    }
+    let decoded = outcome_opt
+        .and_then(|oc| oc.get("output_base64"))
+        .and_then(JsonValue::as_str)
+        .and_then(|b64| decode_base64(b64).ok())
+        .and_then(|bytes| decode_child_result(&bytes).ok());
+
+    if let Some(ref cr) = decoded {
+        let usage_kind = if job.job_type == "verify" {
+            "science_verifier"
+        } else {
+            "science_reader"
+        };
+        for u in &cr.usage_entries {
+            let _ = emit_json(
+                "l3.usage.record_child",
+                &json_obj([
+                    ("kind", json_str(usage_kind)),
+                    ("child_session_id", json_str(&job.child_session_id)),
+                    (
+                        "target",
+                        json_obj([
+                            ("provider", json_str(&u.target_provider())),
+                            ("api", json_str(&u.api)),
+                            ("endpoint", json_str(&u.endpoint)),
+                            ("model", json_str(&u.model)),
+                        ]),
+                    ),
+                    (
+                        "usage",
+                        json_obj([
+                            ("fresh_input", json_u64(u.fresh_input)),
+                            ("cached_input", json_u64(u.cached_input)),
+                            ("cache_creation", json_u64(u.cache_creation)),
+                            ("output", json_u64(u.output)),
+                            ("reasoning", json_u64(u.reasoning)),
+                        ]),
+                    ),
+                    ("llm_calls", json_u64(u.llm_calls)),
+                    ("jobs", json_u64(u.jobs.max(1))),
+                ]),
+            );
+        }
+    }
+
+    if job.job_type == "verify" {
+        finalize_verifier_run(
+            job_id,
+            &job.source_id,
+            op_status,
+            None,
+            decoded.as_ref(),
+            rt,
+        );
+    } else if job.job_type == "ask" {
+        let meta = json_obj([
+            ("job_id", json_str(job_id)),
+            ("source_id", json_str(&job.source_id)),
+            ("child_session_id", json_str(&job.child_session_id)),
+            ("buffer_kind", json_str(&job.buffer_kind)),
+            ("text_sha256", json_str(&job.text_sha256)),
+            ("question_count", json_u64(job.question_count)),
+            ("contract_seq", json_u64(job.contract_seq.max(1))),
+        ]);
+        finalize_reader_run(&meta, op_status, None, decoded.as_ref(), rt);
+    }
+}
+
+/// Handle streaming & terminal frames for `ms.session.watch` (`eff_idx = 14`) during restore reconciliation.
+pub fn handle_reconcile_watch_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    let frame_kind = frame.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    let Some(meta) = rt.in_flight_ops.get(op_id_str).cloned() else {
+        return false;
+    };
+    if meta.get("kind").and_then(JsonValue::as_str) != Some("reconcile_watch") {
+        return false;
+    }
+    let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
+    let child_sid = meta
+        .get("child_session_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+
+    if frame_kind == "item" {
+        let Some(item) = frame.get("item") else {
+            return true;
+        };
+        let item_kind = item.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+        let closed_outcome: Option<Option<&JsonValue>> = match item_kind {
+            "lifecycle" => {
+                let state = item.get("state");
+                if state.and_then(|s| s.get("kind")).and_then(JsonValue::as_str) == Some("closed") {
+                    Some(state.and_then(|s| s.get("outcome")))
+                } else {
+                    None
+                }
+            }
+            "snapshot" => item
+                .get("sessions")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| {
+                    arr.iter().find(|s| {
+                        s.get("session_id").and_then(JsonValue::as_str) == Some(child_sid)
+                            || arr.len() == 1
+                    })
+                })
+                .and_then(|s| {
+                    let st = s.get("status").or_else(|| s.get("lifecycle"));
+                    if st.and_then(|v| v.get("kind")).and_then(JsonValue::as_str) == Some("closed") {
+                        Some(st.and_then(|v| v.get("outcome")))
+                    } else {
+                        None
+                    }
+                }),
+            _ => None,
+        };
+        if let Some(outcome_opt) = closed_outcome {
+            rt.in_flight_ops.remove(op_id_str);
+            if let Some(uid) = UniqueId::from_wire(op_id_str) {
+                let _ = cancel(uid);
+            }
+            finalize_reconciled_job(job_id, "completed", outcome_opt, rt);
+            rt.save();
+        }
+        return true;
+    }
+
+    if frame_kind == "terminal" {
+        rt.in_flight_ops.remove(op_id_str);
+        let op_status = frame
+            .get("outcome")
+            .and_then(|o| o.get("status"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("failed");
+        let outcome = frame.get("outcome").and_then(|o| o.get("res"));
+        finalize_reconciled_job(job_id, op_status, outcome, rt);
+        rt.save();
+        return true;
+    }
+
     true
 }
 

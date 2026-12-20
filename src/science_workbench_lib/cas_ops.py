@@ -1672,30 +1672,68 @@ def apply_panel_mutation(
             "extra": {"updated": updated},
         }
     if action == "cycle_status":
-        cycle = ("unverified", "verified", "partial", "unverifiable", "conflict")
-        updated = 0
+        source_cycle = ("unverified", "verified", "partial", "unverifiable", "conflict")
+        span_cycle = ("unverified", "supported", "disputed")
+        actor = str(payload.get("actor") or "user").strip() or "user"
+        custom_reason = str(payload.get("reason") or "").strip()
+        updated_sources = 0
+        updated_spans = 0
+        skipped_stale = 0
         last_status = ""
-        for sid in target_ids:
-            src = durable.sources.get(sid)
-            if src is None:
+        for tid in target_ids:
+            src = durable.sources.get(tid)
+            if src is not None:
+                cur = str(src.get("verification_status") or "unverified")
+                try:
+                    nxt = source_cycle[(source_cycle.index(cur) + 1) % len(source_cycle)]
+                except ValueError:
+                    nxt = source_cycle[0]
+                src["verification_status"] = nxt
+                src["status"] = nxt
+                reason_msg = custom_reason or f"Manual status override to {nxt}"
+                append_verification_log(src, status=nxt, actor=actor, reason=reason_msg)
+                updated_sources += 1
+                last_status = nxt
                 continue
-            cur = str(src.get("verification_status") or "unverified")
-            try:
-                nxt = cycle[(cycle.index(cur) + 1) % len(cycle)]
-            except ValueError:
-                nxt = cycle[0]
-            src["verification_status"] = nxt
-            src["status"] = nxt
-            append_verification_log(src, status=nxt, actor="user", reason=f"Manual status override to {nxt}")
-            updated += 1
-            last_status = nxt
+            sp = durable.spans.get(tid)
+            if sp is not None:
+                if sp.get("match_status") == "stale":
+                    skipped_stale += 1
+                    continue
+                cur = str(sp.get("verification_status") or "unverified")
+                try:
+                    nxt = span_cycle[(span_cycle.index(cur) + 1) % len(span_cycle)]
+                except ValueError:
+                    nxt = span_cycle[0]
+                sp["verification_status"] = nxt
+                if custom_reason:
+                    sp["verifier_notes"] = custom_reason
+                updated_spans += 1
+                last_status = nxt
+        total_updated = updated_sources + updated_spans
+        if updated_sources and updated_spans:
+            res_text = f"Set status -> {last_status} on {updated_sources} source(s) and {updated_spans} claim(s)."
+        elif updated_sources:
+            res_text = f"Set status -> {last_status} on {updated_sources} source(s)."
+        elif updated_spans:
+            res_text = f"Set claim status -> {last_status} on {updated_spans} claim(s)."
+        elif skipped_stale:
+            res_text = "Stale claim(s) cannot be cycled; re-attribute against updated source text first."
+        else:
+            res_text = "No sources or claims selected."
         return {
-            "mutated": updated > 0,
+            "mutated": total_updated > 0,
             "is_error": False,
-            "result_text": f"Set status -> {last_status} on {updated} source(s)." if updated else "No sources selected.",
+            "result_text": res_text,
             "written_blobs": {},
             "removed_buffers": [],
-            "extra": {"updated": updated, "status": last_status},
+            "extra": {
+                "updated": total_updated,
+                "updated_sources": updated_sources,
+                "updated_spans": updated_spans,
+                "skipped_stale": skipped_stale,
+                "status": last_status,
+            },
         }
     if action == "delete_sources":
         removed = 0

@@ -280,6 +280,7 @@ pub struct LastReaderRecord {
     pub session_id: String,
     pub text_sha256: String,
     pub buffer_kind: String,
+    pub contract_seq: u64,
 }
 
 impl LastReaderRecord {
@@ -288,6 +289,7 @@ impl LastReaderRecord {
             ("session_id", json_str(&self.session_id)),
             ("text_sha256", json_str(&self.text_sha256)),
             ("buffer_kind", json_str(&self.buffer_kind)),
+            ("contract_seq", json_u64(self.contract_seq.max(1))),
         ])
     }
 
@@ -305,6 +307,11 @@ impl LastReaderRecord {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("fulltext")
                 .to_string(),
+            contract_seq: v
+                .get("contract_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1),
         })
     }
 }
@@ -484,6 +491,7 @@ pub struct WorkerJobRecord {
     pub text_sha256: String,
     pub question_count: u64,
     pub is_resume: bool,
+    pub contract_seq: u64,
     pub active_op_id: Option<String>,
     pub summary: String,
     pub error: String,
@@ -520,6 +528,7 @@ impl WorkerJobRecord {
         m.insert("text_sha256".into(), json_str(&self.text_sha256));
         m.insert("question_count".into(), json_u64(self.question_count));
         m.insert("is_resume".into(), JsonValue::Bool(self.is_resume));
+        m.insert("contract_seq".into(), json_u64(self.contract_seq.max(1)));
         if let Some(ref op) = self.active_op_id {
             m.insert("active_op_id".into(), json_str(op));
         }
@@ -588,6 +597,11 @@ impl WorkerJobRecord {
                 .get("is_resume")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
+            contract_seq: v
+                .get("contract_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(1)
+                .max(1),
             active_op_id: v
                 .get("active_op_id")
                 .and_then(JsonValue::as_str)
@@ -641,6 +655,25 @@ impl WorkbenchJobsState {
         let remove_count = terminal.len() - MAX_TERMINAL_JOBS;
         for (jid, _) in terminal.into_iter().take(remove_count) {
             self.active_jobs.remove(&jid);
+        }
+    }
+
+    pub fn prune_scan_plans(&mut self, max_plans: usize) {
+        if self.scan_plans.len() <= max_plans {
+            return;
+        }
+        let mut keys: Vec<(String, u64)> = self
+            .scan_plans
+            .iter()
+            .map(|(k, v)| {
+                let seq = v.get("saved_seq").and_then(JsonValue::as_u64).unwrap_or(0);
+                (k.clone(), seq)
+            })
+            .collect();
+        keys.sort_by_key(|(_, seq)| *seq);
+        let remove_count = keys.len().saturating_sub(max_plans);
+        for (k, _) in keys.into_iter().take(remove_count) {
+            self.scan_plans.remove(&k);
         }
     }
 
@@ -786,6 +819,24 @@ impl WorkbenchRuntime {
 
     pub fn save(&self) {
         let _ = state_put_json(SLICE_RUNTIME, &self.to_json());
+    }
+
+    pub fn put_virtual_buffer(&mut self, id: &str, text: &str) {
+        const MAX_CACHED_ITEM_VBUFS: usize = 24;
+        self.virtual_buffers.insert(id.to_string(), text.to_string());
+        let is_index = |k: &str| matches!(k, "science_sources" | "science_spans" | "science_notes");
+        let item_keys: Vec<String> = self
+            .virtual_buffers
+            .keys()
+            .filter(|k| !is_index(k) && k.as_str() != id)
+            .cloned()
+            .collect();
+        if item_keys.len() >= MAX_CACHED_ITEM_VBUFS {
+            let remove_n = item_keys.len() + 1 - MAX_CACHED_ITEM_VBUFS;
+            for old_k in item_keys.into_iter().take(remove_n) {
+                self.virtual_buffers.remove(&old_k);
+            }
+        }
     }
 
     pub fn tools_available(&self, write: bool) -> bool {

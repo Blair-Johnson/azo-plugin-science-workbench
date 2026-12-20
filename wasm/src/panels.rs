@@ -86,6 +86,24 @@ pub fn request_panel_refresh(
     focus_sources: bool,
     focus_catalog: bool,
 ) {
+    request_panel_refresh_with_navigate(
+        st,
+        rt,
+        bump_seq,
+        focus_sources,
+        focus_catalog,
+        None,
+    );
+}
+
+pub fn request_panel_refresh_with_navigate(
+    st: &mut WorkbenchState,
+    rt: &mut WorkbenchRuntime,
+    bump_seq: bool,
+    focus_sources: bool,
+    focus_catalog: bool,
+    pending_navigate: Option<(&str, Option<&str>, Option<&str>)>,
+) {
     if rt.is_rlm_bridge || st.active_view == "none" {
         return;
     }
@@ -112,13 +130,22 @@ pub fn request_panel_refresh(
         ("panels", JsonValue::Array(panels)),
     ]);
     if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
-        rt.in_flight_ops.insert(
-            op_id.to_wire(),
-            json_obj([
-                ("kind", json_str("render_panels")),
-                ("active_view", json_str(&st.active_view)),
-            ]),
-        );
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("kind".into(), json_str("render_panels"));
+        meta.insert("active_view".into(), json_str(&st.active_view));
+        if let Some((nav_panel, nav_tab, nav_item)) = pending_navigate {
+            let mut nav = std::collections::BTreeMap::new();
+            nav.insert("panel_id".into(), json_str(nav_panel));
+            if let Some(t) = nav_tab {
+                nav.insert("tab_id".into(), json_str(t));
+            }
+            if let Some(i) = nav_item {
+                nav.insert("item_id".into(), json_str(i));
+            }
+            meta.insert("pending_navigate".into(), JsonValue::Object(nav));
+        }
+        rt.in_flight_ops
+            .insert(op_id.to_wire(), JsonValue::Object(meta));
         rt.save();
     }
 }
@@ -355,10 +382,12 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
             st.active_catalog_tab = target_tab.to_string();
             st.active_view = String::from("full");
             st.save();
-            request_panel_refresh(&mut st, &mut rt, true, false, true);
-            if !item_id.trim().is_empty() {
-                emit_panel_navigate(PANEL_CATALOG_ID, Some(target_tab), Some(item_id.trim()));
-            }
+            let pending_nav = if !item_id.trim().is_empty() {
+                Some((PANEL_CATALOG_ID, Some(target_tab), Some(item_id.trim())))
+            } else {
+                None
+            };
+            request_panel_refresh_with_navigate(&mut st, &mut rt, true, false, true, pending_nav);
         }
         "open_split" | "show_sources" => {
             close_panel(PANEL_CATALOG_ID);
@@ -445,14 +474,18 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
             );
         }
         "ask_interactive" => {
-            let sid = source_targets.first().cloned().unwrap_or_default();
-            if sid.is_empty() {
-                let msg = "Select a source with tracked full text or abstract to open an interactive reader.";
+            let target_id = source_targets
+                .first()
+                .or_else(|| span_targets.first())
+                .cloned()
+                .unwrap_or_default();
+            if target_id.is_empty() {
+                let msg = "Select a source or claim with tracked full text or abstract to open an interactive reader.";
                 emit_panel_notice(panel_id, msg);
                 let _ = emit_json("l3.frontend.set_notice", &json_str(msg));
                 return true;
             }
-            crate::workers::launch_interactive_reader(&sid, panel_id);
+            crate::workers::launch_interactive_reader(&target_id, panel_id);
         }
         "mark_supported" => {
             if span_targets.is_empty() {
@@ -521,10 +554,15 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
                     && panel_id == PANEL_CATALOG_ID
                     && st.active_catalog_tab == "bibtex");
             let mut req_args = std::collections::BTreeMap::new();
-            if !on_bib_tab && !source_targets.is_empty() {
+            let bib_targets: Vec<String> = if !source_targets.is_empty() {
+                source_targets.clone()
+            } else {
+                span_targets.clone()
+            };
+            if !on_bib_tab && !bib_targets.is_empty() {
                 req_args.insert(
                     "source_ids".into(),
-                    JsonValue::Array(source_targets.iter().map(json_str).collect()),
+                    JsonValue::Array(bib_targets.iter().map(json_str).collect()),
                 );
             }
             let req = json_obj([
@@ -552,10 +590,15 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
             let export_path = resolve_export_path(raw_path);
             let mut req_args = std::collections::BTreeMap::new();
             req_args.insert("export_path".into(), json_str(&export_path));
-            if !source_targets.is_empty() {
+            let bib_targets: Vec<String> = if !source_targets.is_empty() {
+                source_targets.clone()
+            } else {
+                span_targets.clone()
+            };
+            if !bib_targets.is_empty() {
                 req_args.insert(
                     "source_ids".into(),
-                    JsonValue::Array(source_targets.iter().map(json_str).collect()),
+                    JsonValue::Array(bib_targets.iter().map(json_str).collect()),
                 );
             }
             let req = json_obj([

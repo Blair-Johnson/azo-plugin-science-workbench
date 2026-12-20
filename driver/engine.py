@@ -884,6 +884,16 @@ def handle_query(req: Mapping[str, Any]) -> dict[str, Any]:
 
     if action == "get_source_for_reader":
         sid = str(args.get("source_id") or "").strip()
+        if sid.startswith("span_"):
+            meta_durable, _rt0, _cv0, _ = _load_corpus_for_read(
+                state_root=state_root,
+                project_name=project_name,
+                corpus_key=corpus_key,
+                hydrate="none",
+            )
+            sp = meta_durable.spans.get(sid)
+            if sp is not None and sp.get("source_id"):
+                sid = str(sp["source_id"]).strip()
         durable, rt, cas_ver, _ = _load_corpus_for_read(
             state_root=state_root,
             project_name=project_name,

@@ -387,7 +387,7 @@ def main() -> int:
     except Exception:
         pass
 
-    arxiv_delay = float(os.environ.get("AZO_SCIENCE_ARXIV_DELAY_S", "3.0"))
+    arxiv_delay = float(os.environ.get("AZO_SCIENCE_ARXIV_DELAY_S") or "3.0")
     driver = ScienceIpcDriver(arxiv_delay_s=arxiv_delay)
     try:
         return driver.serve_forever()

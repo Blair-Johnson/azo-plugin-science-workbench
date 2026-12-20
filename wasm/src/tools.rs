@@ -67,7 +67,7 @@ pub fn build_tools_catalog(rt: &WorkbenchRuntime) -> JsonValue {
     specs.push(tool_spec(
         "list_sources",
         "List registered sources in a compact index (use get_source for full details). Supports zero-cost where=\"...\", sort_by, group_by, and value breakdowns over metadata and persisted scan fields.",
-        r#"{"type":"object","properties":{"verification_status":{"type":"string"},"access_tier":{"type":"string"},"pinned_only":{"type":"boolean"},"incomplete_only":{"type":"boolean"},"tag":{"type":"string"},"exclude_tags":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"where":{"type":"string"},"sort_by":{"type":"string"},"group_by":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}}}"#,
+        r#"{"type":"object","properties":{"verification_status":{"type":"string"},"access_tier":{"type":"string"},"pinned_only":{"type":"boolean"},"incomplete_only":{"type":"boolean"},"tag":{"type":"string"},"exclude_tags":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"where":{"type":"string"},"sort_by":{"type":"string"},"group_by":{"type":"string"},"limit":{"type":"integer","minimum":0,"maximum":500}}}"#,
         "read_only",
     ));
     specs.push(tool_spec(
@@ -563,6 +563,11 @@ pub fn handle_tool_cancel(payload: &JsonValue, rt: &mut WorkbenchRuntime) {
     {
         let call = rt.active_tool_calls.remove(pos);
         if call.tool_name == "scan_abstracts" && rt.active_scans.contains_key(&call.op_id) {
+            if let Some(run) = rt.active_scans.get_mut(&call.op_id)
+                && let Some(o) = run.as_object_mut()
+            {
+                o.insert("tool_finished".into(), JsonValue::Bool(true));
+            }
             let _ = scanner::cancel_scan_jobs(rt, &call.op_id);
         } else {
             rt.in_flight_ops.remove(&call.op_id);
@@ -1070,14 +1075,25 @@ pub fn handle_buffer_guard_io(
         return false;
     };
     rt.active_tool_calls.retain(|c| c.op_id != op_id_str);
+    let op_status = frame
+        .get("outcome")
+        .and_then(|o| o.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if op_status == "cancelled" {
+        rt.save();
+        return true;
+    }
     let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
     let res = frame.get("outcome").and_then(|o| o.get("res"));
 
     match kind {
         "guard_refresh_vbuf" => {
             let bid = meta.get("buffer_id").and_then(JsonValue::as_str).unwrap_or("");
-            if let Some(txt) = res.and_then(|r| r.get("text")).and_then(JsonValue::as_str) {
-                rt.virtual_buffers.insert(bid.to_string(), txt.to_string());
+            if op_status == "completed"
+                && let Some(txt) = res.and_then(|r| r.get("text")).and_then(JsonValue::as_str)
+            {
+                rt.put_virtual_buffer(bid, txt);
             } else {
                 rt.virtual_buffers.remove(bid);
             }
@@ -1092,7 +1108,8 @@ pub fn handle_buffer_guard_io(
             true
         }
         "guard_read_parent_transcript" => {
-            if let Some(txt) = res.and_then(|r| r.get("text")).and_then(JsonValue::as_str)
+            if op_status == "completed"
+                && let Some(txt) = res.and_then(|r| r.get("text")).and_then(JsonValue::as_str)
                 && !txt.is_empty()
             {
                 rt.reader_parent_transcript_text = txt.to_string();
@@ -1112,6 +1129,16 @@ pub fn handle_buffer_guard_io(
             let batch_id = meta.get("batch_id").and_then(JsonValue::as_str).unwrap_or("");
             let call_id = meta.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
             let call_index = meta.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+            if op_status != "completed" {
+                rt.save();
+                let err = frame
+                    .get("outcome")
+                    .and_then(|o| o.get("error"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("Failed to delete span buffer.");
+                emit_tool_output(batch_id, call_id, call_index, &format!("ERROR: {err}"), true);
+                return true;
+            }
             rt.virtual_buffers.remove(bid);
             let mut st = WorkbenchState::load();
             if let Some(summary) = res.and_then(|r| r.get("summary")) {

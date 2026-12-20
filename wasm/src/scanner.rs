@@ -52,6 +52,11 @@ pub fn build_scanner_llm_config(base_cfg: &JsonValue, json_schema: &JsonValue) -
         .and_then(JsonValue::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let provider = target
+        .get("provider")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
     let mut extra_obj: BTreeMap<String, JsonValue> = base_cfg
         .get("extra_json")
@@ -79,63 +84,71 @@ pub fn build_scanner_llm_config(base_cfg: &JsonValue, json_schema: &JsonValue) -
 
     let strict_schema = make_strict_json_schema(json_schema);
 
-    match api.as_str() {
-        "anthropic" => {
-            params.insert(
-                String::from("output_config"),
-                json_obj([(
-                    "format",
+    // Match `azo-driver-llm/src/contracts.rs:55-80` exactly (including provider fallback when `api` is empty).
+    let is_anthropic = api == "anthropic"
+        || api == "anthropic_messages"
+        || (provider == "anthropic" && api.is_empty());
+    let is_openai_responses = api == "openai_responses"
+        || api == "openai"
+        || api == "responses"
+        || (provider == "openai" && api.is_empty());
+    let is_gemini = api == "gemini"
+        || api == "google_genai"
+        || api == "google"
+        || ((provider == "gemini" || provider == "google") && api.is_empty());
+
+    if is_anthropic {
+        params.insert(
+            String::from("output_config"),
+            json_obj([(
+                "format",
+                json_obj([
+                    ("type", json_str("json_schema")),
+                    ("schema", strict_schema),
+                ]),
+            )]),
+        );
+    } else if is_openai_responses {
+        params.insert(
+            String::from("text"),
+            json_obj([(
+                "format",
+                json_obj([
+                    ("type", json_str("json_schema")),
+                    ("name", json_str("abstract_scan")),
+                    ("strict", JsonValue::Bool(true)),
+                    ("schema", strict_schema),
+                ]),
+            )]),
+        );
+    } else if is_gemini {
+        let mut gen_cfg = params
+            .remove("generationConfig")
+            .or_else(|| params.remove("generation_config"))
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        gen_cfg.insert(
+            String::from("responseMimeType"),
+            json_str("application/json"),
+        );
+        gen_cfg.insert(String::from("responseJsonSchema"), json_schema.clone());
+        params.insert(String::from("generationConfig"), JsonValue::Object(gen_cfg));
+    } else {
+        // openai_compat / chat completions
+        params.insert(
+            String::from("response_format"),
+            json_obj([
+                ("type", json_str("json_schema")),
+                (
+                    "json_schema",
                     json_obj([
-                        ("type", json_str("json_schema")),
-                        ("schema", strict_schema),
-                    ]),
-                )]),
-            );
-        }
-        "openai_responses" | "responses" => {
-            params.insert(
-                String::from("text"),
-                json_obj([(
-                    "format",
-                    json_obj([
-                        ("type", json_str("json_schema")),
                         ("name", json_str("abstract_scan")),
                         ("strict", JsonValue::Bool(true)),
                         ("schema", strict_schema),
                     ]),
-                )]),
-            );
-        }
-        "gemini" => {
-            let mut gen_cfg = params
-                .remove("generationConfig")
-                .or_else(|| params.remove("generation_config"))
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            gen_cfg.insert(
-                String::from("responseMimeType"),
-                json_str("application/json"),
-            );
-            gen_cfg.insert(String::from("responseJsonSchema"), json_schema.clone());
-            params.insert(String::from("generationConfig"), JsonValue::Object(gen_cfg));
-        }
-        _ => {
-            // openai_compat / chat completions
-            params.insert(
-                String::from("response_format"),
-                json_obj([
-                    ("type", json_str("json_schema")),
-                    (
-                        "json_schema",
-                        json_obj([
-                            ("name", json_str("abstract_scan")),
-                            ("strict", JsonValue::Bool(true)),
-                            ("schema", strict_schema),
-                        ]),
-                    ),
-                ]),
-            );
-        }
+                ),
+            ]),
+        );
     }
 
     extra_obj.insert(String::from("params"), JsonValue::Object(params));
@@ -473,14 +486,18 @@ pub fn handle_scan_plan_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbenc
         .to_string();
     if !plan_id.is_empty() {
         let mut jobs = WorkbenchJobsState::load();
+        jobs.scan_seq = jobs.scan_seq.saturating_add(1);
+        let saved_seq = jobs.scan_seq;
         jobs.scan_plans.insert(
             plan_id.clone(),
             json_obj([
                 ("plan_id", json_str(&plan_id)),
+                ("saved_seq", json_u64(saved_seq)),
                 ("plan", res.get("plan").cloned().unwrap_or(JsonValue::Null)),
                 ("items", res.get("items").cloned().unwrap_or(JsonValue::Array(Vec::new()))),
             ]),
         );
+        jobs.prune_scan_plans(16);
         jobs.save();
         if let Some(md) = res.get("plan_buffer_markdown").and_then(JsonValue::as_str)
             && !md.is_empty()
@@ -506,7 +523,7 @@ fn execute_frozen_plan(
     rt: &mut WorkbenchRuntime,
 ) {
     let mut jobs = WorkbenchJobsState::load();
-    let Some(stored) = jobs.scan_plans.get(plan_id).cloned() else {
+    let Some(stored) = jobs.scan_plans.remove(plan_id) else {
         finish_tool_call(
             batch_id,
             call_id,
@@ -523,6 +540,9 @@ fn execute_frozen_plan(
         match resolve_scanner_llm_config(&rt.config.profile_scanner) {
             Ok(v) => v,
             Err(e) => {
+                // Restore plan if profile resolution failed so the user can fix /config and retry.
+                jobs.scan_plans.insert(plan_id.to_string(), stored);
+                jobs.save();
                 finish_tool_call(
                     batch_id,
                     call_id,
@@ -823,8 +843,8 @@ pub fn handle_llm_finished(payload: &JsonValue, rt: &mut WorkbenchRuntime) -> bo
             );
         }
     } else if kind == "cancelled" {
-        rt.save();
         maybe_finalize_scan(rt, &run_key);
+        rt.save();
         return true;
     } else {
         err_msg = Some(
@@ -1003,42 +1023,175 @@ fn cancel_inflight_llm_calls(rt: &mut WorkbenchRuntime, run_key: &str, reason: &
     let call_ids: Vec<String> = rt
         .llm_call_to_scan
         .iter()
-        .filter(|(_, v)| v.as_array().and_then(|a| a.first()).and_then(JsonValue::as_str) == Some(run_key))
+        .filter(|(_, v)| {
+            v.as_array()
+                .and_then(|a| a.first())
+                .and_then(JsonValue::as_str)
+                == Some(run_key)
+        })
         .map(|(k, _)| k.clone())
         .collect();
-    for cid in call_ids {
+    for cid in &call_ids {
+        rt.llm_call_to_scan.remove(cid);
         let _ = emit_json(
             "l1.llm.cancel",
-            &json_obj([("call_id", json_str(&cid)), ("reason", json_str(reason))]),
+            &json_obj([("call_id", json_str(cid)), ("reason", json_str(reason))]),
         );
+    }
+
+    // `l1.llm.cancel` does not emit `l1.llm.finished`, so remove cancelled calls AND cancel
+    // any in-flight `val:<op_wire>` validation queries immediately so `maybe_finalize_scan` unblocks.
+    let mut val_ops_to_cancel: Vec<String> = Vec::new();
+    if let Some(run) = rt.active_scans.get_mut(run_key)
+        && let Some(inf) = run.get_mut("in_flight").and_then(JsonValue::as_object_mut)
+    {
+        for cid in &call_ids {
+            inf.remove(cid);
+        }
+        let val_keys: Vec<String> = inf
+            .keys()
+            .filter(|k| k.starts_with("val:"))
+            .cloned()
+            .collect();
+        for vk in val_keys {
+            inf.remove(&vk);
+            if let Some(op_wire) = vk.strip_prefix("val:") {
+                val_ops_to_cancel.push(op_wire.to_string());
+            }
+        }
+    }
+    for op_wire in val_ops_to_cancel {
+        rt.in_flight_ops.remove(&op_wire);
+        if let Some(uid) = UniqueId::from_wire(&op_wire) {
+            let _ = cancel(uid);
+        }
     }
 }
 
-fn maybe_finalize_scan(rt: &mut WorkbenchRuntime, run_key: &str) {
-    let done = rt.active_scans.get(run_key).is_some_and(|run| {
-        let q_empty = run
-            .get("queue")
-            .and_then(JsonValue::as_array)
-            .is_none_or(Vec::is_empty);
-        let inf_empty = run
-            .get("in_flight")
-            .and_then(JsonValue::as_object)
-            .is_none_or(BTreeMap::is_empty);
-        q_empty && inf_empty
-    });
-    if !done {
-        return;
+fn deliver_scan_terminal_output(
+    run_key: &str,
+    run: &JsonValue,
+    text: &str,
+    is_error: bool,
+) {
+    let detached = run
+        .get("detached")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let tool_finished = run
+        .get("tool_finished")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if detached {
+        let _ = emit_json(
+            "l1.interrupts.enqueue",
+            &json_obj([
+                ("channel", json_str(CHANNEL_SCIENCE)),
+                ("source", json_str(run_key)),
+                (
+                    "body",
+                    json_str(format!("[scan_abstracts | {run_key}]\n{text}")),
+                ),
+                ("metadata", json_obj([])),
+            ]),
+        );
+    } else if !tool_finished {
+        let batch_id = run.get("batch_id").and_then(JsonValue::as_str).unwrap_or("");
+        let call_id = run.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
+        let call_index = run.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
+        finish_tool_call(batch_id, call_id, call_index, text, is_error);
     }
+}
+
+fn build_scan_save_payload(run: &JsonValue) -> Option<JsonValue> {
+    let plan = run.get("plan").unwrap_or(&JsonValue::Null);
+    let save_fields = plan
+        .get("save_fields")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(true);
+    let tag_matches = plan
+        .get("tag_matches")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    let filter_field = plan
+        .get("filter_field")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+    let field_prefix = plan
+        .get("field_prefix")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let results = run
+        .get("results")
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut fields_by_source = BTreeMap::new();
+    let mut matched_ids = Vec::new();
+    for entry in &results {
+        let sid = entry
+            .get("source_id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .trim();
+        if sid.is_empty() {
+            continue;
+        }
+        if let Some(data) = entry.get("data")
+            && data.as_object().is_some_and(|m| !m.is_empty())
+        {
+            if save_fields {
+                fields_by_source.insert(sid.to_string(), data.clone());
+            }
+            if !filter_field.is_empty()
+                && matches!(data.get(filter_field), Some(JsonValue::Bool(true)))
+            {
+                matched_ids.push(json_str(sid));
+            }
+        }
+    }
+
+    let has_fields = save_fields && !fields_by_source.is_empty();
+    let has_tags = !tag_matches.is_empty() && !matched_ids.is_empty();
+    if !has_fields && !has_tags {
+        return None;
+    }
+
+    let mut mut_payload = BTreeMap::new();
+    if has_fields {
+        mut_payload.insert(
+            "fields_by_source".into(),
+            JsonValue::Object(fields_by_source),
+        );
+        if !field_prefix.is_empty() {
+            mut_payload.insert("field_prefix".into(), json_str(field_prefix));
+        }
+    }
+    if has_tags {
+        mut_payload.insert("source_ids".into(), JsonValue::Array(matched_ids));
+        mut_payload.insert(
+            "add_tags".into(),
+            JsonValue::Array(vec![json_str(tag_matches)]),
+        );
+    }
+    Some(JsonValue::Object(mut_payload))
+}
+
+fn submit_format_scan_results(
+    rt: &mut WorkbenchRuntime,
+    run_key: &str,
+    tagged_ids: Vec<JsonValue>,
+    fields_saved_ids: Vec<JsonValue>,
+    tag_error: &str,
+) {
     let Some(run) = rt.active_scans.get(run_key).cloned() else {
         return;
     };
-    if let Some(tid) = run.get("timer_op_id").and_then(JsonValue::as_str)
-        && let Some(uid) = UniqueId::from_wire(tid)
-    {
-        let _ = cancel(uid);
-        rt.in_flight_ops.remove(tid);
-    }
-
     let plan = run.get("plan").cloned().unwrap_or(JsonValue::Null);
     let results = run
         .get("results")
@@ -1091,6 +1244,8 @@ fn maybe_finalize_scan(rt: &mut WorkbenchRuntime, run_key: &str) {
                     .unwrap_or(""),
             ),
         ),
+        ("tagged_ids", JsonValue::Array(tagged_ids)),
+        ("fields_saved_ids", JsonValue::Array(fields_saved_ids)),
         (
             "field_prefix",
             json_str(
@@ -1099,6 +1254,7 @@ fn maybe_finalize_scan(rt: &mut WorkbenchRuntime, run_key: &str) {
                     .unwrap_or(""),
             ),
         ),
+        ("tag_error", json_str(tag_error)),
         (
             "sort_by",
             json_str(plan.get("sort_by").and_then(JsonValue::as_str).unwrap_or("")),
@@ -1134,19 +1290,184 @@ fn maybe_finalize_scan(rt: &mut WorkbenchRuntime, run_key: &str) {
         ("action", json_str("format_scan_results")),
         (
             "corpus_key",
-            json_str(run.get("corpus_key").and_then(JsonValue::as_str).unwrap_or("default")),
+            json_str(
+                run.get("corpus_key")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("default"),
+            ),
         ),
         ("args", fmt_args),
     ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
-        rt.in_flight_ops.insert(
-            op_id.to_wire(),
-            json_obj([
-                ("kind", json_str("scan_format")),
-                ("run_key", json_str(run_key)),
-            ]),
-        );
+    match submit_json(EFFECT_QUERY, &req) {
+        Ok(op_id) => {
+            rt.in_flight_ops.insert(
+                op_id.to_wire(),
+                json_obj([
+                    ("kind", json_str("scan_format")),
+                    ("run_key", json_str(run_key)),
+                ]),
+            );
+        }
+        Err(e) => {
+            rt.active_scans.remove(run_key);
+            rt.active_tool_calls.retain(|c| c.op_id != run_key);
+            mark_status_dirty();
+            deliver_scan_terminal_output(
+                run_key,
+                &run,
+                &format!("ERROR: Failed to format scan_abstracts results: {e}"),
+                true,
+            );
+        }
     }
+}
+
+fn maybe_finalize_scan(rt: &mut WorkbenchRuntime, run_key: &str) {
+    let can_finalize = rt.active_scans.get(run_key).is_some_and(|run| {
+        if run
+            .get("finalizing")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let q_empty = run
+            .get("queue")
+            .and_then(JsonValue::as_array)
+            .is_none_or(Vec::is_empty);
+        let inf_empty = run
+            .get("in_flight")
+            .and_then(JsonValue::as_object)
+            .is_none_or(BTreeMap::is_empty);
+        q_empty && inf_empty
+    });
+    if !can_finalize {
+        return;
+    }
+
+    if let Some(run_mut) = rt.active_scans.get_mut(run_key)
+        && let Some(o) = run_mut.as_object_mut()
+    {
+        o.insert("finalizing".into(), JsonValue::Bool(true));
+    }
+
+    let Some(run) = rt.active_scans.get(run_key).cloned() else {
+        return;
+    };
+    if let Some(tid) = run.get("timer_op_id").and_then(JsonValue::as_str)
+        && let Some(uid) = UniqueId::from_wire(tid)
+    {
+        let _ = cancel(uid);
+        rt.in_flight_ops.remove(tid);
+    }
+
+    // Persist extracted fields & optional tags onto CAS BEFORE formatting results so
+    // `tagged_ids` / `fields_saved_ids` / `tag_error` appear accurately in the summary.
+    if !rt.rlm_readonly
+        && let Some(mut_payload) = build_scan_save_payload(&run)
+    {
+        let corpus_key = run
+            .get("corpus_key")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("default");
+        match submit_json(
+            EFFECT_CAS_MUTATE,
+            &json_obj([
+                ("corpus_key", json_str(corpus_key)),
+                ("op", json_str("save_scan_fields")),
+                ("payload", mut_payload),
+            ]),
+        ) {
+            Ok(mut_op) => {
+                rt.in_flight_ops.insert(
+                    mut_op.to_wire(),
+                    json_obj([
+                        ("kind", json_str("scan_save_fields")),
+                        ("run_key", json_str(run_key)),
+                    ]),
+                );
+                return;
+            }
+            Err(e) => {
+                submit_format_scan_results(
+                    rt,
+                    run_key,
+                    Vec::new(),
+                    Vec::new(),
+                    &format!("Failed to persist scan fields/tags: {e}"),
+                );
+                return;
+            }
+        }
+    }
+
+    submit_format_scan_results(rt, run_key, Vec::new(), Vec::new(), "");
+}
+
+pub fn handle_scan_save_fields_io(
+    op_id_str: &str,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) -> bool {
+    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+        return true;
+    }
+    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
+        return false;
+    };
+    let run_key = meta
+        .get("run_key")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let op_status = frame
+        .get("outcome")
+        .and_then(|o| o.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+
+    let mut tagged_ids = Vec::new();
+    let mut fields_saved_ids = Vec::new();
+    let mut tag_error = String::new();
+
+    if op_status == "completed"
+        && let Some(r) = res
+    {
+        if let Some(summary) = r.get("summary") {
+            let mut st = WorkbenchState::load();
+            sync_summary_and_reproject(&mut st, summary);
+            request_panel_refresh(&mut st, rt, false, false, false);
+        }
+        if r.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false) {
+            tag_error = r
+                .get("result_text")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Failed to persist scan fields/tags.")
+                .to_string();
+        }
+        if let Some(extra) = r.get("extra") {
+            if let Some(arr) = extra.get("tagged_ids").and_then(JsonValue::as_array) {
+                tagged_ids = arr.clone();
+            }
+            if let Some(arr) = extra.get("fields_saved_ids").and_then(JsonValue::as_array) {
+                fields_saved_ids = arr.clone();
+            }
+        }
+    } else {
+        tag_error = frame
+            .get("outcome")
+            .and_then(|o| o.get("error"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Failed to persist scan fields/tags.")
+            .to_string();
+    }
+
+    if !run_key.is_empty() && rt.active_scans.contains_key(&run_key) {
+        submit_format_scan_results(rt, &run_key, tagged_ids, fields_saved_ids, &tag_error);
+    }
+    rt.save();
+    true
 }
 
 pub fn handle_scan_format_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRuntime) -> bool {
@@ -1156,19 +1477,44 @@ pub fn handle_scan_format_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
     let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
         return false;
     };
-    let run_key = meta.get("run_key").and_then(JsonValue::as_str).unwrap_or("").to_string();
+    let run_key = meta
+        .get("run_key")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
     let Some(run) = rt.active_scans.remove(&run_key) else {
         rt.save();
         return true;
     };
     rt.active_tool_calls.retain(|c| c.op_id != run_key);
 
-    let res = frame.get("outcome").and_then(|o| o.get("res"));
-    let text = res
-        .and_then(|r| r.get("text"))
+    let op_status = frame
+        .get("outcome")
+        .and_then(|o| o.get("status"))
         .and_then(JsonValue::as_str)
-        .unwrap_or("Scan completed.")
-        .to_string();
+        .unwrap_or("");
+    let res = frame.get("outcome").and_then(|o| o.get("res"));
+
+    let (text, is_error) = if op_status != "completed" {
+        let err = frame
+            .get("outcome")
+            .and_then(|o| o.get("error"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Scan result formatting failed.");
+        (format!("ERROR: {err}"), true)
+    } else {
+        let res_err = res
+            .and_then(|r| r.get("is_error"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let txt = res
+            .and_then(|r| r.get("text"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("Scan completed.")
+            .to_string();
+        (txt, res_err)
+    };
+
     let md = res
         .and_then(|r| r.get("results_buffer_markdown"))
         .and_then(JsonValue::as_str)
@@ -1185,115 +1531,9 @@ pub fn handle_scan_format_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
         );
     }
 
-    // Persist extracted fields & optional tags onto CAS (skipped on rlm_readonly)
-    let plan = run.get("plan").cloned().unwrap_or(JsonValue::Null);
-    let save_fields = plan
-        .get("save_fields")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(true);
-    let tag_matches = plan
-        .get("tag_matches")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-    let field_prefix = plan
-        .get("field_prefix")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
-
-    if !rt.rlm_readonly
-        && let Some(r) = res
-    {
-        let fields_by_source = r.get("fields_by_source").cloned().unwrap_or_else(|| json_obj([]));
-        let matched_ids = r
-            .get("matched_ids")
-            .cloned()
-            .unwrap_or_else(|| JsonValue::Array(Vec::new()));
-        let has_fields = save_fields
-            && fields_by_source
-                .as_object()
-                .is_some_and(|m| !m.is_empty());
-        let has_tags = !tag_matches.is_empty()
-            && matched_ids.as_array().is_some_and(|a| !a.is_empty());
-        if has_fields || has_tags {
-            let mut mut_payload = BTreeMap::new();
-            if has_fields {
-                mut_payload.insert("fields_by_source".into(), fields_by_source);
-                if !field_prefix.is_empty() {
-                    mut_payload.insert("field_prefix".into(), json_str(field_prefix));
-                }
-            }
-            if has_tags {
-                mut_payload.insert("source_ids".into(), matched_ids);
-                mut_payload.insert(
-                    "add_tags".into(),
-                    JsonValue::Array(vec![json_str(tag_matches)]),
-                );
-            }
-            let corpus_key = run
-                .get("corpus_key")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("default");
-            if let Ok(mut_op) = submit_json(
-                EFFECT_CAS_MUTATE,
-                &json_obj([
-                    ("corpus_key", json_str(corpus_key)),
-                    ("op", json_str("save_scan_fields")),
-                    ("payload", JsonValue::Object(mut_payload)),
-                ]),
-            ) {
-                rt.in_flight_ops.insert(
-                    mut_op.to_wire(),
-                    json_obj([("kind", json_str("scan_save_fields"))]),
-                );
-            }
-        }
-    }
-
-    let detached = run
-        .get("detached")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
     rt.save();
     mark_status_dirty();
-
-    if detached {
-        let _ = emit_json(
-            "l1.interrupts.enqueue",
-            &json_obj([
-                ("channel", json_str(CHANNEL_SCIENCE)),
-                ("source", json_str(&run_key)),
-                ("body", json_str(format!("[scan_abstracts | {run_key}]\n{text}"))),
-                ("metadata", json_obj([])),
-            ]),
-        );
-    } else {
-        let batch_id = run.get("batch_id").and_then(JsonValue::as_str).unwrap_or("");
-        let call_id = run.get("call_id").and_then(JsonValue::as_str).unwrap_or("");
-        let call_index = run.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
-        finish_tool_call(batch_id, call_id, call_index, &text, false);
-    }
-    true
-}
-
-pub fn handle_scan_save_fields_io(
-    op_id_str: &str,
-    frame: &JsonValue,
-    rt: &mut WorkbenchRuntime,
-) -> bool {
-    if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-        return true;
-    }
-    rt.in_flight_ops.remove(op_id_str);
-    if let Some(summary) = frame
-        .get("outcome")
-        .and_then(|o| o.get("res"))
-        .and_then(|r| r.get("summary"))
-    {
-        let mut st = WorkbenchState::load();
-        sync_summary_and_reproject(&mut st, summary);
-        request_panel_refresh(&mut st, rt, false, false, false);
-    }
-    rt.save();
+    deliver_scan_terminal_output(&run_key, &run, &text, is_error);
     true
 }
 
