@@ -16,7 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent_zoo.durability import PluginStorage, atomic_write_text, file_lock
+from science_workbench_lib._compat import (
+    atomic_write_text,
+    file_lock,
+    resolve_config_dir,
+)
 
 CONFIG_PLUGIN_NAME = "science-workbench"
 
@@ -238,34 +242,37 @@ class ScienceWorkbenchConfig:
         )
 
 
-def config_path_for(state_root: str | Path | None = None) -> Path:
+def config_path_for(
+    state_root: str | Path | None = None,
+    *,
+    config_dir: str | Path | None = None,
+) -> Path:
     """Return canonical YAML config path for Science Workbench."""
-    storage = PluginStorage(
-        CONFIG_PLUGIN_NAME,
-        state_root=state_root or None,
-        config_format="yaml",
+    return (
+        resolve_config_dir(
+            state_root=state_root,
+            config_dir=config_dir,
+            plugin_name=CONFIG_PLUGIN_NAME,
+        )
+        / "config.yaml"
     )
-    return storage.config.path
 
 
 def materialize_and_load_config(
     state_root: str | Path | None = None,
+    *,
+    config_dir: str | Path | None = None,
 ) -> tuple[ScienceWorkbenchConfig, str, bool, str]:
     """Ensure default commented ``config.yaml`` exists and parse it safely.
 
     Returns ``(config, path_str, created, warning)``.
     """
-    storage = PluginStorage(
-        CONFIG_PLUGIN_NAME,
-        state_root=state_root or None,
-        config_format="yaml",
-    )
-    cfg_store = storage.config
-    path = cfg_store.path
+    path = config_path_for(state_root, config_dir=config_dir)
+    lock_path = path.parent / ".config.yaml.lock"
     created = False
     warning = ""
 
-    with file_lock(cfg_store.lock_path):
+    with file_lock(lock_path):
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write_text(path, DEFAULT_CONFIG_YAML)
@@ -291,19 +298,16 @@ def materialize_and_load_config(
 def save_config(
     cfg: ScienceWorkbenchConfig,
     state_root: str | Path | None = None,
+    *,
+    config_dir: str | Path | None = None,
 ) -> str:
     """Persist ``cfg`` atomically to ``config.yaml`` while preserving unrelated keys."""
     import yaml
 
-    storage = PluginStorage(
-        CONFIG_PLUGIN_NAME,
-        state_root=state_root or None,
-        config_format="yaml",
-    )
-    cfg_store = storage.config
-    path = cfg_store.path
+    path = config_path_for(state_root, config_dir=config_dir)
+    lock_path = path.parent / ".config.yaml.lock"
 
-    with file_lock(cfg_store.lock_path):
+    with file_lock(lock_path):
         existing: dict[str, Any] = {}
         if path.exists():
             try:

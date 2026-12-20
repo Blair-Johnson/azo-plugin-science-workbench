@@ -11,9 +11,7 @@ import json
 import re
 from typing import Any
 
-from agent_utils.core.io import OpId
-from agent_utils.core.state import DurableSpec, State
-from agent_zoo.features.ui_panels import internal_panel_uri
+from science_workbench_lib._compat import DurableSpec, OpId, State, internal_panel_uri
 
 from science_workbench_lib.config import (
     DEFAULT_MAX_SPAN_CHARS,
@@ -342,10 +340,9 @@ def note_buffer_provider(state: State, buffer_id: str) -> str | None:
     return _format_note_buffer(note)
 
 
-def sources_index_buffer_provider(state: State) -> str:
-    """Readonly special-buffer provider for ``science_sources`` corpus catalog."""
-    durable = workbench_state(state)
-    ckey = effective_corpus_key(state, durable)
+def render_sources_index_buffer(durable: ScienceWorkbenchState, corpus_key: str) -> str:
+    """Render ``science_sources`` corpus catalog from pure ``ScienceWorkbenchState``."""
+    ckey = str(corpus_key or durable.corpus_key or "default")
     st = workbench_stats(durable)
     lines = [
         f"# Science Workbench Sources Index (corpus={ckey})",
@@ -415,10 +412,9 @@ def sources_index_buffer_provider(state: State) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def spans_index_buffer_provider(state: State) -> str:
-    """Readonly special-buffer provider for ``science_spans`` claims & spans index."""
-    durable = workbench_state(state)
-    ckey = effective_corpus_key(state, durable)
+def render_spans_index_buffer(durable: ScienceWorkbenchState, corpus_key: str) -> str:
+    """Render ``science_spans`` claims & spans index from pure ``ScienceWorkbenchState``."""
+    ckey = str(corpus_key or durable.corpus_key or "default")
     st = workbench_stats(durable)
     lines = [
         f"# Science Workbench Claims & Spans Index (corpus={ckey})",
@@ -456,10 +452,9 @@ def spans_index_buffer_provider(state: State) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def notes_index_buffer_provider(state: State) -> str:
-    """Readonly special-buffer provider for ``science_notes`` research notes index."""
-    durable = workbench_state(state)
-    ckey = effective_corpus_key(state, durable)
+def render_notes_index_buffer(durable: ScienceWorkbenchState, corpus_key: str) -> str:
+    """Render ``science_notes`` research notes index from pure ``ScienceWorkbenchState``."""
+    ckey = str(corpus_key or durable.corpus_key or "default")
     lines = [
         f"# Science Workbench Research Notes Index (corpus={ckey})",
         f"Summary: {len(durable.notes)} research note(s)",
@@ -483,6 +478,73 @@ def notes_index_buffer_provider(state: State) -> str:
         lines.append("---")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def render_virtual_buffer(
+    durable: ScienceWorkbenchState,
+    rt: ScienceWorkbenchRuntime,
+    buffer_id: str,
+    *,
+    corpus_key: str = "",
+) -> str | None:
+    """Render any Science Workbench readonly virtual buffer from pure state + runtime."""
+    bid = str(buffer_id or "").strip()
+    if not bid:
+        return None
+    ckey = str(corpus_key or durable.corpus_key or "default")
+    if bid == SCIENCE_SOURCES_BUFFER_ID:
+        return render_sources_index_buffer(durable, ckey)
+    if bid == SCIENCE_SPANS_BUFFER_ID:
+        return render_spans_index_buffer(durable, ckey)
+    if bid == SCIENCE_NOTES_BUFFER_ID:
+        return render_notes_index_buffer(durable, ckey)
+    if bid.startswith(SPAN_BUFFER_PREFIX):
+        return durable.span_buffers.get(bid)
+    if bid.startswith(REF_BUFFER_PREFIX):
+        text = rt.ref_texts.get(bid)
+        if text is not None:
+            return text
+        match = _REF_BUFFER_RE.match(bid)
+        if not match:
+            return None
+        source_id, kind = match.group(1), match.group(2)
+        src = durable.sources.get(source_id)
+        if src is None:
+            return None
+        if kind == "abstract":
+            abstract = str(src.get("abstract") or "")
+            return abstract if abstract.strip() else None
+        return None
+    if bid.startswith(NOTE_BUFFER_PREFIX):
+        match = _NOTE_BUFFER_RE.match(bid)
+        if not match:
+            return None
+        note = durable.notes.get(match.group(1))
+        if note is None:
+            return None
+        return _format_note_buffer(note)
+    return None
+
+
+def sources_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_sources`` corpus catalog."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    return render_sources_index_buffer(durable, ckey)
+
+
+def spans_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_spans`` claims & spans index."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    return render_spans_index_buffer(durable, ckey)
+
+
+def notes_index_buffer_provider(state: State) -> str:
+    """Readonly special-buffer provider for ``science_notes`` research notes index."""
+    durable = workbench_state(state)
+    ckey = effective_corpus_key(state, durable)
+    return render_notes_index_buffer(durable, ckey)
 
 
 def bind_span_namespace(state: State) -> None:

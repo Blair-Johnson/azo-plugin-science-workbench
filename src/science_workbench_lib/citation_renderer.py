@@ -19,11 +19,22 @@ from collections.abc import Iterable, Set
 import re
 from typing import Any
 
-from agent_utils.core.events import Event, RenderRequested
-from agent_utils.core.pipeline import EmitFn
-from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
-from agent_utils.features.core import RenderTransformRegistrar
-from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+try:
+    from agent_utils.core.events import Event, RenderRequested
+    from agent_utils.core.pipeline import EmitFn
+    from agent_utils.core.state import MODEL_RENDER_CHANNEL, State
+    from agent_utils.features.core import RenderTransformRegistrar
+    from agent_zoo.core.render_channels import USER_RENDER_CHANNEL
+except ImportError:  # Standalone IPC driver environment
+    Event = Any  # type: ignore[misc,assignment]
+    RenderRequested = Any  # type: ignore[misc,assignment]
+    EmitFn = Any  # type: ignore[misc,assignment]
+    MODEL_RENDER_CHANNEL = "model"
+    USER_RENDER_CHANNEL = "user"
+    State = Any  # type: ignore[misc,assignment]
+
+    class RenderTransformRegistrar:  # type: ignore[no-redef]
+        pass
 
 from science_workbench_lib.config import format_local_tools_guidance
 from science_workbench_lib.state import (

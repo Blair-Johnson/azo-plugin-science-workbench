@@ -16,8 +16,8 @@ import re
 import time
 from typing import Any
 
-from agent_utils.core.io import IoRequest
-from agent_zoo.durability import (
+from science_workbench_lib._compat import (
+    IoRequest,
     ThreadPoolDriver,
     atomic_write_json,
     atomic_write_text,
@@ -155,6 +155,7 @@ class LoadScienceConfigRequest(IoRequest):
     """Materialize default ``config.yaml`` if missing and load Science Workbench config."""
 
     state_root: str = ""
+    config_dir: str = ""
 
 
 @dataclass
@@ -162,6 +163,7 @@ class SaveScienceConfigRequest(IoRequest):
     """Atomically persist updated Science Workbench settings to ``config.yaml``."""
 
     state_root: str = ""
+    config_dir: str = ""
     config: dict[str, Any] = field(default_factory=dict)
 
 
@@ -271,6 +273,7 @@ class ResolveScienceBindingRequest(IoRequest):
     state_root: str
     project_name: str
     root_session_id: str
+    config_dir: str = ""
 
 
 @dataclass
@@ -336,7 +339,10 @@ class VerifierPoolRequest(IoRequest):
 
 
 def _run_load_config(req: LoadScienceConfigRequest) -> dict[str, Any]:
-    cfg, path, created, warning = materialize_and_load_config(req.state_root or None)
+    cfg, path, created, warning = materialize_and_load_config(
+        req.state_root or None,
+        config_dir=req.config_dir or None,
+    )
     return {
         "status": "complete",
         "config": cfg.to_dict(),
@@ -348,7 +354,11 @@ def _run_load_config(req: LoadScienceConfigRequest) -> dict[str, Any]:
 
 def _run_save_config(req: SaveScienceConfigRequest) -> dict[str, Any]:
     cfg = ScienceWorkbenchConfig.from_dict(req.config)
-    path = save_config(cfg, req.state_root or None)
+    path = save_config(
+        cfg,
+        req.state_root or None,
+        config_dir=req.config_dir or None,
+    )
     return {
         "status": "complete",
         "config": cfg.to_dict(),
@@ -967,7 +977,10 @@ def _run_resolve_binding(req: ResolveScienceBindingRequest) -> dict[str, Any]:
         return {"status": "complete", "bound": False}
 
     ckey = str(binding.get("corpus_key") or rsid).strip() or rsid
-    cfg, cfg_path, _created, warning = materialize_and_load_config(req.state_root or None)
+    cfg, cfg_path, _created, warning = materialize_and_load_config(
+        req.state_root or None,
+        config_dir=req.config_dir or None,
+    )
 
     manifest = None
     blobs: dict[str, str] = {}
@@ -1521,13 +1534,33 @@ def _run_verifier_pool(req: VerifierPoolRequest) -> dict[str, Any]:
     pdir = tree_pool_dir(req.state_root or None, req.project_name, req.root_session_id)
     pdir.mkdir(parents=True, exist_ok=True)
     cdir = corpus_dir(req.state_root or None, req.project_name, req.corpus_key)
-    cap = max(0, int(req.max_concurrent))
-    unlimited = cap == 0
 
     with file_lock(pdir / ".pool.lock"):
         pool = _load_pool_unlocked(pdir, req.root_session_id)
         active: dict[str, dict[str, Any]] = pool["active"]
         queue: list[dict[str, Any]] = pool["queue"]
+
+        stored_limit = pool.get("limit_override")
+        if req.action == "set_limit":
+            new_cap = max(0, int(req.max_concurrent))
+            pool["limit_override"] = new_cap
+            _save_pool_unlocked(pdir, pool)
+            return {
+                "status": "complete",
+                "limit": new_cap,
+                "active_count": len(active),
+                "queued_count": len(queue),
+                "active": dict(active),
+                "queue": list(queue),
+            }
+
+        if req.max_concurrent < 0 and isinstance(stored_limit, int) and not isinstance(stored_limit, bool):
+            cap = max(0, stored_limit)
+        elif req.max_concurrent < 0:
+            cap = 4
+        else:
+            cap = max(0, int(req.max_concurrent))
+        unlimited = cap == 0
 
         if req.action == "status":
             return {
@@ -1536,6 +1569,7 @@ def _run_verifier_pool(req: VerifierPoolRequest) -> dict[str, Any]:
                 "queued_count": len(queue),
                 "active": dict(active),
                 "queue": list(queue),
+                "limit": stored_limit if isinstance(stored_limit, int) else cap,
             }
 
         if req.action == "reconcile":

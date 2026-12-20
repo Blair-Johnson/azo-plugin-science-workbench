@@ -15,7 +15,18 @@ for _p in (REPO_ROOT / "src", REPO_ROOT / "tests"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from test_database_search_and_scan import _build_test_session, _run_tool  # noqa: E402
+try:
+    from test_database_search_and_scan import _build_test_session, _run_tool  # noqa: E402
+    _HAS_AGENT_ZOO = True
+except ImportError:  # Standalone IPC driver environment (no legacy agent_zoo)
+    _build_test_session = None  # type: ignore[assignment]
+    _run_tool = None  # type: ignore[assignment]
+    _HAS_AGENT_ZOO = False
+
+_REQUIRE_AGENT_ZOO = pytest.mark.skipif(
+    not _HAS_AGENT_ZOO,
+    reason="requires legacy Python agent_zoo session harness (standalone IPC parity tested in test_ipc_driver.py)",
+)
 from science_workbench_lib.config import (  # noqa: E402
     ScienceLimitsConfig,
     ScienceProfilesConfig,
@@ -104,6 +115,7 @@ def test_parse_fields_arg_accepts_dict_and_json_string_and_sanitizes() -> None:
         parse_fields_arg("[1, 2, 3]")
 
 
+@_REQUIRE_AGENT_ZOO
 def test_end_to_end_scan_persists_fields_and_powers_list_update_remove_cascade_and_search(
     tmp_path: Path,
 ) -> None:
@@ -402,6 +414,7 @@ def test_review_c1_c4_m5_m6_m7_query_expr_zero_overflow_is_case_and_shadowing() 
         sort_source_records(records, sort_by="fields. _secret")
 
 
+@_REQUIRE_AGENT_ZOO
 def test_review_c2_c3_m8_m9_m11_m12_verifying_protection_schema_and_save_fields(tmp_path: Path) -> None:
     from science_workbench_lib.tools import UpdateSource
 
@@ -484,6 +497,7 @@ def test_review_c2_c3_m8_m9_m11_m12_verifying_protection_schema_and_save_fields(
     assert not tsc.error and "[src_01]" in (tsc.result or "")
 
 
+@_REQUIRE_AGENT_ZOO
 def test_coverage_digest_and_scanned_reader_note_count_builtins(tmp_path: Path) -> None:
     """Verify `scanned`, `reader_count`, `note_count` builtins in `where`/`sort_by` and `Coverage:` line in `list_sources`."""
     from science_workbench_lib.query_expr import compile_where_expr, resolve_source_field
@@ -547,6 +561,7 @@ def test_coverage_digest_and_scanned_reader_note_count_builtins(tmp_path: Path) 
     assert matched_v == ["src_01"]
 
 
+@_REQUIRE_AGENT_ZOO
 def test_list_sources_coverage_digest_bucketing_empty_match_and_builtin_sort(tmp_path: Path) -> None:
     """End-to-end test of `ListSources.call` Coverage: line across verified (w/ and w/o abstract),
     partial, unverified (scanned/unscanned/excluded/no-abstract), 0-match filters, and new sort_by builtins."""

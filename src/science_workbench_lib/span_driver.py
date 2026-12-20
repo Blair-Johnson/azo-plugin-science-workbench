@@ -12,8 +12,7 @@ import stat
 import tempfile
 from typing import Any
 
-from agent_utils.core.io import IoRequest
-from agent_zoo.durability import ThreadPoolDriver
+from science_workbench_lib._compat import IoRequest, ThreadPoolDriver
 
 from science_workbench_lib.state import encode_json
 
