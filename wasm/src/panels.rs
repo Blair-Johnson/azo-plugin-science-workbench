@@ -2094,7 +2094,11 @@ pub fn build_sources_panel_with_selection(
             ("value", json_u64(34)),
         ]))
         .chrome(json_obj([
-            ("border", json_str("rule")),
+            ("border", json_str("lip")),
+            (
+                "border_tone",
+                stateful(Some(json_str("dock_border")), Some(json_str("accent")), None),
+            ),
             ("show_header", JsonValue::Bool(false)),
             ("collapsible", JsonValue::Bool(true)),
             ("closable", JsonValue::Bool(true)),
@@ -3714,9 +3718,24 @@ mod tests {
             panel.get("collapsed_summary").and_then(JsonValue::as_str),
             Some("(1/2 verified · 1 full text · 1 stale · 1 active) · 2 spans · 1 note")
         );
-        // Combined single-row header+tabs hides built-in chrome header while keeping thin top rule
+        // Combined single-row header+tabs hides built-in chrome header while keeping flush top lip
+        // that highlights with `accent` when focused.
         let chrome = panel.get("chrome").unwrap();
-        assert_eq!(chrome.get("border").and_then(JsonValue::as_str), Some("rule"));
+        assert_eq!(chrome.get("border").and_then(JsonValue::as_str), Some("lip"));
+        assert_eq!(
+            chrome
+                .get("border_tone")
+                .and_then(|t| t.get("default"))
+                .and_then(JsonValue::as_str),
+            Some("dock_border")
+        );
+        assert_eq!(
+            chrome
+                .get("border_tone")
+                .and_then(|t| t.get("focused"))
+                .and_then(JsonValue::as_str),
+            Some("accent")
+        );
         assert_eq!(chrome.get("show_header").and_then(JsonValue::as_bool), Some(false));
         assert_eq!(chrome.get("collapsible").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(chrome.get("closable").and_then(JsonValue::as_bool), Some(true));
