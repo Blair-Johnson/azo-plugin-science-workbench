@@ -536,11 +536,12 @@ fn build_detail_header(
         );
     }
 
-    UiBox::col(lines)
-        .size(json_str("fit"))
-        .border("bottom")
-        .border_tone("dock_border")
-        .into_json()
+    // Clean 1-row blank gap below header (no horizontal divider line), matching original v1 style
+    insert_field(
+        UiBox::col(lines).size(json_str("fit")).into_json(),
+        "pad",
+        JsonValue::Array(vec![json_u64(0), json_u64(0), json_u64(1), json_u64(0)]),
+    )
 }
 
 fn pill_node(label: &str, action: JsonValue) -> JsonValue {
@@ -603,7 +604,7 @@ fn shared_source_detail_action_bar() -> JsonValue {
         ("verify", ActionSpec::emit("verify_source", json_obj([]))),
         ("insert cite", ActionSpec::emit("insert_cite", json_obj([]))),
         ("copy BibTeX", ActionSpec::emit("copy_bib", json_obj([]))),
-        ("pin/unpin", ActionSpec::emit("toggle_pin", json_obj([]))),
+        ("pin", ActionSpec::emit("toggle_pin", json_obj([]))),
     ])
 }
 
@@ -1373,14 +1374,6 @@ fn toned_cell(text: impl Into<String>, tone: &str) -> JsonValue {
     UiText::content(text).tone(tone).wrap(false).into_json()
 }
 
-fn right_cell(text: impl Into<String>, tone: &str) -> JsonValue {
-    UiText::content(text)
-        .tone(tone)
-        .align("right")
-        .wrap(false)
-        .into_json()
-}
-
 fn marker_cell(symbol: &str, tone: &str) -> JsonValue {
     UiText::spans(vec![SpanBuilder::text(symbol).tone(tone).into_json()])
         .wrap(false)
@@ -1430,17 +1423,14 @@ fn build_sources_items(
             );
         }
         cells.insert(String::from("id"), json_str(sid));
-        cells.insert(String::from("year"), right_cell(&year_str, "muted"));
+        cells.insert(String::from("year"), json_str(&year_str));
         cells.insert(
             String::from("author"),
             json_str(short_author(&authors_display(src))),
         );
         cells.insert(String::from("title"), json_str(str_field(src, "title")));
         cells.insert(String::from("venue"), json_str(venue));
-        cells.insert(
-            String::from("spans"),
-            right_cell(span_count.to_string(), "info"),
-        );
+        cells.insert(String::from("spans"), json_str(span_count.to_string()));
         cells.insert(String::from("access"), toned_cell(access_label, access_tone));
         cells.insert(
             String::from("verify"),
@@ -1450,7 +1440,7 @@ fn build_sources_items(
             let cites_str = opt_i64_field(src, "citations")
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| String::from("—"));
-            cells.insert(String::from("cites"), right_cell(cites_str, "info"));
+            cells.insert(String::from("cites"), json_str(cites_str));
             cells.insert(
                 String::from("tags"),
                 json_str(str_list_field(src, "tags").join(", ")),
@@ -1637,9 +1627,13 @@ fn build_split_tab_body(
     empty_md: &str,
     shared_action_bar: Option<JsonValue>,
 ) -> JsonValue {
-    let left = UiBox::col(vec![list])
-        .size(json_obj([("pct", json_u64(u64::from(ratio_pct)))]))
-        .into_json();
+    let left = insert_field(
+        UiBox::col(vec![list])
+            .size(json_obj([("pct", json_u64(u64::from(ratio_pct)))]))
+            .into_json(),
+        "pad",
+        JsonValue::Array(vec![json_u64(0), json_u64(1), json_u64(0), json_u64(1)]),
+    );
     let detail = UiDetail::from_list(list_id)
         .scroll(false)
         .empty(UiMarkdown::new(empty_md).into_json())
@@ -1705,7 +1699,7 @@ fn footer_action_row(
             } else {
                 spans.push(
                     SpanBuilder::text(lbl)
-                        .tone(key_tone.clone())
+                        .tone(label_tone.clone())
                         .action(a.spec.clone())
                         .into_json(),
                 );
@@ -1735,77 +1729,88 @@ fn build_panel_footer(actions: &[FooterActionDef], is_overlay: bool) -> JsonValu
         footer_action_row(actions, &key_tone, &label_tone, true, false),
         footer_action_row(actions, &key_tone, &label_tone, true, true),
     ])
+    .size(json_str("fit"))
     .into_json();
 
     let hints = if is_overlay {
         UiBox::first_fit(vec![
             UiText::spans(vec![
-                SpanBuilder::text("/ filter · s sort · Space select · h/l tabs · Tab pane · Esc close")
+                SpanBuilder::text(
+                    "· j/k move · Space select · h/l tab · Enter open · / filter · s sort · Esc close",
+                )
+                .tone("muted")
+                .into_json(),
+            ])
+            .wrap(false)
+            .into_json(),
+            UiText::spans(vec![
+                SpanBuilder::text("· Space select · h/l tab · / filter · s sort · Esc close")
                     .tone("muted")
                     .into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::spans(vec![
-                SpanBuilder::text("/ filter · s sort · h/l tabs · Esc close")
+                SpanBuilder::text("· / filter · s sort · Esc close")
                     .tone("muted")
                     .into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::spans(vec![
-                SpanBuilder::text("/ · s · Space · Esc")
-                    .tone("muted")
-                    .into_json(),
-            ])
-            .wrap(false)
-            .into_json(),
-            UiText::spans(vec![
-                SpanBuilder::text("Esc close").tone("muted").into_json(),
+                SpanBuilder::text("· Esc close").tone("muted").into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::content("").wrap(false).into_json(),
         ])
+        .size(json_str("fill"))
         .into_json()
     } else {
         UiBox::first_fit(vec![
             UiText::spans(vec![
-                SpanBuilder::text("/ filter · s sort · h/l tabs · Tab pane · c collapse")
+                SpanBuilder::text(
+                    "· j/k move · h/l tab · Enter open · / filter · s sort · c collapse · Esc back · i insert",
+                )
+                .tone("muted")
+                .into_json(),
+            ])
+            .wrap(false)
+            .into_json(),
+            UiText::spans(vec![
+                SpanBuilder::text("· j/k move · h/l tab · / filter · s sort · c collapse")
                     .tone("muted")
                     .into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::spans(vec![
-                SpanBuilder::text("/ filter · s sort · h/l tabs")
+                SpanBuilder::text("· / filter · s sort · c collapse")
                     .tone("muted")
                     .into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::spans(vec![
-                SpanBuilder::text("/ · s · h/l · c")
-                    .tone("muted")
-                    .into_json(),
-            ])
-            .wrap(false)
-            .into_json(),
-            UiText::spans(vec![
-                SpanBuilder::text("c collapse").tone("muted").into_json(),
+                SpanBuilder::text("· c collapse").tone("muted").into_json(),
             ])
             .wrap(false)
             .into_json(),
             UiText::content("").wrap(false).into_json(),
         ])
+        .size(json_str("fill"))
         .into_json()
     };
 
-    UiBox::row(vec![left, hints])
-        .justify("between")
-        .gap(1)
-        .size(json_str("fit"))
-        .into_json()
+    insert_field(
+        UiBox::row(vec![left, hints])
+            .justify("start")
+            .gap(1)
+            .size(json_str("fit"))
+            .into_json(),
+        "pad",
+        JsonValue::Array(vec![json_u64(0), json_u64(1), json_u64(0), json_u64(1)]),
+    )
 }
 
 // =========================================================================
@@ -1843,11 +1848,11 @@ pub fn build_sources_panel_with_budget(
         sources_cols.push(col_spec("mark", "", Some(2), false, "text", None, false));
     }
     sources_cols.extend([
-        col_spec("id", "ID", Some(7), true, "text", Some("tool"), true),
+        col_spec("id", "ID", Some(8), true, "text", Some("tool"), true),
         col_spec("year", "Year", Some(6), true, "number", Some("muted"), false),
-        col_spec("author", "Author", Some(12), true, "text", Some("title"), false),
+        col_spec("author", "Author", Some(14), true, "text", Some("title"), false),
         col_spec("title", "Title", None, true, "text", Some("text"), false),
-        col_spec("venue", "Venue", Some(10), true, "text", Some("muted"), false),
+        col_spec("venue", "Venue", Some(13), true, "text", Some("muted"), false),
         col_spec("spans", "Spans", Some(5), true, "number", Some("info"), false),
         col_spec("access", "Text", Some(5), true, "text", None, false),
         col_spec("verify", "Verify", Some(10), true, "text", None, false),
@@ -1932,7 +1937,7 @@ pub fn build_sources_panel_with_budget(
             .into_json(),
             TabItem::new(
                 "claims",
-                format!("Spans ({})", snap.spans.len()),
+                format!("Claims & Spans ({})", snap.spans.len()),
                 build_split_tab_body(
                     claims_table,
                     "claims_table",
@@ -2047,6 +2052,7 @@ pub fn build_sources_panel_with_budget(
             ("value", json_u64(34)),
         ]))
         .chrome(json_obj([
+            ("border", json_str("rule")),
             ("show_header", JsonValue::Bool(true)),
             ("collapsible", JsonValue::Bool(true)),
             ("closable", JsonValue::Bool(true)),
