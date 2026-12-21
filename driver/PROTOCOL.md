@@ -98,7 +98,7 @@ refresh citation auto-linking ID sets and status badges without transferring ful
 
 ### 3.1 `science.corpus.cas_sync`
 Read-through CAS sync with optional legacy pre-CAS migration, delta blobs, virtual buffer rendering,
-parent transcript mirroring, and `ui:panels-v1` panel data generation.
+parent transcript mirroring, and UI-agnostic corpus snapshot generation for WASM `ui:panels-v2` rendering.
 
 **Request:**
 ```json
@@ -112,15 +112,7 @@ parent transcript mirroring, and `ui:panels-v1` panel data generation.
   "mirror_transcript_text": "",
   "include_manifest": true,
   "include_blobs": true,
-  "include_panel_data": false,
-  "active_view": "split",
-  "active_sources_tab": "sources",
-  "active_catalog_tab": "all",
-  "opened_seq": 1,
-  "focus_sources": false,
-  "focus_catalog": true,
-  "active_jobs": {},
-  "panels": ["science.sources", "science.catalog"],
+  "include_panel_snapshot": false,
   "render_buffers": ["science_sources", "ref_src_01_abstract"]
 }
 ```
@@ -138,7 +130,7 @@ parent transcript mirroring, and `ui:panels-v1` panel data generation.
   "manifest": { "...": "present when changed && include_manifest" },
   "blobs": {"ref_src_01_abstract": "..."},
   "rendered_buffers": {"science_sources": "# Science Workbench Sources Index..."},
-  "panel_data": { "...": "present when include_panel_data=true" }
+  "panel_snapshot": { "...": "present when include_panel_snapshot=true" }
 }
 ```
 
@@ -159,12 +151,7 @@ verification downgrade, and automatic regex-span revalidation.
   "known_blob_shas": {},
   "include_manifest": false,
   "include_blobs": false,
-  "include_panel_data": false,
-  "active_view": "split",
-  "active_sources_tab": "sources",
-  "active_catalog_tab": "all",
-  "opened_seq": 0,
-  "active_jobs": {}
+  "include_panel_snapshot": false
 }
 ```
 
@@ -183,7 +170,7 @@ verification downgrade, and automatic regex-span revalidation.
 - `save_scan_fields` (alias: `batch_tag_sources`) — `payload`: `{source_ids?, add_tags?, fields_by_source?: {"src_01": {...}}, field_prefix?}`
 - `batch_ingest_sources` — `payload`: `{candidates: [...], tags?, ingest?: true}`
 - `populate_demo` — `payload`: `{}` (idempotently populates scaling-laws demo sources, spans, and notes)
-- `panel_mutation` — `payload`: `{action: "toggle_pin"|"cycle_status"|"set_source_status"|"set_span_status"|"delete_sources"|"delete_spans", target_ids: [...], status?, statuses?, actor?, reason?}`
+- `panel_mutation` — `payload`: `{action: "toggle_pin"|"cycle_status"|"batch_toggle_verified"|"set_source_status"|"set_span_status"|"delete_sources"|"delete_spans", target_ids: [...], status?, statuses?, actor?, reason?}`
 - Top-level panel aliases: `toggle_pin`, `cycle_verification`, `set_source_status`, `set_span_status`, `delete_sources`, `delete_spans`, `delete_span_buffer` (accepts `target_ids`, `source_id`, `span_id`, or `buffer_id`).
 
 **Response:**
@@ -197,7 +184,8 @@ verification downgrade, and automatic regex-span revalidation.
   "cas_version": 2,
   "summary": { "...": "..." },
   "removed_buffers": [],
-  "extra": {"source_id": "src_01", "duplicate": false}
+  "extra": {"source_id": "src_01", "duplicate": false},
+  "panel_snapshot": { "...": "present when include_panel_snapshot=true" }
 }
 ```
 (If `expected_version` mismatches on disk, returns `{"status": "conflict", "expected_version": N, "actual_version": M, "corpus_key": "..."}`.)
@@ -219,8 +207,8 @@ Arguments can be passed either top-level or nested under `"args": { ... }`.
    → `{status, is_error, project_name, corpora: [{corpus_key, updated_at, sources, verified_sources, fulltext_sources, spans, notes}], text}`
 5. **`render_virtual_buffer`** — `args`: `{buffer_id}` (`science_sources`, `science_spans`, `science_notes`, `ref_src_XX_fulltext`, `ref_src_XX_abstract`, `scispan_span_XX`, `scinote_note_XX`)
    → `{status, is_error, buffer_id, exists, text, sha256, chars, lines, cas_version}`
-6. **`render_panel_data`** — `args`: `{active_view?, active_sources_tab?, active_catalog_tab?, opened_seq?, focus_sources?, focus_catalog?, active_jobs?, panels?}`
-   → `{status, cas_version, is_error, corpus_key, active_view, stats, badge, collapsed_summary, source_ids, span_ids, note_ids, sources_panel: PanelSpecJson|null, catalog_panel: PanelSpecJson|null}`
+6. **`panel_snapshot`** — `args`: `{}`
+   → `{status, cas_version, is_error, corpus_key, stats, source_ids, span_ids, note_ids, sources, spans, notes, bibtex_by_source, bibtex_document}`
 7. **`export_bibtex`** — `args`: `{source_ids?, export_path?}`
    → `{status, cas_version, is_error, bibtex, count, path}`
 8. **`export_corpus_inspector`** — `args`: `{}`
@@ -266,7 +254,7 @@ arXiv Atom XML, Crossref + DataCite DOI fallback) and atomically ingests new hit
   },
   "results_buffer_id": "",
   "include_manifest": false,
-  "include_panel_data": false
+  "include_panel_snapshot": false
 }
 ```
 (For DOI lookup: `"op": "search_doi"`, `"payload": {"doi": "10.48550/arXiv.2203.15556"}` or `{"query": "...", "max_results": 10}`.)
@@ -288,7 +276,8 @@ arXiv Atom XML, Crossref + DataCite DOI fallback) and atomically ingests new hit
   "corpus_key": "sess_01",
   "cas_version": 4,
   "summary": { "...": "..." },
-  "extra": {"ingested_ids": [...], "existing_ids": [...], "abstracts_added": 14, "rows": [...], "search_meta": {...}, "warnings": [...]}
+  "extra": {"ingested_ids": [...], "existing_ids": [...], "abstracts_added": 14, "rows": [...], "search_meta": {...}, "warnings": [...]},
+  "panel_snapshot": { "...": "present when include_panel_snapshot=true" }
 }
 ```
 

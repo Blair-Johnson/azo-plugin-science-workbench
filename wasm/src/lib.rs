@@ -168,7 +168,7 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                     "on_messages",
                     JsonValue::Array(vec![
                         json_str("kernel.session_started"),
-                        json_str("l1.session.stopping"),
+                        json_str("kernel.session_stopping"),
                         json_str("l1.tools.start"),
                         json_str("l1.tools.cancel"),
                     ]),
@@ -393,6 +393,7 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                         json_str("l3.frontend.ui_action"),
                         json_str("l3.frontend.plugin_settings.intercept"),
                         json_str("l2.session_control.cancel_session"),
+                        json_str("kernel.pipeline_reloaded"),
                     ]),
                 ),
                 ("on_io", coordinator_emits_and_io()),
@@ -529,7 +530,7 @@ fn on_science_session_started(payload: &JsonValue) {
             .insert(op_id.to_wire(), json_obj([("kind", json_str("load_config"))]));
     }
 
-    // 3. Initial CAS sync (+ panel data if panel visible)
+    // 3. Initial CAS sync (+ UI-agnostic corpus snapshot if panel visible)
     let want_panel = st.active_view != "none";
     if let Ok(op_id) = submit_json(
         EFFECT_CAS_SYNC,
@@ -538,14 +539,7 @@ fn on_science_session_started(payload: &JsonValue) {
             ("known_version", json_u64(0)),
             ("include_manifest", JsonValue::Bool(false)),
             ("include_blobs", JsonValue::Bool(false)),
-            ("include_panel_data", JsonValue::Bool(want_panel)),
-            ("active_view", json_str(&st.active_view)),
-            ("active_sources_tab", json_str(&st.active_sources_tab)),
-            ("active_catalog_tab", json_str(&st.active_catalog_tab)),
-            ("opened_seq", json_u64(st.opened_seq.saturating_add(1))),
-            ("focus_sources", JsonValue::Bool(false)),
-            ("focus_catalog", JsonValue::Bool(false)),
-            ("active_jobs", WorkbenchJobsState::load().active_jobs_panel_map()),
+            ("include_panel_snapshot", JsonValue::Bool(want_panel)),
         ]),
     ) {
         rt.in_flight_ops.insert(
@@ -567,9 +561,14 @@ fn on_science_session_started(payload: &JsonValue) {
 
 fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
     let origin = payload
-        .get("origin")
-        .and_then(|o| o.get("kind"))
+        .get("kind")
         .and_then(JsonValue::as_str)
+        .or_else(|| {
+            payload
+                .get("origin")
+                .and_then(|o| o.get("kind"))
+                .and_then(JsonValue::as_str)
+        })
         .unwrap_or("fresh");
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = false;
@@ -762,10 +761,10 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 if let Some(summary) = res.get("summary") {
                     citations::sync_summary_and_reproject(&mut st, summary);
                 }
-                if let Some(panel_data) = res.get("panel_data")
-                    && panel_data.as_object().is_some()
+                if let Some(panel_snapshot) = res.get("panel_snapshot")
+                    && panel_snapshot.as_object().is_some()
                 {
-                    panels::publish_panel_data_result(panel_data, &mut st);
+                    panels::publish_panel_snapshot_result(panel_snapshot, &mut st, true, false, false);
                 }
             }
             rt.save();
@@ -796,40 +795,119 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 "panel_mutation" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
                     let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
-                    if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                    let base_severity = meta
+                        .get("severity")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("info");
+                    let outcome = frame.get("outcome");
+                    let completed = outcome
+                        .and_then(|o| o.get("status"))
+                        .and_then(JsonValue::as_str)
+                        == Some("completed");
+                    if completed
+                        && let Some(res) = outcome.and_then(|o| o.get("res"))
+                    {
                         let mut st = WorkbenchState::load();
                         if let Some(summary) = res.get("summary") {
                             citations::sync_summary_and_reproject(&mut st, summary);
                         }
-                        if let Some(panel_data) = res.get("panel_data")
-                            && panel_data.as_object().is_some()
+                        if let Some(panel_snapshot) = res.get("panel_snapshot")
+                            && panel_snapshot.as_object().is_some()
                         {
-                            panels::publish_panel_data_result(panel_data, &mut st);
+                            panels::publish_panel_snapshot_result(
+                                panel_snapshot,
+                                &mut st,
+                                false,
+                                false,
+                                false,
+                            );
                         } else {
                             panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
                         }
                         if let Some(txt) = res.get("result_text").and_then(JsonValue::as_str)
                             && !txt.is_empty()
                         {
-                            panels::emit_panel_notice(panel_id, txt);
-                            let _ = emit_json("l3.frontend.set_notice", &json_str(txt));
+                            let is_err = res
+                                .get("is_error")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false);
+                            let mutated = res
+                                .get("mutated")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(true);
+                            let severity = if is_err {
+                                "error"
+                            } else if !mutated {
+                                "warn"
+                            } else {
+                                base_severity
+                            };
+                            panels::emit_panel_notice_with_severity(panel_id, txt, severity);
                         }
+                    } else {
+                        let err = outcome
+                            .and_then(|o| o.get("error"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("Panel mutation failed.");
+                        panels::emit_panel_notice_with_severity(panel_id, err, "error");
+                    }
+                    rt.save();
+                }
+                "record_reader_run" => {
+                    rt.in_flight_ops.remove(&op_wire);
+                    let mut st = WorkbenchState::load();
+                    if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                        if let Some(summary) = res.get("summary") {
+                            citations::sync_summary_and_reproject(&mut st, summary);
+                        }
+                        if let Some(panel_snapshot) = res.get("panel_snapshot")
+                            && panel_snapshot.as_object().is_some()
+                        {
+                            panels::publish_panel_snapshot_result(
+                                panel_snapshot,
+                                &mut st,
+                                false,
+                                false,
+                                false,
+                            );
+                        } else {
+                            panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
+                        }
+                    } else {
+                        panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
                     }
                     rt.save();
                 }
                 "cmd_corpus_save" | "cmd_corpus_import" => {
                     rt.in_flight_ops.remove(&op_wire);
-                    let res = frame.get("outcome").and_then(|o| o.get("res"));
-                    let mut st = WorkbenchState::load();
-                    if let Some(summary) = res.and_then(|r| r.get("summary")) {
-                        citations::sync_summary_and_reproject(&mut st, summary);
-                    }
-                    panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
-                    let msg = res
-                        .and_then(|r| r.get("result_text"))
+                    let outcome = frame.get("outcome");
+                    let completed = outcome
+                        .and_then(|o| o.get("status"))
                         .and_then(JsonValue::as_str)
-                        .unwrap_or("Corpus operation complete.");
-                    let _ = emit_json("l3.frontend.set_notice", &json_str(msg));
+                        == Some("completed");
+                    let mut st = WorkbenchState::load();
+                    if completed
+                        && let Some(res) = outcome.and_then(|o| o.get("res"))
+                    {
+                        if let Some(summary) = res.get("summary") {
+                            citations::sync_summary_and_reproject(&mut st, summary);
+                        }
+                        panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
+                        let msg = res
+                            .get("result_text")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("Corpus operation complete.");
+                        let _ = emit_json("l3.frontend.set_notice", &json_str(msg));
+                    } else {
+                        let err = outcome
+                            .and_then(|o| o.get("error"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("Corpus operation failed.");
+                        let _ = emit_json(
+                            "l3.frontend.set_notice",
+                            &json_str(format!("Corpus operation failed: {err}")),
+                        );
+                    }
                     rt.save();
                 }
                 _ => {
@@ -872,9 +950,24 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 }
                 "render_panels" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
+                    let reopen = meta.get("reopen").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let focus_sources = meta
+                        .get("focus_sources")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let focus_catalog = meta
+                        .get("focus_catalog")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(true);
                     if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
                         let mut st = WorkbenchState::load();
-                        panels::publish_panel_data_result(res, &mut st);
+                        panels::publish_panel_snapshot_result(
+                            res,
+                            &mut st,
+                            reopen,
+                            focus_sources,
+                            focus_catalog,
+                        );
                         if let Some(nav) = meta.get("pending_navigate") {
                             let nav_panel = nav
                                 .get("panel_id")
@@ -882,8 +975,14 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                                 .unwrap_or("");
                             if !nav_panel.is_empty() {
                                 let nav_tab = nav.get("tab_id").and_then(JsonValue::as_str);
-                                let nav_item = nav.get("item_id").and_then(JsonValue::as_str);
-                                panels::emit_panel_navigate(nav_panel, nav_tab, nav_item);
+                                let raw_item = nav.get("item_id").and_then(JsonValue::as_str);
+                                let resolved_item =
+                                    panels::resolve_pending_nav_item(res, nav_panel, raw_item);
+                                panels::emit_panel_navigate(
+                                    nav_panel,
+                                    nav_tab,
+                                    resolved_item.as_deref(),
+                                );
                             }
                         }
                     }
@@ -892,14 +991,31 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 "panel_copy_bib" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
                     let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
-                    if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                    let outcome = frame.get("outcome");
+                    let completed = outcome
+                        .and_then(|o| o.get("status"))
+                        .and_then(JsonValue::as_str)
+                        == Some("completed");
+                    if completed
+                        && let Some(res) = outcome.and_then(|o| o.get("res"))
+                    {
                         let bib = res.get("bibtex").and_then(JsonValue::as_str).unwrap_or("");
                         let cnt = res.get("count").and_then(JsonValue::as_u64).unwrap_or(0);
                         if cnt == 0 || bib.is_empty() {
-                            panels::emit_panel_notice(panel_id, "No sources available to copy as BibTeX.");
+                            panels::emit_panel_notice_with_severity(
+                                panel_id,
+                                "No sources available to copy as BibTeX.",
+                                "warn",
+                            );
                         } else {
                             panels::emit_panel_copy(panel_id, bib, &format!("BibTeX ({cnt})"));
                         }
+                    } else {
+                        let err = outcome
+                            .and_then(|o| o.get("error"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("Failed to generate BibTeX.");
+                        panels::emit_panel_notice_with_severity(panel_id, err, "error");
                     }
                     rt.save();
                 }
@@ -921,9 +1037,14 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                         format!("Failed to export BibTeX to {path}: {err}")
                     };
                     if !panel_id.is_empty() {
-                        panels::emit_panel_notice(panel_id, &msg);
+                        panels::emit_panel_notice_with_severity(
+                            panel_id,
+                            &msg,
+                            if ok { "info" } else { "error" },
+                        );
+                    } else {
+                        let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
                     }
-                    let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
                     rt.save();
                 }
                 "cmd_corpus_inspector" => {
@@ -1310,6 +1431,25 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                 } else {
                     CONTROL_CONTINUE
                 }
+            }
+            (1, 10) => {
+                let mut st = WorkbenchState::load();
+                let mut rt = WorkbenchRuntime::load();
+                rt.stopping = false;
+                rt.verifier_drain_timer_op = None;
+                if st.active_view != "none" {
+                    panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
+                }
+                let jobs = WorkbenchJobsState::load();
+                if jobs
+                    .active_jobs
+                    .values()
+                    .any(|j| j.job_type == "verify" && j.status == "queued")
+                {
+                    workers::arm_verifier_drain_timer(&mut rt, true);
+                }
+                rt.save();
+                CONTROL_CONTINUE
             }
             _ => CONTROL_CONTINUE,
         },

@@ -639,12 +639,15 @@ def test_subprocess_cas_mutations_queries_panels_buffers_and_scanner(tmp_path: P
             assert vb["exists"] is True, bid
             assert needle in vb["text"], (bid, vb["text"])
 
-        # Panel data (ui:panels-v1) & citation expansion & BibTeX export
-        pd = client.execute("science.corpus.query", {"corpus_key": ck, "action": "render_panel_data"})
-        assert pd["sources_panel"]["schema_version"] == 1
-        assert pd["sources_panel"]["panel_id"] == "science.sources"
-        assert pd["catalog_panel"]["panel_id"] == "science.catalog"
-        assert pd["source_ids"] == ["src_01", "src_02"]
+        # UI-agnostic corpus snapshot for WASM `ui:panels-v2` builders + citation expansion + BibTeX export
+        snap = client.execute("science.corpus.query", {"corpus_key": ck, "action": "panel_snapshot"})
+        assert snap["is_error"] is False
+        assert snap["source_ids"] == ["src_01", "src_02"]
+        assert len(snap["sources"]) == 2
+        assert len(snap["spans"]) == 1
+        assert len(snap["notes"]) == 1
+        assert "src_01" in snap["bibtex_by_source"]
+        assert "@inproceedings{" in snap["bibtex_document"]
 
         exp = client.execute(
             "science.corpus.query",
@@ -663,27 +666,84 @@ def test_subprocess_cas_mutations_queries_panels_buffers_and_scanner(tmp_path: P
         assert "@inproceedings{" in bib["bibtex"]
         assert bib_path.is_file()
 
-        # CAS sync fast-path (unchanged) + render_buffers + include_panel_data
+        # CAS sync fast-path (unchanged) + render_buffers + include_panel_snapshot
         sync1 = client.execute(
             "science.corpus.cas_sync",
             {
                 "corpus_key": ck,
                 "known_version": 0,
-                "include_panel_data": True,
+                "include_panel_snapshot": True,
                 "render_buffers": ["science_sources"],
             },
         )
         assert sync1["exists"] is True
         assert sync1["unchanged"] is False
         assert "science_sources" in sync1["rendered_buffers"]
-        assert sync1["panel_data"]["sources_panel"]["panel_id"] == "science.sources"
+        assert sync1["panel_snapshot"]["source_ids"] == ["src_01", "src_02"]
+        assert len(sync1["panel_snapshot"]["sources"]) == 2
 
         blob_shas = {k: __import__("hashlib").sha256(v.encode("utf-8")).hexdigest() for k, v in sync1["blobs"].items()}
         sync2 = client.execute(
             "science.corpus.cas_sync",
-            {"corpus_key": ck, "known_version": sync1["cas_version"], "known_blob_shas": blob_shas},
+            {
+                "corpus_key": ck,
+                "known_version": sync1["cas_version"],
+                "known_blob_shas": blob_shas,
+                "include_panel_snapshot": True,
+            },
         )
         assert sync2["unchanged"] is True
+        assert sync2["panel_snapshot"]["source_ids"] == ["src_01", "src_02"]
+
+        # CAS sync on non-existent corpus with include_panel_snapshot returns valid empty snapshot
+        sync_empty = client.execute(
+            "science.corpus.cas_sync",
+            {"corpus_key": "never_created_corpus", "known_version": 0, "include_panel_snapshot": True},
+        )
+        assert sync_empty["exists"] is False
+        assert sync_empty["panel_snapshot"]["sources"] == []
+        assert sync_empty["panel_snapshot"]["stats"]["sources"] == 0
+
+        # batch_toggle_verified sets all selected sources -> verified, then back -> unverified
+        bt1 = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {
+                    "action": "batch_toggle_verified",
+                    "target_ids": ["src_01", "src_02"],
+                    "actor": "human",
+                },
+                "include_panel_snapshot": True,
+            },
+        )
+        assert bt1["mutated"] is True
+        assert all(s["verification_status"] == "verified" for s in bt1["panel_snapshot"]["sources"])
+        bt2 = client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "panel_mutation",
+                "payload": {
+                    "action": "batch_toggle_verified",
+                    "target_ids": ["src_01", "src_02"],
+                    "actor": "human",
+                },
+                "include_panel_snapshot": True,
+            },
+        )
+        assert bt2["mutated"] is True
+        assert all(s["verification_status"] == "unverified" for s in bt2["panel_snapshot"]["sources"])
+        # Restore src_01 to verified for downstream protected-delete assertions
+        client.execute(
+            "science.corpus.cas_mutate",
+            {
+                "corpus_key": ck,
+                "op": "set_source_status",
+                "payload": {"target_ids": ["src_01"], "status": "verified", "actor": "human"},
+            },
+        )
 
         # Save corpus + list_corpora + export_corpus_inspector + import_corpus into fresh corpus
         saved = client.execute(

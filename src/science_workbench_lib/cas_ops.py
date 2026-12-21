@@ -1621,15 +1621,25 @@ def apply_panel_mutation(
     removed_buffers: list[str] = []
     if action == "toggle_pin":
         toggled = 0
+        last_sid = ""
+        last_pinned = False
         for sid in target_ids:
             src = durable.sources.get(sid)
             if src is not None:
                 src["pinned"] = not bool(src.get("pinned", False))
+                last_sid = sid
+                last_pinned = bool(src["pinned"])
                 toggled += 1
+        if toggled == 1:
+            msg = f"{'Pinned' if last_pinned else 'Unpinned'} {last_sid}."
+        elif toggled > 1:
+            msg = f"Toggled pin on {toggled} sources."
+        else:
+            msg = "No sources selected."
         return {
             "mutated": toggled > 0,
             "is_error": False,
-            "result_text": f"Toggled pin on {toggled} source(s)." if toggled else "No sources selected.",
+            "result_text": msg,
             "written_blobs": {},
             "removed_buffers": [],
             "extra": {"toggled": toggled},
@@ -1658,18 +1668,57 @@ def apply_panel_mutation(
     if action == "set_span_status":
         statuses = payload.get("statuses") if isinstance(payload.get("statuses"), Mapping) else {}
         updated = 0
+        first_sp_id = ""
+        first_status = ""
         for sp_id, new_status in statuses.items():
             sp = durable.spans.get(str(sp_id))
-            if sp is not None and sp.get("match_status") != "stale":
-                sp["verification_status"] = str(new_status)
+            st_str = str(new_status)
+            if sp is not None and (st_str == "disputed" or sp.get("match_status") != "stale"):
+                sp["verification_status"] = st_str
+                if not first_sp_id:
+                    first_sp_id = str(sp_id)
+                    first_status = st_str
                 updated += 1
+        if updated == 1:
+            res_text = f"{first_sp_id} -> {first_status}"
+        elif updated > 1:
+            res_text = f"Marked {updated} claim(s) -> {first_status}"
+        else:
+            res_text = "Updated 0 span(s)."
         return {
             "mutated": updated > 0,
             "is_error": False,
-            "result_text": f"Updated {updated} span(s).",
+            "result_text": res_text,
             "written_blobs": {},
             "removed_buffers": [],
             "extra": {"updated": updated},
+        }
+    if action == "batch_toggle_verified":
+        actor = str(payload.get("actor") or "human").strip() or "human"
+        reason = str(payload.get("reason") or "Manual batch status override from workbench panel.").strip()
+        existing = [durable.sources[tid] for tid in target_ids if tid in durable.sources]
+        if not existing:
+            return {
+                "mutated": False,
+                "is_error": False,
+                "result_text": "No sources selected.",
+                "written_blobs": {},
+                "removed_buffers": [],
+                "extra": {"updated": 0},
+            }
+        all_verified = all(str(src.get("verification_status") or "") == "verified" for src in existing)
+        new_status = "unverified" if all_verified else "verified"
+        for src in existing:
+            src["verification_status"] = new_status
+            src["status"] = new_status
+            append_verification_log(src, status=new_status, actor=actor, reason=reason)
+        return {
+            "mutated": True,
+            "is_error": False,
+            "result_text": f"Set {len(existing)} sources -> {new_status} (manual)",
+            "written_blobs": {},
+            "removed_buffers": [],
+            "extra": {"updated": len(existing), "status": new_status},
         }
     if action == "cycle_status":
         source_cycle = ("unverified", "verified", "partial", "unverifiable", "conflict")

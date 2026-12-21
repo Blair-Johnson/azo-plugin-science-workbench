@@ -17,26 +17,57 @@ use azo_plugin_sdk::{JsonValue, emit_json, json_str};
 
 use crate::state::WorkbenchState;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CitationTarget {
+    Docked,
+    Catalog,
+}
+
 pub fn uri_for_id(
     token_id: &str,
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
 ) -> Option<String> {
+    uri_for_id_target(token_id, source_ids, span_ids, note_ids, CitationTarget::Docked)
+}
+
+pub fn uri_for_id_target(
+    token_id: &str,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    target: CitationTarget,
+) -> Option<String> {
     if token_id.starts_with("src_") && source_ids.contains(token_id) {
-        return Some(format!(
-            "azo://panel/science.sources/tab/sources/item/{token_id}"
-        ));
+        return Some(match target {
+            CitationTarget::Docked => {
+                format!("azo://panel/science.sources/tab/sources/item/{token_id}")
+            }
+            CitationTarget::Catalog => {
+                format!("azo://panel/science.catalog/tab/all/item/{token_id}")
+            }
+        });
     }
     if token_id.starts_with("span_") && span_ids.contains(token_id) {
-        return Some(format!(
-            "azo://panel/science.sources/tab/claims/item/{token_id}"
-        ));
+        return Some(match target {
+            CitationTarget::Docked => {
+                format!("azo://panel/science.sources/tab/claims/item/{token_id}")
+            }
+            CitationTarget::Catalog => {
+                format!("azo://panel/science.catalog/tab/claims/item/{token_id}")
+            }
+        });
     }
     if token_id.starts_with("note_") && note_ids.contains(token_id) {
-        return Some(format!(
-            "azo://panel/science.sources/tab/notes/item/{token_id}"
-        ));
+        return Some(match target {
+            CitationTarget::Docked => {
+                format!("azo://panel/science.sources/tab/notes/item/{token_id}")
+            }
+            CitationTarget::Catalog => {
+                format!("azo://action/science.catalog/open_note?item={token_id}")
+            }
+        });
     }
     None
 }
@@ -101,6 +132,7 @@ fn expand_id_list(
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
+    target: CitationTarget,
 ) -> (String, bool) {
     let bytes = inner.as_bytes();
     let mut out = String::with_capacity(inner.len() * 2);
@@ -109,7 +141,7 @@ fn expand_id_list(
     while i < bytes.len() {
         if let Some(end) = match_citation_id_at(bytes, i) {
             let tok = &inner[i..end];
-            if let Some(uri) = uri_for_id(tok, source_ids, span_ids, note_ids) {
+            if let Some(uri) = uri_for_id_target(tok, source_ids, span_ids, note_ids, target) {
                 out.push('[');
                 out.push_str(tok);
                 out.push_str("](");
@@ -140,6 +172,7 @@ fn rewrite_prose_segment(
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
+    target: CitationTarget,
 ) -> String {
     if segment.is_empty()
         || (!segment.contains("src_") && !segment.contains("span_") && !segment.contains("note_"))
@@ -160,7 +193,7 @@ fn rewrite_prose_segment(
             let after = bytes.get(list_end + 1).copied();
             if !matches!(after, Some(b'(') | Some(b'[')) {
                 let inner = &segment[i + 1..list_end];
-                let (expanded, any) = expand_id_list(inner, source_ids, span_ids, note_ids);
+                let (expanded, any) = expand_id_list(inner, source_ids, span_ids, note_ids, target);
                 if any {
                     out.push_str(&expanded);
                 } else {
@@ -179,7 +212,7 @@ fn rewrite_prose_segment(
                 && (id_end == bytes.len() || !is_word_byte(bytes[id_end]))
             {
                 let tok = &segment[i + 1..id_end];
-                if let Some(uri) = uri_for_id(tok, source_ids, span_ids, note_ids) {
+                if let Some(uri) = uri_for_id_target(tok, source_ids, span_ids, note_ids, target) {
                     out.push_str("[@");
                     out.push_str(tok);
                     out.push_str("](");
@@ -233,7 +266,7 @@ fn rewrite_prose_segment(
             };
             if prev_ok && next_ok {
                 let tok = &segment[i..id_end];
-                if let Some(uri) = uri_for_id(tok, source_ids, span_ids, note_ids) {
+                if let Some(uri) = uri_for_id_target(tok, source_ids, span_ids, note_ids, target) {
                     out.push('[');
                     out.push_str(tok);
                     out.push_str("](");
@@ -261,6 +294,7 @@ fn rewrite_inline_code(
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
+    target: CitationTarget,
 ) -> String {
     let inner = raw[tick_len..raw.len() - tick_len].trim();
     if inner.is_empty()
@@ -275,15 +309,20 @@ fn rewrite_inline_code(
         && let Some(end) = match_id_list_at(bytes, 1)
         && end == bytes.len() - 1
     {
-        let (expanded, any) =
-            expand_id_list(&inner[1..bytes.len() - 1], source_ids, span_ids, note_ids);
+        let (expanded, any) = expand_id_list(
+            &inner[1..bytes.len() - 1],
+            source_ids,
+            span_ids,
+            note_ids,
+            target,
+        );
         return if any { expanded } else { raw.to_string() };
     }
     // Case B: `@src_01`
     if let Some(rest) = inner.strip_prefix('@')
         && is_single_citation_id(rest)
     {
-        if let Some(uri) = uri_for_id(rest, source_ids, span_ids, note_ids) {
+        if let Some(uri) = uri_for_id_target(rest, source_ids, span_ids, note_ids, target) {
             return format!("[@{rest}]({uri})");
         }
         return raw.to_string();
@@ -292,7 +331,7 @@ fn rewrite_inline_code(
     if let Some(end) = match_id_list_at(bytes, 0)
         && end == bytes.len()
     {
-        let (expanded, any) = expand_id_list(inner, source_ids, span_ids, note_ids);
+        let (expanded, any) = expand_id_list(inner, source_ids, span_ids, note_ids, target);
         return if any { expanded } else { raw.to_string() };
     }
     raw.to_string()
@@ -482,6 +521,24 @@ pub fn expand_science_citations(
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
 ) -> String {
+    expand_science_citations_for_target(
+        text,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationTarget::Docked,
+    )
+}
+
+/// Expand registered science citation tokens for either the docked `science.sources` panel
+/// or the fullscreen `science.catalog` overlay (keeping `src_*`/`span_*` navigation in-place).
+pub fn expand_science_citations_for_target(
+    text: &str,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    target: CitationTarget,
+) -> String {
     if text.is_empty()
         || (!text.contains("src_") && !text.contains("span_") && !text.contains("note_"))
         || (source_ids.is_empty() && span_ids.is_empty() && note_ids.is_empty())
@@ -496,7 +553,7 @@ pub fn expand_science_citations(
         && !text.contains("]:")
         && !text.contains("://")
     {
-        return rewrite_prose_segment(text, source_ids, span_ids, note_ids);
+        return rewrite_prose_segment(text, source_ids, span_ids, note_ids, target);
     }
 
     let bytes = text.as_bytes();
@@ -512,6 +569,7 @@ pub fn expand_science_citations(
                     source_ids,
                     span_ids,
                     note_ids,
+                    target,
                 ));
             }
             out.push_str(&text[i..end]);
@@ -526,6 +584,7 @@ pub fn expand_science_citations(
                     source_ids,
                     span_ids,
                     note_ids,
+                    target,
                 ));
             }
             out.push_str(&text[i..end]);
@@ -540,6 +599,7 @@ pub fn expand_science_citations(
                     source_ids,
                     span_ids,
                     note_ids,
+                    target,
                 ));
             }
             out.push_str(&rewrite_inline_code(
@@ -548,6 +608,7 @@ pub fn expand_science_citations(
                 source_ids,
                 span_ids,
                 note_ids,
+                target,
             ));
             i = end;
             prose_start = i;
@@ -560,6 +621,7 @@ pub fn expand_science_citations(
                     source_ids,
                     span_ids,
                     note_ids,
+                    target,
                 ));
             }
             out.push_str(&text[i..end]);
@@ -574,6 +636,7 @@ pub fn expand_science_citations(
                     source_ids,
                     span_ids,
                     note_ids,
+                    target,
                 ));
             }
             out.push_str(&text[i..end]);
@@ -591,6 +654,7 @@ pub fn expand_science_citations(
             source_ids,
             span_ids,
             note_ids,
+            target,
         ));
     }
 

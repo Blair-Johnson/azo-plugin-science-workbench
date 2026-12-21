@@ -20,8 +20,8 @@ from driver.queries import (
     run_get_source,
     run_get_source_for_reader,
     run_list_sources,
+    run_panel_snapshot,
     run_plan_scan,
-    run_render_panel_data,
     run_search_corpus,
     run_validate_scan_output,
 )
@@ -331,7 +331,7 @@ def handle_cas_sync(req: Mapping[str, Any]) -> dict[str, Any]:
     known_blob_shas = dict(req.get("known_blob_shas") or {})
     include_manifest = bool(req.get("include_manifest", True))
     include_blobs = bool(req.get("include_blobs", True))
-    include_panel_data = bool(req.get("include_panel_data", False))
+    include_panel_snapshot = bool(req.get("include_panel_snapshot", False))
     render_buffers = [str(b).strip() for b in (req.get("render_buffers") or ()) if str(b or "").strip()]
 
     sync_res = _run_cas_sync(
@@ -353,7 +353,7 @@ def handle_cas_sync(req: Mapping[str, Any]) -> dict[str, Any]:
     durable: ScienceWorkbenchState | None = None
     rt: ScienceWorkbenchRuntime | None = None
 
-    need_durable = include_panel_data or bool(render_buffers) or bool(sync_res.get("exists"))
+    need_durable = include_panel_snapshot or bool(render_buffers) or bool(sync_res.get("exists"))
     if need_durable:
         if manifest is not None and not render_buffers:
             durable, rt, _ = durable_from_manifest(
@@ -407,19 +407,8 @@ def handle_cas_sync(req: Mapping[str, Any]) -> dict[str, Any]:
             bid: render_virtual_buffer(durable, rt, bid, corpus_key=corpus_key)
             for bid in render_buffers
         }
-    if include_panel_data and durable is not None:
-        out["panel_data"] = run_render_panel_data(
-            durable,
-            corpus_key=corpus_key,
-            active_view=str(req.get("active_view") or "split"),
-            active_sources_tab=str(req.get("active_sources_tab") or "sources"),
-            active_catalog_tab=str(req.get("active_catalog_tab") or "all"),
-            opened_seq=int(req.get("opened_seq") or 0),
-            focus_sources=bool(req.get("focus_sources", False)),
-            focus_catalog=bool(req.get("focus_catalog", True)),
-            active_jobs=req.get("active_jobs") if isinstance(req.get("active_jobs"), Mapping) else None,
-            panels=req.get("panels"),
-        )
+    if include_panel_snapshot and durable is not None:
+        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
     return out
 
 
@@ -481,7 +470,7 @@ def _run_populate_demo_op(
     project_name: str,
     corpus_key: str,
     include_manifest: bool,
-    include_panel_data: bool,
+    include_panel_snapshot: bool,
     req: Mapping[str, Any],
 ) -> dict[str, Any]:
     cdir = corpus_dir(state_root or None, project_name, corpus_key)
@@ -521,16 +510,8 @@ def _run_populate_demo_op(
     }
     if include_manifest:
         out["manifest"] = out_manifest
-    if include_panel_data:
-        out["panel_data"] = run_render_panel_data(
-            durable,
-            corpus_key=corpus_key,
-            active_view=str(req.get("active_view") or "split"),
-            active_sources_tab=str(req.get("active_sources_tab") or "sources"),
-            active_catalog_tab=str(req.get("active_catalog_tab") or "all"),
-            opened_seq=int(req.get("opened_seq") or 0),
-            active_jobs=req.get("active_jobs") if isinstance(req.get("active_jobs"), Mapping) else None,
-        )
+    if include_panel_snapshot:
+        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
     return out
 
 
@@ -560,7 +541,7 @@ def handle_cas_mutate(req: Mapping[str, Any]) -> dict[str, Any]:
     payload = dict(req.get("payload") or {})
     include_manifest = bool(req.get("include_manifest", False))
     include_blobs = bool(req.get("include_blobs", False))
-    include_panel_data = bool(req.get("include_panel_data", False))
+    include_panel_snapshot = bool(req.get("include_panel_snapshot", False))
 
     if raw_op == "save_corpus":
         return _run_save_corpus_op(
@@ -575,7 +556,7 @@ def handle_cas_mutate(req: Mapping[str, Any]) -> dict[str, Any]:
             project_name=project_name,
             corpus_key=corpus_key,
             include_manifest=include_manifest,
-            include_panel_data=include_panel_data,
+            include_panel_snapshot=include_panel_snapshot,
             req=req,
         )
 
@@ -662,20 +643,11 @@ def handle_cas_mutate(req: Mapping[str, Any]) -> dict[str, Any]:
         out["manifest"] = manifest
     if include_blobs:
         out["blobs"] = res.get("blobs") or {}
-    if include_panel_data and manifest is not None:
+    if include_panel_snapshot and manifest is not None:
         durable, _, _ = durable_from_manifest(
             manifest, corpus_key=corpus_key, blobs_by_buf=None, populate_inline_abstracts=False
         )
-        out["panel_data"] = run_render_panel_data(
-            durable,
-            corpus_key=corpus_key,
-            active_view=str(req.get("active_view") or "split"),
-            active_sources_tab=str(req.get("active_sources_tab") or "sources"),
-            active_catalog_tab=str(req.get("active_catalog_tab") or "all"),
-            opened_seq=int(req.get("opened_seq") or 0),
-            active_jobs=req.get("active_jobs") if isinstance(req.get("active_jobs"), Mapping) else None,
-            panels=req.get("panels"),
-        )
+        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
     return out
 
 
@@ -825,22 +797,11 @@ def handle_query(req: Mapping[str, Any]) -> dict[str, Any]:
             "cas_version": cas_ver,
         }
 
-    if action == "render_panel_data":
+    if action == "panel_snapshot":
         durable, _rt, cas_ver, _ = _load_corpus_for_read(
             state_root=state_root, project_name=project_name, corpus_key=corpus_key, hydrate="none"
         )
-        res = run_render_panel_data(
-            durable,
-            corpus_key=corpus_key,
-            active_view=str(args.get("active_view") or "split"),
-            active_sources_tab=str(args.get("active_sources_tab") or "sources"),
-            active_catalog_tab=str(args.get("active_catalog_tab") or "all"),
-            opened_seq=int(args.get("opened_seq") or 0),
-            focus_sources=bool(args.get("focus_sources", False)),
-            focus_catalog=bool(args.get("focus_catalog", True)),
-            active_jobs=args.get("active_jobs") if isinstance(args.get("active_jobs"), Mapping) else None,
-            panels=args.get("panels"),
-        )
+        res = run_panel_snapshot(durable, corpus_key=corpus_key)
         return {"status": "complete", "cas_version": cas_ver, **res}
 
     if action == "export_bibtex":
@@ -964,7 +925,7 @@ def handle_db_search(
             "config_dir",
             "include_manifest",
             "include_blobs",
-            "include_panel_data",
+            "include_panel_snapshot",
             "results_buffer_id",
         }
         payload = {k: v for k, v in req.items() if k not in reserved}
@@ -1046,11 +1007,11 @@ def handle_db_search(
         out["manifest"] = manifest
     if bool(req.get("include_blobs", False)):
         out["blobs"] = res.get("blobs") or {}
-    if bool(req.get("include_panel_data", False)) and manifest is not None:
+    if bool(req.get("include_panel_snapshot", False)) and manifest is not None:
         durable, _, _ = durable_from_manifest(
             manifest, corpus_key=corpus_key, blobs_by_buf=None, populate_inline_abstracts=False
         )
-        out["panel_data"] = run_render_panel_data(durable, corpus_key=corpus_key)
+        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
     return out
 
 

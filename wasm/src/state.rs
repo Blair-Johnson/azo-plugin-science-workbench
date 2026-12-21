@@ -323,7 +323,6 @@ pub struct WorkbenchState {
     pub last_docked_view: String,
     pub active_sources_tab: String,
     pub active_catalog_tab: String,
-    pub opened_seq: u64,
     pub job_seq: u64,
     pub cas_version: u64,
     pub source_ids: Vec<String>,
@@ -341,7 +340,6 @@ impl Default for WorkbenchState {
             last_docked_view: String::from("split"),
             active_sources_tab: String::from("sources"),
             active_catalog_tab: String::from("all"),
-            opened_seq: 1,
             job_seq: 0,
             cas_version: 0,
             source_ids: Vec::new(),
@@ -412,7 +410,6 @@ impl WorkbenchState {
             ("last_docked_view", json_str(&self.last_docked_view)),
             ("active_sources_tab", json_str(&self.active_sources_tab)),
             ("active_catalog_tab", json_str(&self.active_catalog_tab)),
-            ("opened_seq", json_u64(self.opened_seq)),
             ("job_seq", json_u64(self.job_seq)),
             ("cas_version", json_u64(self.cas_version)),
             (
@@ -449,11 +446,6 @@ impl WorkbenchState {
         if let Some(s) = v.get("active_catalog_tab").and_then(JsonValue::as_str) {
             st.active_catalog_tab = s.to_string();
         }
-        st.opened_seq = v
-            .get("opened_seq")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(1)
-            .max(1);
         st.job_seq = v.get("job_seq").and_then(JsonValue::as_u64).unwrap_or(0);
         st.cas_version = v
             .get("cas_version")

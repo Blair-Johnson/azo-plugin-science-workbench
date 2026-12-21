@@ -16,7 +16,7 @@ use azo_plugin_sdk::{
 };
 
 use crate::citations::sync_summary_and_reproject;
-use crate::panels::{emit_panel_notice, request_panel_refresh};
+use crate::panels::{emit_panel_notice_with_severity, request_panel_refresh};
 use crate::prompts::format_local_tools_guidance;
 use crate::state::{
     CHANNEL_READER_REPORT, CHANNEL_SCIENCE, DIRECT_LAUNCH_INLINE_BYTES, EFFECT_CAS_MUTATE,
@@ -436,7 +436,7 @@ fn submit_verify_acquire(
             if let Some((bid, cid, cidx)) = tool_ctx {
                 finish_tool_call(bid, cid, cidx, msg, true);
             } else if let Some(pid) = panel_id {
-                emit_panel_notice(pid, msg);
+                emit_panel_notice_with_severity(pid, msg, "error");
             }
         }
     }
@@ -610,17 +610,17 @@ fn handle_verify_acquire_result(
     let call_index = meta.get("call_index").and_then(JsonValue::as_u64).unwrap_or(0) as usize;
     let panel_id = meta.get("panel_id").and_then(JsonValue::as_str);
 
-    let reply = |msg: &str, is_err: bool| {
+    let reply = |msg: &str, is_err: bool, sev_override: Option<&str>| {
         if let (Some(bid), Some(cid)) = (batch_id, call_id) {
             finish_tool_call(bid, cid, call_index, msg, is_err);
         } else if let Some(pid) = panel_id {
-            emit_panel_notice(pid, msg);
-            let _ = emit_json("l3.frontend.set_notice", &json_str(msg));
+            let sev = sev_override.unwrap_or(if is_err { "error" } else { "info" });
+            emit_panel_notice_with_severity(pid, msg, sev);
         }
     };
 
     let Some(r) = res else {
-        reply("ERROR: Verifier pool acquisition failed.", true);
+        reply("ERROR: Verifier pool acquisition failed.", true, Some("error"));
         return;
     };
     let status = r.get("status").and_then(JsonValue::as_str).unwrap_or("");
@@ -629,7 +629,7 @@ fn handle_verify_acquire_result(
 
     match status {
         "not_found" => {
-            reply(&format!("ERROR: Unknown source_id '{source_id}'."), true);
+            reply(&format!("ERROR: Unknown source_id '{source_id}'."), true, Some("error"));
         }
         "duplicate" => {
             let existing = r
@@ -640,6 +640,7 @@ fn handle_verify_acquire_result(
             reply(
                 &format!("Source [{source_id}] is already being verified (job_id={existing})."),
                 false,
+                Some("warn"),
             );
         }
         "queued" => {
@@ -681,6 +682,7 @@ fn handle_verify_acquire_result(
                     "Queued verification for [{source_id}] (job_id={job_id}, position #{pos}, cap={limit}). Will launch automatically as soon as a verifier slot opens."
                 ),
                 false,
+                Some("info"),
             );
         }
         "launch" => {
@@ -723,11 +725,13 @@ fn handle_verify_acquire_result(
                         "Dispatched visible science-verifier worker for [{source_id}] | job_id={job_id} | session={child_sid} (auto-notifies on completion)."
                     ),
                     false,
+                    Some("info"),
                 );
             } else {
                 reply(
                     &format!("ERROR: Failed to launch science-verifier session for [{source_id}]."),
                     true,
+                    Some("error"),
                 );
             }
         }
@@ -736,7 +740,7 @@ fn handle_verify_acquire_result(
                 .get("message")
                 .and_then(JsonValue::as_str)
                 .unwrap_or(other);
-            reply(&format!("ERROR: verifier_pool returned '{msg}'."), true);
+            reply(&format!("ERROR: verifier_pool returned '{msg}'."), true, Some("error"));
         }
     }
 }
@@ -900,6 +904,8 @@ pub fn handle_verify_fetch_source_io(
         }
         jobs.prune_terminal_jobs();
         jobs.save();
+        let mut st = WorkbenchState::load();
+        request_panel_refresh(&mut st, rt, false, false, false);
         rt.save();
         return true;
     }
@@ -1077,16 +1083,25 @@ pub fn launch_interactive_reader(source_id: &str, panel_id: &str) {
             ]),
         ),
     ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
-        rt.in_flight_ops.insert(
-            op_id.to_wire(),
-            json_obj([
-                ("kind", json_str("interactive_reader_prepare")),
-                ("source_id", json_str(source_id)),
-                ("panel_id", json_str(panel_id)),
-            ]),
-        );
-        rt.save();
+    match submit_json(EFFECT_QUERY, &req) {
+        Ok(op_id) => {
+            rt.in_flight_ops.insert(
+                op_id.to_wire(),
+                json_obj([
+                    ("kind", json_str("interactive_reader_prepare")),
+                    ("source_id", json_str(source_id)),
+                    ("panel_id", json_str(panel_id)),
+                ]),
+            );
+            rt.save();
+        }
+        Err(_) => {
+            emit_panel_notice_with_severity(
+                panel_id,
+                "Failed to prepare interactive reader: corpus driver unavailable.",
+                "error",
+            );
+        }
     }
 }
 
@@ -1105,7 +1120,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
         let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
         let raw_source_id = meta.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
         let Some(r) = res else {
-            emit_panel_notice(panel_id, "Failed to prepare interactive reader.");
+            emit_panel_notice_with_severity(panel_id, "Failed to prepare interactive reader.", "error");
             rt.save();
             return true;
         };
@@ -1114,8 +1129,7 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
                 .get("error")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("Source has no tracked text.");
-            emit_panel_notice(panel_id, err);
-            let _ = emit_json("l3.frontend.set_notice", &json_str(err));
+            emit_panel_notice_with_severity(panel_id, err, "warn");
             rt.save();
             return true;
         }
@@ -1178,16 +1192,25 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
             ),
             ("bootstrap", JsonValue::Array(Vec::new())),
         ]);
-        if let Ok(spawn_op) = submit_json("ms.session.spawn", &spawn_spec) {
-            rt.in_flight_ops.insert(
-                spawn_op.to_wire(),
-                json_obj([
-                    ("kind", json_str("interactive_reader_spawn")),
-                    ("child_session_id", json_str(&child_sid)),
-                    ("source_id", json_str(source_id)),
-                    ("panel_id", json_str(panel_id)),
-                ]),
-            );
+        match submit_json("ms.session.spawn", &spawn_spec) {
+            Ok(spawn_op) => {
+                rt.in_flight_ops.insert(
+                    spawn_op.to_wire(),
+                    json_obj([
+                        ("kind", json_str("interactive_reader_spawn")),
+                        ("child_session_id", json_str(&child_sid)),
+                        ("source_id", json_str(source_id)),
+                        ("panel_id", json_str(panel_id)),
+                    ]),
+                );
+            }
+            Err(_) => {
+                emit_panel_notice_with_severity(
+                    panel_id,
+                    &format!("Failed to spawn interactive reader for [{source_id}]."),
+                    "error",
+                );
+            }
         }
         rt.save();
         return true;
@@ -1469,12 +1492,10 @@ pub fn handle_session_spawn_io(
             ]),
         );
         let msg = format!("Opened interactive reader for [{source_id}] (session {actual_sid}).");
-        emit_panel_notice(panel_id, &msg);
-        let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
+        emit_panel_notice_with_severity(panel_id, &msg, "info");
     } else {
         let msg = format!("Failed to spawn interactive reader for [{source_id}].");
-        emit_panel_notice(panel_id, &msg);
-        let _ = emit_json("l3.frontend.set_notice", &json_str(&msg));
+        emit_panel_notice_with_severity(panel_id, &msg, "error");
     }
     true
 }
@@ -2027,12 +2048,13 @@ fn finalize_reader_run(
     jobs.prune_terminal_jobs();
     jobs.save();
 
-    // Persist reader run log in CAS
-    let _ = submit_json(
+    // Persist reader run log in CAS and refresh panels atomically upon completion (no race!)
+    match submit_json(
         EFFECT_CAS_MUTATE,
         &json_obj([
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("op", json_str("record_reader_run")),
+            ("include_panel_snapshot", JsonValue::Bool(st.active_view != "none")),
             (
                 "payload",
                 json_obj([
@@ -2050,9 +2072,17 @@ fn finalize_reader_run(
                 ]),
             ),
         ]),
-    );
-
-    request_panel_refresh(&mut st, rt, false, false, false);
+    ) {
+        Ok(op_id) => {
+            rt.in_flight_ops.insert(
+                op_id.to_wire(),
+                json_obj([("kind", json_str("record_reader_run"))]),
+            );
+        }
+        Err(_) => {
+            request_panel_refresh(&mut st, rt, false, false, false);
+        }
+    }
     rt.save();
 
     // Deliver UNTRUNCATED report on claimed `"science_reader_report"` channel!
@@ -2277,6 +2307,8 @@ pub fn handle_reconcile_inspect_io(
             release_verifier_slot(job_id, rt);
         }
         jobs.save();
+        let mut st = WorkbenchState::load();
+        request_panel_refresh(&mut st, rt, false, false, false);
     }
     rt.save();
     true
@@ -2567,6 +2599,8 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
         if is_verify {
             release_verifier_slot(handle, &mut rt);
         }
+        let mut st = WorkbenchState::load();
+        request_panel_refresh(&mut st, &mut rt, false, false, false);
         rt.save();
         let _ = emit_json(
             "l2.session_control.cancel_outcome",
