@@ -48,12 +48,21 @@ const EPHEMERAL_TEMP_PREFIXES: &[&str] = &[
 /// Progressive detail-rendering budget preventing `azo-ui-panels` 2 MiB silent drop on huge corpora.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DetailBudget {
-    /// 100% untruncated detail cards (default for normal corpora).
+    /// 100% untruncated detail cards with per-item action bars (default for normal corpora).
     Full,
-    /// Cap oversized prose/quote/BibTeX fields with explicit `view(buffer=...)` / `/sources export` pointers.
+    /// Shared per-tab action bar + capped prose/quote/BibTeX fields with `view(buffer=...)` pointers.
     Compact { max_field_chars: usize },
-    /// Lightweight summary cards for extreme corpora (> 2 MiB even when compact).
+    /// Shared per-tab action bar + lightweight summary cards for large corpora.
     Minimal,
+    /// Single-markdown detail stub for extreme corpora (1,000+ sources).
+    UltraMinimal,
+}
+
+impl DetailBudget {
+    #[inline]
+    fn uses_shared_action_bar(self) -> bool {
+        !matches!(self, Self::Full)
+    }
 }
 
 // =========================================================================
@@ -588,14 +597,46 @@ fn build_detail_action_bar(buttons: Vec<(&str, JsonValue)>) -> JsonValue {
     .into_json()
 }
 
+fn shared_source_detail_action_bar() -> JsonValue {
+    build_detail_action_bar(vec![
+        ("ask paper", ActionSpec::emit("ask_interactive", json_obj([]))),
+        ("verify", ActionSpec::emit("verify_source", json_obj([]))),
+        ("insert cite", ActionSpec::emit("insert_cite", json_obj([]))),
+        ("copy BibTeX", ActionSpec::emit("copy_bib", json_obj([]))),
+        ("pin/unpin", ActionSpec::emit("toggle_pin", json_obj([]))),
+    ])
+}
+
+fn shared_claim_detail_action_bar() -> JsonValue {
+    build_detail_action_bar(vec![
+        ("insert cite", ActionSpec::emit("insert_cite", json_obj([]))),
+        ("copy BibTeX", ActionSpec::emit("copy_bib", json_obj([]))),
+        (
+            "mark supported",
+            ActionSpec::emit("mark_supported", json_obj([])),
+        ),
+        (
+            "mark disputed",
+            ActionSpec::emit("mark_disputed", json_obj([])),
+        ),
+    ])
+}
+
+fn shared_note_detail_action_bar() -> JsonValue {
+    build_detail_action_bar(vec![(
+        "insert cite",
+        ActionSpec::emit("insert_cite", json_obj([])),
+    )])
+}
+
 /// Compose a detail card with a single scrollable container for `[header, markdown]`
 /// (matching v1 `render_scrollable_vstack` so wrapped headers never crush the body to 0 rows!)
-/// and a pinned `action_bar` at the bottom.
+/// and an optional per-item pinned `action_bar` at the bottom (omitted when hoisted per-tab).
 fn build_scrollable_detail_card(
     item_id: &str,
     header: JsonValue,
     markdown_content: String,
-    action_bar: JsonValue,
+    action_bar: Option<JsonValue>,
 ) -> JsonValue {
     let scroll_body = UiBox::col(vec![
         header,
@@ -605,7 +646,10 @@ fn build_scrollable_detail_card(
     .scroll(true)
     .into_json();
 
-    UiBox::col(vec![scroll_body, action_bar]).into_json()
+    match action_bar {
+        Some(bar) => UiBox::col(vec![scroll_body, bar]).into_json(),
+        None => scroll_body,
+    }
 }
 
 fn build_source_detail(
@@ -682,6 +726,32 @@ fn build_source_detail(
     };
 
     let authors_text = authors_display(src);
+    if budget == DetailBudget::UltraMinimal {
+        let mut md = format!(
+            "**@{sid}** · {}\n\n**{}**",
+            meta_parts.join(" · "),
+            str_field(src, "title")
+        );
+        if !authors_text.is_empty() {
+            md.push_str(&format!("\n{authors_text}"));
+        }
+        if let Some(cap) = caption.as_deref() {
+            md.push_str(&format!("\n{cap}"));
+        }
+        let url = str_field(src, "url").trim();
+        if !url.is_empty() {
+            md.push_str(&format!("\n\n**URL:** [{url}]({url})"));
+        }
+        md.push_str(&format!(
+            "\n\n*Compact index view (large corpus). Call `get_source(\"{sid}\")` or `view(buffer=\"{}\")` for full details.*",
+            ref_fulltext_buffer_id(sid)
+        ));
+        return UiMarkdown::new(md)
+            .id(format!("detail_md.{sid}"))
+            .scroll(true)
+            .into_json();
+    }
+
     let header = build_detail_header(
         &format!("@{sid}"),
         verify_status_tone(vstatus),
@@ -695,25 +765,29 @@ fn build_source_detail(
         caption.as_deref(),
     );
 
-    let action_bar = build_detail_action_bar(vec![
-        (
-            "ask paper",
-            ActionSpec::emit("ask_interactive", json_obj([("item_id", json_str(sid))])),
-        ),
-        (
-            "verify",
-            ActionSpec::emit("verify_source", json_obj([("item_id", json_str(sid))])),
-        ),
-        ("insert cite", ActionSpec::insert_text(format!("[{sid}]"), false)),
-        (
-            "copy BibTeX",
-            ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sid))])),
-        ),
-        (
-            if pinned { "unpin" } else { "pin" },
-            ActionSpec::emit("toggle_pin", json_obj([("item_id", json_str(sid))])),
-        ),
-    ]);
+    let action_bar = if budget.uses_shared_action_bar() {
+        None
+    } else {
+        Some(build_detail_action_bar(vec![
+            (
+                "ask paper",
+                ActionSpec::emit("ask_interactive", json_obj([("item_id", json_str(sid))])),
+            ),
+            (
+                "verify",
+                ActionSpec::emit("verify_source", json_obj([("item_id", json_str(sid))])),
+            ),
+            ("insert cite", ActionSpec::insert_text(format!("[{sid}]"), false)),
+            (
+                "copy BibTeX",
+                ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sid))])),
+            ),
+            (
+                if pinned { "unpin" } else { "pin" },
+                ActionSpec::emit("toggle_pin", json_obj([("item_id", json_str(sid))])),
+            ),
+        ]))
+    };
 
     if budget == DetailBudget::Minimal {
         let mut minimal = Vec::new();
@@ -723,10 +797,10 @@ fn build_source_detail(
         }
         let abs = str_field(src, "abstract");
         if !abs.is_empty() {
-            minimal.push(format!("### Abstract\n{}", truncate_text(abs, 280)));
+            minimal.push(format!("### Abstract\n{}", truncate_text(abs, 240)));
         }
         minimal.push(format!(
-            "*Compact view active (large corpus > 2 MiB budget). Call `get_source(\"{sid}\")` or `view(buffer=\"{}\")` for full details.*",
+            "*Compact view active (large corpus). Call `get_source(\"{sid}\")` or `view(buffer=\"{}\")` for full details.*",
             ref_fulltext_buffer_id(sid)
         ));
         return build_scrollable_detail_card(sid, header, minimal.join("\n\n"), action_bar);
@@ -735,7 +809,7 @@ fn build_source_detail(
     let max_field = match budget {
         DetailBudget::Full => usize::MAX,
         DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal => 280,
+        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
     };
 
     // Human-first section order matching panels.py:
@@ -877,7 +951,7 @@ fn build_source_detail(
         let log_limit = if budget == DetailBudget::Full {
             vlog.len()
         } else {
-            4
+            2
         };
         for entry in vlog.iter().rev().take(log_limit) {
             let ts = str_field(entry, "timestamp");
@@ -906,7 +980,7 @@ fn build_source_detail(
         let rlog_limit = if budget == DetailBudget::Full {
             rlog.len()
         } else {
-            5
+            2
         };
         for entry in rlog.iter().rev().take(rlog_limit) {
             let ts = str_field(entry, "timestamp");
@@ -1063,7 +1137,7 @@ fn build_claim_detail(
     let max_quote = match budget {
         DetailBudget::Full => usize::MAX,
         DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal => 300,
+        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
     };
 
     let mut lines: Vec<String> = vec![
@@ -1115,7 +1189,9 @@ fn build_claim_detail(
     }
 
     let vnotes = str_field(sp, "verifier_notes");
-    if !vnotes.is_empty() && budget != DetailBudget::Minimal {
+    if !vnotes.is_empty()
+        && !matches!(budget, DetailBudget::Minimal | DetailBudget::UltraMinimal)
+    {
         lines.push(String::new());
         lines.push(String::from("### Verifier Notes"));
         lines.push(snap.link_citations(vnotes, target));
@@ -1162,37 +1238,37 @@ fn build_claim_detail(
         }
     }
 
-    let mut buttons: Vec<(&str, JsonValue)> = vec![(
-        "insert cite",
-        ActionSpec::insert_text(format!("[{sp_id}]"), false),
-    )];
-    if src.is_some() {
+    let action_bar = if budget.uses_shared_action_bar() {
+        None
+    } else {
+        let mut buttons: Vec<(&str, JsonValue)> = vec![(
+            "insert cite",
+            ActionSpec::insert_text(format!("[{sp_id}]"), false),
+        )];
+        if src.is_some() {
+            buttons.push((
+                "copy BibTeX",
+                ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sp_id))])),
+            ));
+        }
         buttons.push((
-            "copy BibTeX",
-            ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sp_id))])),
+            "mark supported",
+            ActionSpec::emit(
+                "mark_supported",
+                json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
+            ),
         ));
-    }
-    buttons.push((
-        "mark supported",
-        ActionSpec::emit(
-            "mark_supported",
-            json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
-        ),
-    ));
-    buttons.push((
-        "mark disputed",
-        ActionSpec::emit(
-            "mark_disputed",
-            json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
-        ),
-    ));
+        buttons.push((
+            "mark disputed",
+            ActionSpec::emit(
+                "mark_disputed",
+                json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
+            ),
+        ));
+        Some(build_detail_action_bar(buttons))
+    };
 
-    build_scrollable_detail_card(
-        sp_id,
-        header,
-        lines.join("\n"),
-        build_detail_action_bar(buttons),
-    )
+    build_scrollable_detail_card(sp_id, header, lines.join("\n"), action_bar)
 }
 
 fn build_note_detail(
@@ -1235,7 +1311,7 @@ fn build_note_detail(
     let max_body = match budget {
         DetailBudget::Full => usize::MAX,
         DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal => 300,
+        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
     };
     let linked_body = snap.link_citations(str_field(nt, "body"), CitationTarget::Docked);
     let body = clip_multiline_for_budget(
@@ -1251,15 +1327,16 @@ fn build_note_detail(
     lines.push(String::new());
     lines.push(body);
 
-    build_scrollable_detail_card(
-        nid,
-        header,
-        lines.join("\n"),
-        build_detail_action_bar(vec![(
+    let action_bar = if budget.uses_shared_action_bar() {
+        None
+    } else {
+        Some(build_detail_action_bar(vec![(
             "insert cite",
             ActionSpec::insert_text(format!("[{nid}]"), false),
-        )]),
-    )
+        )]))
+    };
+
+    build_scrollable_detail_card(nid, header, lines.join("\n"), action_bar)
 }
 
 // =========================================================================
@@ -1382,21 +1459,22 @@ fn build_sources_items(
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{sid}]")));
-        meta.insert(
-            String::from("link"),
-            json_str(source_link_for(sid, CitationTarget::Docked)),
-        );
-        meta.insert(
-            String::from("full_uri"),
-            json_str(format!("azo://panel/{PANEL_CATALOG_ID}/tab/all/item/{sid}")),
-        );
+        if budget == DetailBudget::Full {
+            meta.insert(
+                String::from("link"),
+                json_str(source_link_for(sid, CitationTarget::Docked)),
+            );
+            meta.insert(
+                String::from("full_uri"),
+                json_str(format!("azo://panel/{PANEL_CATALOG_ID}/tab/all/item/{sid}")),
+            );
+        }
 
         items.push(
             ListItem::new(sid)
                 .cells(cells)
                 .meta(meta)
                 .detail(build_source_detail(snap, src, detailed, budget))
-                .on_activate(ActionSpec::insert_text(format!("[{sid}]"), false))
                 .into_json(),
         );
     }
@@ -1458,23 +1536,24 @@ fn build_claims_items(
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{sp_id}]")));
-        meta.insert(
-            String::from("link"),
-            json_str(span_link_for(sp_id, CitationTarget::Docked)),
-        );
-        meta.insert(
-            String::from("full_uri"),
-            json_str(format!(
-                "azo://panel/{PANEL_CATALOG_ID}/tab/claims/item/{sp_id}"
-            )),
-        );
+        if budget == DetailBudget::Full {
+            meta.insert(
+                String::from("link"),
+                json_str(span_link_for(sp_id, CitationTarget::Docked)),
+            );
+            meta.insert(
+                String::from("full_uri"),
+                json_str(format!(
+                    "azo://panel/{PANEL_CATALOG_ID}/tab/claims/item/{sp_id}"
+                )),
+            );
+        }
 
         items.push(
             ListItem::new(sp_id)
                 .cells(cells)
                 .meta(meta)
                 .detail(build_claim_detail(snap, sp, detailed, budget))
-                .on_activate(ActionSpec::insert_text(format!("[{sp_id}]"), false))
                 .into_json(),
         );
     }
@@ -1505,18 +1584,19 @@ fn build_notes_items(snap: &PanelSnapshot<'_>, budget: DetailBudget) -> Vec<Json
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{nid}]")));
-        meta.insert(
-            String::from("link"),
-            json_str(note_link_for(nid, CitationTarget::Docked)),
-        );
-        meta.insert(String::from("full_uri"), json_str(full_uri));
+        if budget == DetailBudget::Full {
+            meta.insert(
+                String::from("link"),
+                json_str(note_link_for(nid, CitationTarget::Docked)),
+            );
+            meta.insert(String::from("full_uri"), json_str(full_uri));
+        }
 
         items.push(
             ListItem::new(nid)
                 .cells(cells)
                 .meta(meta)
                 .detail(build_note_detail(snap, nt, budget))
-                .on_activate(ActionSpec::insert_text(format!("[{nid}]"), false))
                 .into_json(),
         );
     }
@@ -1550,7 +1630,13 @@ fn build_table_list(
     list
 }
 
-fn build_split_tab_body(list: JsonValue, list_id: &str, ratio_pct: u16, empty_md: &str) -> JsonValue {
+fn build_split_tab_body(
+    list: JsonValue,
+    list_id: &str,
+    ratio_pct: u16,
+    empty_md: &str,
+    shared_action_bar: Option<JsonValue>,
+) -> JsonValue {
     let left = UiBox::col(vec![list])
         .size(json_obj([("pct", json_u64(u64::from(ratio_pct)))]))
         .into_json();
@@ -1558,8 +1644,12 @@ fn build_split_tab_body(list: JsonValue, list_id: &str, ratio_pct: u16, empty_md
         .scroll(false)
         .empty(UiMarkdown::new(empty_md).into_json())
         .into_json();
+    let right_children = match shared_action_bar {
+        Some(bar) => vec![detail, bar],
+        None => vec![detail],
+    };
     let right = insert_field(
-        UiBox::col(vec![detail])
+        UiBox::col(right_children)
             .size(json_str("fill"))
             .border("left")
             .border_tone("dock_border")
@@ -1808,6 +1898,22 @@ pub fn build_sources_panel_with_budget(
         "sources"
     };
 
+    let shared_src_bar = if budget.uses_shared_action_bar() && !snap.sources.is_empty() {
+        Some(shared_source_detail_action_bar())
+    } else {
+        None
+    };
+    let shared_claim_bar = if budget.uses_shared_action_bar() && !snap.spans.is_empty() {
+        Some(shared_claim_detail_action_bar())
+    } else {
+        None
+    };
+    let shared_note_bar = if budget.uses_shared_action_bar() && !snap.notes.is_empty() {
+        Some(shared_note_detail_action_bar())
+    } else {
+        None
+    };
+
     let tabs = UiTabs::new(
         "workbench_tabs",
         vec![
@@ -1819,6 +1925,7 @@ pub fn build_sources_panel_with_budget(
                     "sources_table",
                     62,
                     "*No sources yet. Register papers with `register_source` or import a saved corpus via `/sources corpus import <key>`.*",
+                    shared_src_bar,
                 ),
             )
             .lazy(true)
@@ -1831,6 +1938,7 @@ pub fn build_sources_panel_with_budget(
                     "claims_table",
                     58,
                     "*No attributed spans yet. Ground claims with `attribute_span`.*",
+                    shared_claim_bar,
                 ),
             )
             .lazy(true)
@@ -1843,6 +1951,7 @@ pub fn build_sources_panel_with_budget(
                     "notes_table",
                     50,
                     "*No research notes yet. Synthesize findings with `add_research_note`.*",
+                    shared_note_bar,
                 ),
             )
             .lazy(true)
@@ -1960,17 +2069,17 @@ pub fn build_sources_panel_with_budget(
 
 fn catalog_source_columns() -> Vec<JsonValue> {
     vec![
-        col_spec("mark", "", Some(6), false, "text", None, false),
+        col_spec("mark", "", Some(5), false, "text", None, false),
         col_spec("id", "ID", Some(7), true, "text", Some("tool"), true),
         col_spec("year", "Year", Some(6), true, "number", Some("muted"), false),
-        col_spec("author", "Author", Some(11), true, "text", Some("title"), false),
+        col_spec("author", "Author", Some(10), true, "text", Some("title"), false),
         col_spec("title", "Title", None, true, "text", Some("text"), false),
-        col_spec("venue", "Venue", Some(9), true, "text", Some("muted"), false),
+        col_spec("venue", "Venue", Some(8), true, "text", Some("muted"), false),
         col_spec("cites", "Cites", Some(5), true, "number", Some("info"), false),
         col_spec("spans", "Spans", Some(5), true, "number", Some("info"), false),
         col_spec("access", "Text", Some(4), true, "text", None, false),
-        col_spec("verify", "Verify", Some(10), true, "text", None, false),
-        col_spec("tags", "Tags", Some(12), true, "text", Some("muted"), false),
+        col_spec("verify", "Verify", Some(9), true, "text", None, false),
+        col_spec("tags", "Tags", Some(8), true, "text", Some("muted"), false),
     ]
 }
 
@@ -2048,7 +2157,7 @@ pub fn build_catalog_panel_with_budget(
         DetailBudget::Compact { .. } => {
             clip_multiline_for_budget(bib_raw, 40_000, "run `/sources export sources.bib` for full file")
         }
-        DetailBudget::Minimal => {
+        DetailBudget::Minimal | DetailBudget::UltraMinimal => {
             clip_multiline_for_budget(bib_raw, 8_000, "run `/sources export sources.bib` for full file")
         }
     };
@@ -2064,6 +2173,22 @@ pub fn build_catalog_panel_with_budget(
         "all"
     };
 
+    let shared_all_bar = if budget.uses_shared_action_bar() && !snap.sources.is_empty() {
+        Some(shared_source_detail_action_bar())
+    } else {
+        None
+    };
+    let shared_pinned_bar = if budget.uses_shared_action_bar() && !pinned_sources.is_empty() {
+        Some(shared_source_detail_action_bar())
+    } else {
+        None
+    };
+    let shared_claims_bar = if budget.uses_shared_action_bar() && !snap.spans.is_empty() {
+        Some(shared_claim_detail_action_bar())
+    } else {
+        None
+    };
+
     let tabs = UiTabs::new(
         "catalog_tabs",
         vec![
@@ -2073,8 +2198,9 @@ pub fn build_catalog_panel_with_budget(
                 build_split_tab_body(
                     catalog_table,
                     "catalog_table",
-                    58,
+                    62,
                     "*Select a source to inspect provenance, buffers, and BibTeX.*",
+                    shared_all_bar,
                 ),
             )
             .lazy(true)
@@ -2085,8 +2211,9 @@ pub fn build_catalog_panel_with_budget(
                 build_split_tab_body(
                     pinned_table,
                     "pinned_table",
-                    58,
+                    62,
                     "*No pinned sources yet. Press `[p]` on any source to pin it.*",
+                    shared_pinned_bar,
                 ),
             )
             .lazy(true)
@@ -2099,6 +2226,7 @@ pub fn build_catalog_panel_with_budget(
                     "catalog_claims_table",
                     54,
                     "*No attributed claims yet. Use `attribute_span` to anchor verbatim spans.*",
+                    shared_claims_bar,
                 ),
             )
             .lazy(true)
@@ -2305,26 +2433,71 @@ pub fn hide_all_panels(st: &mut WorkbenchState) {
     close_panel(PANEL_SOURCES_ID);
 }
 
-/// Build a panel within `PANEL_JSON_BUDGET_BYTES` (2 MiB cap), progressively degrading from
-/// `Full` -> `Compact` -> `Minimal` only when an extreme corpus would otherwise be silently
-/// dropped by `azo-ui-panels`.
-pub fn fit_panel_to_budget<F>(mut build_fn: F) -> (JsonValue, DetailBudget)
+/// Build a panel within `PANEL_JSON_BUDGET_BYTES` (2 MiB cap), choosing an intelligent
+/// starting tier from `source_count` to avoid wasted WASM fuel and progressively degrading
+/// through `Full` -> `Compact` -> `Minimal` -> `UltraMinimal` so large corpora never get
+/// silently dropped by `azo-ui-panels`.
+pub fn fit_panel_to_budget_for_count<F>(
+    source_count: usize,
+    mut build_fn: F,
+) -> (JsonValue, DetailBudget)
 where
     F: FnMut(DetailBudget) -> JsonValue,
 {
-    for budget in [
-        DetailBudget::Full,
-        DetailBudget::Compact {
-            max_field_chars: 1200,
-        },
-        DetailBudget::Minimal,
-    ] {
+    let tiers: &[DetailBudget] = if source_count <= 160 {
+        &[
+            DetailBudget::Full,
+            DetailBudget::Compact {
+                max_field_chars: 800,
+            },
+            DetailBudget::Compact {
+                max_field_chars: 250,
+            },
+            DetailBudget::Minimal,
+            DetailBudget::UltraMinimal,
+        ]
+    } else if source_count <= 450 {
+        &[
+            DetailBudget::Compact {
+                max_field_chars: 800,
+            },
+            DetailBudget::Compact {
+                max_field_chars: 250,
+            },
+            DetailBudget::Minimal,
+            DetailBudget::UltraMinimal,
+        ]
+    } else if source_count <= 900 {
+        &[
+            DetailBudget::Compact {
+                max_field_chars: 600,
+            },
+            DetailBudget::Compact {
+                max_field_chars: 250,
+            },
+            DetailBudget::Minimal,
+            DetailBudget::UltraMinimal,
+        ]
+    } else {
+        &[DetailBudget::Minimal, DetailBudget::UltraMinimal]
+    };
+
+    let mut last: Option<(JsonValue, DetailBudget)> = None;
+    for &budget in tiers {
         let panel = build_fn(budget);
         if stringify_json(&panel).len() <= PANEL_JSON_BUDGET_BYTES {
             return (panel, budget);
         }
+        last = Some((panel, budget));
     }
-    (build_fn(DetailBudget::Minimal), DetailBudget::Minimal)
+    last.expect("budget tiers non-empty")
+}
+
+pub fn fit_panel_to_budget<F>(build_fn: F) -> (JsonValue, DetailBudget)
+where
+    F: FnMut(DetailBudget) -> JsonValue,
+{
+    fit_panel_to_budget_for_count(0, build_fn)
 }
 
 // =========================================================================
@@ -2442,14 +2615,18 @@ pub fn publish_panel_snapshot_result(
     let snap = PanelSnapshot::from_json(raw_snapshot, &st.effective_corpus_key());
     let jobs = WorkbenchJobsState::load();
 
+    let n_sources = snap.sources.len();
     if st.active_view == "full" {
-        if st.last_docked_view == "split" {
-            let (docked, _) = fit_panel_to_budget(|b| {
+        // Keep the background docked panel synchronized on normal corpora; on large corpora
+        // (>160 sources) avoid doubling WASM work/fuel while hidden behind the fullscreen overlay
+        // (closing `science.catalog` triggers an immediate refresh of `science.sources`).
+        if st.last_docked_view == "split" && n_sources <= 160 {
+            let (docked, _) = fit_panel_to_budget_for_count(n_sources, |b| {
                 build_sources_panel_with_budget(&snap, &jobs, &st.active_sources_tab, false, false, b)
             });
             let _ = ui::publish(&docked);
         }
-        let (catalog, _) = fit_panel_to_budget(|b| {
+        let (catalog, _) = fit_panel_to_budget_for_count(n_sources, |b| {
             build_catalog_panel_with_budget(
                 &snap,
                 &jobs,
@@ -2462,7 +2639,7 @@ pub fn publish_panel_snapshot_result(
         let _ = ui::publish(&catalog);
     } else {
         close_panel(PANEL_CATALOG_ID);
-        let (docked, _) = fit_panel_to_budget(|b| {
+        let (docked, _) = fit_panel_to_budget_for_count(n_sources, |b| {
             build_sources_panel_with_budget(
                 &snap,
                 &jobs,
@@ -3365,7 +3542,7 @@ mod tests {
             .get("width")
             .and_then(JsonValue::as_u64)
             .unwrap();
-        assert!(col0_w >= 6);
+        assert!(col0_w >= 5);
 
         // Catalog detail links stay in-place in `science.catalog` (and route notes via `open_note` action)
         let src1_md = detail_markdown(all_list.get("items").unwrap().as_array().unwrap()[0].get("detail").unwrap());
@@ -3419,6 +3596,77 @@ mod tests {
                 .get("id")
                 .and_then(JsonValue::as_str),
             Some("id")
+        );
+    }
+
+    #[test]
+    fn large_corpus_600_sources_fits_under_2mib_panel_budget() {
+        let abstract_sample = "This paper evaluates large-scale language model harnesses across multi-turn scientific literature review benchmarks, comparing citation grounding accuracy, full-text verification latency, and span-anchored claim attribution under constrained memory and context budgets. ".repeat(6);
+        let mut sources = Vec::with_capacity(600);
+        let mut source_ids = Vec::with_capacity(600);
+        let mut bib_map = BTreeMap::new();
+        for i in 1..=600 {
+            let sid = format!("src_{i:03}");
+            source_ids.push(json_str(&sid));
+            bib_map.insert(
+                sid.clone(),
+                json_str(format!(
+                    "@inproceedings{{{sid}, title={{Benchmark Paper {i}}}, author={{Author {i}}}, year={{2026}}}}"
+                )),
+            );
+            sources.push(json_obj([
+                ("id", json_str(&sid)),
+                ("title", json_str(format!("Evaluating Agentic Literature Review Harness #{i}"))),
+                ("authors", JsonValue::Array(vec![json_str(format!("Researcher {i}")), json_str("Coauthor B")])),
+                ("year", json_i64(2026)),
+                ("venue", json_str("ICML 2026")),
+                ("url", json_str(format!("https://arxiv.org/abs/2607.{i:05}"))),
+                ("doi", json_str(format!("10.48550/arXiv.2607.{i:05}"))),
+                ("abstract", json_str(&abstract_sample)),
+                ("verification_status", json_str(if i % 3 == 0 { "verified" } else { "unverified" })),
+                ("access_tier", json_str(if i % 3 == 0 { "full_text" } else { "abstract_only" })),
+                ("pinned", JsonValue::Bool(i <= 10)),
+            ]));
+        }
+        let raw = json_obj([
+            ("corpus_key", json_str("stress-600")),
+            (
+                "stats",
+                json_obj([
+                    ("sources", json_u64(600)),
+                    ("verified_sources", json_u64(200)),
+                    ("fulltext_sources", json_u64(200)),
+                    ("pinned_sources", json_u64(10)),
+                ]),
+            ),
+            ("source_ids", JsonValue::Array(source_ids)),
+            ("span_ids", JsonValue::Array(Vec::new())),
+            ("note_ids", JsonValue::Array(Vec::new())),
+            ("sources", JsonValue::Array(sources)),
+            ("spans", JsonValue::Array(Vec::new())),
+            ("notes", JsonValue::Array(Vec::new())),
+            ("bibtex_by_source", JsonValue::Object(bib_map)),
+            ("bibtex_document", json_str("% bibtex\n".repeat(4000))),
+        ]);
+        let snap = PanelSnapshot::from_json(&raw, "stress-600");
+        let jobs = WorkbenchJobsState::default();
+
+        let (sources_panel, sb) = fit_panel_to_budget_for_count(snap.sources.len(), |b| {
+            build_sources_panel_with_budget(&snap, &jobs, "sources", false, false, b)
+        });
+        let sources_bytes = stringify_json(&sources_panel).len();
+        assert!(
+            sources_bytes <= PANEL_JSON_BUDGET_BYTES,
+            "600-source docked panel {sources_bytes}B exceeded budget (tier={sb:?})"
+        );
+
+        let (catalog_panel, cb) = fit_panel_to_budget_for_count(snap.sources.len(), |b| {
+            build_catalog_panel_with_budget(&snap, &jobs, "all", false, false, b)
+        });
+        let catalog_bytes = stringify_json(&catalog_panel).len();
+        assert!(
+            catalog_bytes <= PANEL_JSON_BUDGET_BYTES,
+            "600-source catalog panel {catalog_bytes}B exceeded budget (tier={cb:?})"
         );
     }
 }
