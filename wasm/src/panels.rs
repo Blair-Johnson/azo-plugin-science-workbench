@@ -10,11 +10,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use azo_plugin_sdk::ui::{
-    self, Action, ActionSpec, Effect, ListItem, Panel, SpanBuilder, TabItem, UiBox, UiDetail,
-    UiList, UiMarkdown, UiTabs, UiText, stateful,
+    self, Action, ActionSpec, Effect, ListItem, Panel, Patch, SpanBuilder, TabItem, UiBox, UiList,
+    UiMarkdown, UiTabs, UiText, stateful,
 };
 use azo_plugin_sdk::{
-    JsonValue, json_i64, json_obj, json_str, json_u64, stringify_json, submit_json,
+    JsonValue, UniqueId, cancel, json_i64, json_obj, json_str, json_u64, stringify_json,
+    submit_json,
 };
 
 use crate::citations::{
@@ -29,9 +30,14 @@ pub const PLUGIN_ID: &str = "science_workbench";
 pub const VALID_SOURCES_TABS: &[&str] = &["sources", "claims", "notes"];
 pub const VALID_CATALOG_TABS: &[&str] = &["all", "pinned", "claims", "bibtex"];
 
-/// Safety headroom under `azo_ui_panels::MAX_UI_PANEL_BYTES` (2 MiB) leaving room for server
-/// envelope fields (`opened_seq`, `panel_rev`).
-const PANEL_JSON_BUDGET_BYTES: usize = 1_950_000;
+/// Named detail slots patched in-place via `ui::patch` on selection change (0 truncation, O(1) per row).
+pub const SLOT_SOURCES: &str = "detail_slot.sources";
+pub const SLOT_CLAIMS: &str = "detail_slot.claims";
+pub const SLOT_NOTES: &str = "detail_slot.notes";
+pub const SLOT_CATALOG_ALL: &str = "detail_slot.catalog_all";
+pub const SLOT_CATALOG_PINNED: &str = "detail_slot.catalog_pinned";
+pub const SLOT_CATALOG_CLAIMS: &str = "detail_slot.catalog_claims";
+
 /// Safety headroom under `azo_ui_panels::MAX_UI_EFFECT_BYTES` (64 KiB) leaving room for `"seq"`.
 const EFFECT_JSON_BUDGET_BYTES: usize = 65_480;
 
@@ -44,26 +50,6 @@ const EPHEMERAL_TEMP_PREFIXES: &[&str] = &[
     "/private/var/folders/",
     "/dev/shm/",
 ];
-
-/// Progressive detail-rendering budget preventing `azo-ui-panels` 2 MiB silent drop on huge corpora.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum DetailBudget {
-    /// 100% untruncated detail cards with per-item action bars (default for normal corpora).
-    Full,
-    /// Shared per-tab action bar + capped prose/quote/BibTeX fields with `view(buffer=...)` pointers.
-    Compact { max_field_chars: usize },
-    /// Shared per-tab action bar + lightweight summary cards for large corpora.
-    Minimal,
-    /// Single-markdown detail stub for extreme corpora (1,000+ sources).
-    UltraMinimal,
-}
-
-impl DetailBudget {
-    #[inline]
-    fn uses_shared_action_bar(self) -> bool {
-        !matches!(self, Self::Full)
-    }
-}
 
 // =========================================================================
 // JSON / Formatting Helpers
@@ -223,14 +209,6 @@ pub fn truncate_text(text: &str, limit: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
-fn clip_multiline_for_budget(text: &str, max_chars: usize, hint: &str) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let prefix: String = text.chars().take(max_chars).collect();
-    format!("{}\n\n*… [truncated for panel size budget; {hint}]*", prefix.trim_end())
-}
-
 fn source_link_for(sid: &str, target: CitationTarget) -> String {
     match target {
         CitationTarget::Docked => {
@@ -329,12 +307,18 @@ pub struct PanelSnapshot<'a> {
     pub note_ids: BTreeSet<String>,
     pub sources: Vec<&'a JsonValue>,
     pub sources_by_id: BTreeMap<String, &'a JsonValue>,
+    pub detail_sources: BTreeMap<String, &'a JsonValue>,
     pub spans: Vec<&'a JsonValue>,
     pub spans_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
+    pub detail_spans: BTreeMap<String, &'a JsonValue>,
+    pub detail_spans_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub notes: Vec<&'a JsonValue>,
     pub notes_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
+    pub detail_notes: BTreeMap<String, &'a JsonValue>,
+    pub detail_notes_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub bibtex_by_source: BTreeMap<String, String>,
     pub bibtex_document: String,
+    pub bibtex_hydrated: bool,
 }
 
 impl<'a> PanelSnapshot<'a> {
@@ -375,6 +359,13 @@ impl<'a> PanelSnapshot<'a> {
             }
         }
 
+        let mut detail_sources: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
+        if let Some(obj) = raw.get("detail_sources").and_then(JsonValue::as_object) {
+            for (k, v) in obj {
+                detail_sources.insert(k.clone(), v);
+            }
+        }
+
         let mut spans: Vec<&'a JsonValue> = Vec::new();
         let mut spans_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
         let mut span_ids: BTreeSet<String> = BTreeSet::new();
@@ -397,6 +388,21 @@ impl<'a> PanelSnapshot<'a> {
                     && !s.is_empty()
                 {
                     span_ids.insert(s.to_string());
+                }
+            }
+        }
+
+        let mut detail_spans: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
+        let mut detail_spans_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
+        if let Some(obj) = raw.get("detail_spans").and_then(JsonValue::as_object) {
+            for (k, v) in obj {
+                detail_spans.insert(k.clone(), v);
+                let sid = str_field(v, "source_id");
+                if !sid.is_empty() {
+                    detail_spans_by_source
+                        .entry(sid.to_string())
+                        .or_default()
+                        .push(v);
                 }
             }
         }
@@ -426,6 +432,17 @@ impl<'a> PanelSnapshot<'a> {
             }
         }
 
+        let mut detail_notes: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
+        let mut detail_notes_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
+        if let Some(obj) = raw.get("detail_notes").and_then(JsonValue::as_object) {
+            for (k, v) in obj {
+                detail_notes.insert(k.clone(), v);
+                for sid in str_list_field(v, "source_ids") {
+                    detail_notes_by_source.entry(sid).or_default().push(v);
+                }
+            }
+        }
+
         let mut bibtex_by_source: BTreeMap<String, String> = BTreeMap::new();
         if let Some(obj) = raw.get("bibtex_by_source").and_then(JsonValue::as_object) {
             for (k, v) in obj {
@@ -439,6 +456,10 @@ impl<'a> PanelSnapshot<'a> {
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_string();
+        let bibtex_hydrated = raw
+            .get("bibtex_hydrated")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(!bibtex_document.is_empty() || sources.is_empty());
 
         Self {
             corpus_key,
@@ -448,23 +469,82 @@ impl<'a> PanelSnapshot<'a> {
             note_ids,
             sources,
             sources_by_id,
+            detail_sources,
             spans,
             spans_by_source,
+            detail_spans,
+            detail_spans_by_source,
             notes,
             notes_by_source,
+            detail_notes,
+            detail_notes_by_source,
             bibtex_by_source,
             bibtex_document,
+            bibtex_hydrated,
         }
     }
 
-    fn link_citations(&self, text: &str, target: CitationTarget) -> String {
-        expand_science_citations_for_target(
-            text,
-            &self.source_ids,
-            &self.span_ids,
-            &self.note_ids,
-            target,
-        )
+    fn full_source(&self, sid: &str) -> Option<&'a JsonValue> {
+        self.detail_sources
+            .get(sid)
+            .or_else(|| self.sources_by_id.get(sid))
+            .copied()
+    }
+
+    fn full_span(&self, sp_id: &str) -> Option<&'a JsonValue> {
+        self.detail_spans.get(sp_id).copied().or_else(|| {
+            self.spans
+                .iter()
+                .copied()
+                .find(|sp| str_field(sp, "id") == sp_id)
+        })
+    }
+
+    fn full_note(&self, nid: &str) -> Option<&'a JsonValue> {
+        self.detail_notes.get(nid).copied().or_else(|| {
+            self.notes
+                .iter()
+                .copied()
+                .find(|nt| str_field(nt, "id") == nid)
+        })
+    }
+
+    fn spans_for_source(&self, sid: &str) -> &[&'a JsonValue] {
+        self.detail_spans_by_source
+            .get(sid)
+            .or_else(|| self.spans_by_source.get(sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn notes_for_source(&self, sid: &str) -> &[&'a JsonValue] {
+        self.detail_notes_by_source
+            .get(sid)
+            .or_else(|| self.notes_by_source.get(sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn default_top_source_id(sources: &[&JsonValue]) -> Option<String> {
+        let mut best: Option<(String, Option<i64>)> = None;
+        for src in sources {
+            let sid = str_field(src, "id");
+            if sid.is_empty() {
+                continue;
+            }
+            let yr = opt_i64_field(src, "year");
+            match &best {
+                None => best = Some((sid.to_string(), yr)),
+                Some((_, by)) => {
+                    if let Some(y) = yr
+                        && by.is_none_or(|b| y > b)
+                    {
+                        best = Some((sid.to_string(), Some(y)));
+                    }
+                }
+            }
+        }
+        best.map(|(s, _)| s)
     }
 
     fn first_linked_source_for_note(&self, note_id: &str) -> Option<String> {
@@ -598,46 +678,14 @@ fn build_detail_action_bar(buttons: Vec<(&str, JsonValue)>) -> JsonValue {
     .into_json()
 }
 
-fn shared_source_detail_action_bar() -> JsonValue {
-    build_detail_action_bar(vec![
-        ("ask paper", ActionSpec::emit("ask_interactive", json_obj([]))),
-        ("verify", ActionSpec::emit("verify_source", json_obj([]))),
-        ("insert cite", ActionSpec::emit("insert_cite", json_obj([]))),
-        ("copy BibTeX", ActionSpec::emit("copy_bib", json_obj([]))),
-        ("pin", ActionSpec::emit("toggle_pin", json_obj([]))),
-    ])
-}
-
-fn shared_claim_detail_action_bar() -> JsonValue {
-    build_detail_action_bar(vec![
-        ("insert cite", ActionSpec::emit("insert_cite", json_obj([]))),
-        ("copy BibTeX", ActionSpec::emit("copy_bib", json_obj([]))),
-        (
-            "mark supported",
-            ActionSpec::emit("mark_supported", json_obj([])),
-        ),
-        (
-            "mark disputed",
-            ActionSpec::emit("mark_disputed", json_obj([])),
-        ),
-    ])
-}
-
-fn shared_note_detail_action_bar() -> JsonValue {
-    build_detail_action_bar(vec![(
-        "insert cite",
-        ActionSpec::emit("insert_cite", json_obj([])),
-    )])
-}
-
 /// Compose a detail card with a single scrollable container for `[header, markdown]`
 /// (matching v1 `render_scrollable_vstack` so wrapped headers never crush the body to 0 rows!)
-/// and an optional per-item pinned `action_bar` at the bottom (omitted when hoisted per-tab).
+/// and the per-item pinned `action_bar` at the bottom.
 fn build_scrollable_detail_card(
     item_id: &str,
     header: JsonValue,
     markdown_content: String,
-    action_bar: Option<JsonValue>,
+    action_bar: JsonValue,
 ) -> JsonValue {
     let scroll_body = UiBox::col(vec![
         header,
@@ -647,17 +695,41 @@ fn build_scrollable_detail_card(
     .scroll(true)
     .into_json();
 
-    match action_bar {
-        Some(bar) => UiBox::col(vec![scroll_body, bar]).into_json(),
-        None => scroll_body,
-    }
+    UiBox::col(vec![scroll_body, action_bar])
+        .size(json_str("fill"))
+        .into_json()
 }
 
-fn build_source_detail(
-    snap: &PanelSnapshot<'_>,
+fn build_detail_slot(slot_id: &str, child: JsonValue) -> JsonValue {
+    UiBox::col(vec![child])
+        .id(slot_id)
+        .size(json_str("fill"))
+        .into_json()
+}
+
+fn parse_id_set(raw: &JsonValue, key: &str) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if let Some(arr) = raw.get(key).and_then(JsonValue::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str()
+                && !s.is_empty()
+            {
+                set.insert(s.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn build_source_detail_card(
     src: &JsonValue,
+    spans: &[&JsonValue],
+    notes: &[&JsonValue],
+    bibtex: Option<&str>,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
     detailed: bool,
-    budget: DetailBudget,
 ) -> JsonValue {
     let target = if detailed {
         CitationTarget::Catalog
@@ -665,16 +737,6 @@ fn build_source_detail(
         CitationTarget::Docked
     };
     let sid = str_field(src, "id");
-    let spans = snap
-        .spans_by_source
-        .get(sid)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let notes = snap
-        .notes_by_source
-        .get(sid)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
 
     let venue_raw = str_field(src, "venue").trim();
     let venue = if venue_raw.is_empty() { "—" } else { venue_raw };
@@ -727,32 +789,6 @@ fn build_source_detail(
     };
 
     let authors_text = authors_display(src);
-    if budget == DetailBudget::UltraMinimal {
-        let mut md = format!(
-            "**@{sid}** · {}\n\n**{}**",
-            meta_parts.join(" · "),
-            str_field(src, "title")
-        );
-        if !authors_text.is_empty() {
-            md.push_str(&format!("\n{authors_text}"));
-        }
-        if let Some(cap) = caption.as_deref() {
-            md.push_str(&format!("\n{cap}"));
-        }
-        let url = str_field(src, "url").trim();
-        if !url.is_empty() {
-            md.push_str(&format!("\n\n**URL:** [{url}]({url})"));
-        }
-        md.push_str(&format!(
-            "\n\n*Compact index view (large corpus). Call `get_source(\"{sid}\")` or `view(buffer=\"{}\")` for full details.*",
-            ref_fulltext_buffer_id(sid)
-        ));
-        return UiMarkdown::new(md)
-            .id(format!("detail_md.{sid}"))
-            .scroll(true)
-            .into_json();
-    }
-
     let header = build_detail_header(
         &format!("@{sid}"),
         verify_status_tone(vstatus),
@@ -766,54 +802,27 @@ fn build_source_detail(
         caption.as_deref(),
     );
 
-    let action_bar = if budget.uses_shared_action_bar() {
-        None
-    } else {
-        Some(build_detail_action_bar(vec![
-            (
-                "ask paper",
-                ActionSpec::emit("ask_interactive", json_obj([("item_id", json_str(sid))])),
-            ),
-            (
-                "verify",
-                ActionSpec::emit("verify_source", json_obj([("item_id", json_str(sid))])),
-            ),
-            ("insert cite", ActionSpec::insert_text(format!("[{sid}]"), false)),
-            (
-                "copy BibTeX",
-                ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sid))])),
-            ),
-            (
-                if pinned { "unpin" } else { "pin" },
-                ActionSpec::emit("toggle_pin", json_obj([("item_id", json_str(sid))])),
-            ),
-        ]))
-    };
+    let action_bar = build_detail_action_bar(vec![
+        (
+            "ask paper",
+            ActionSpec::emit("ask_interactive", json_obj([("item_id", json_str(sid))])),
+        ),
+        (
+            "verify",
+            ActionSpec::emit("verify_source", json_obj([("item_id", json_str(sid))])),
+        ),
+        ("insert cite", ActionSpec::insert_text(format!("[{sid}]"), false)),
+        (
+            "copy BibTeX",
+            ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sid))])),
+        ),
+        (
+            if pinned { "unpin" } else { "pin" },
+            ActionSpec::emit("toggle_pin", json_obj([("item_id", json_str(sid))])),
+        ),
+    ]);
 
-    if budget == DetailBudget::Minimal {
-        let mut minimal = Vec::new();
-        let url = str_field(src, "url").trim();
-        if !url.is_empty() {
-            minimal.push(format!("**URL:** [{url}]({url})"));
-        }
-        let abs = str_field(src, "abstract");
-        if !abs.is_empty() {
-            minimal.push(format!("### Abstract\n{}", truncate_text(abs, 240)));
-        }
-        minimal.push(format!(
-            "*Compact view active (large corpus). Call `get_source(\"{sid}\")` or `view(buffer=\"{}\")` for full details.*",
-            ref_fulltext_buffer_id(sid)
-        ));
-        return build_scrollable_detail_card(sid, header, minimal.join("\n\n"), action_bar);
-    }
-
-    let max_field = match budget {
-        DetailBudget::Full => usize::MAX,
-        DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
-    };
-
-    // Human-first section order matching panels.py:
+    // Human-first section order matching original Science Workbench — 100% untruncated:
     // 1. Reading & synthesis (URL, Abstract, Key Findings, Spans, Linked Notes, Notes)
     // 2. Divider + audit plumbing (Verification Provenance, Reader Runs, Tracked Buffers, BibTeX)
     let mut lines: Vec<String> = Vec::new();
@@ -828,12 +837,7 @@ fn build_source_detail(
             lines.push(String::new());
         }
         lines.push(String::from("### Abstract"));
-        let abs_rendered = clip_multiline_for_budget(
-            abstract_text,
-            max_field,
-            &format!("use `view(buffer=\"{}\")`", ref_abstract_buffer_id(sid)),
-        );
-        lines.push(abs_rendered);
+        lines.push(abstract_text.to_string());
     }
 
     let findings = str_field(src, "findings");
@@ -842,11 +846,12 @@ fn build_source_detail(
             lines.push(String::new());
         }
         lines.push(String::from("### Key Findings"));
-        let linked = snap.link_citations(findings, target);
-        lines.push(clip_multiline_for_budget(
-            &linked,
-            max_field,
-            &format!("use `get_source(\"{sid}\")`"),
+        lines.push(expand_science_citations_for_target(
+            findings,
+            source_ids,
+            span_ids,
+            note_ids,
+            target,
         ));
     }
 
@@ -876,7 +881,7 @@ fn build_source_detail(
             let quote = str_field(sp, "quote");
             if sp_status == "stale" && !stale_reason.is_empty() {
                 lines.push(format!("  - *Stale:* {stale_reason}"));
-            } else if detailed && !quote.is_empty() && budget == DetailBudget::Full {
+            } else if detailed && !quote.is_empty() {
                 let quote_lines: Vec<String> =
                     quote.lines().map(|ln| format!("  > {ln}")).collect();
                 if !quote_lines.is_empty() {
@@ -907,11 +912,12 @@ fn build_source_detail(
             lines.push(String::new());
         }
         lines.push(String::from("### Notes"));
-        let linked = snap.link_citations(notes_text, target);
-        lines.push(clip_multiline_for_budget(
-            &linked,
-            max_field,
-            &format!("use `get_source(\"{sid}\")`"),
+        lines.push(expand_science_citations_for_target(
+            notes_text,
+            source_ids,
+            span_ids,
+            note_ids,
+            target,
         ));
     }
 
@@ -927,11 +933,7 @@ fn build_source_detail(
     if !vsum.is_empty() || !vsources.is_empty() || !vlog.is_empty() {
         audit_lines.push(String::from("### Verification Provenance"));
         if !vsum.is_empty() {
-            audit_lines.push(clip_multiline_for_budget(
-                vsum,
-                max_field,
-                &format!("use `get_source(\"{sid}\")`"),
-            ));
+            audit_lines.push(vsum.to_string());
         }
         if !vsources.is_empty() {
             let rendered: Vec<String> = vsources
@@ -949,12 +951,7 @@ fn build_source_detail(
                 rendered.join(", ")
             ));
         }
-        let log_limit = if budget == DetailBudget::Full {
-            vlog.len()
-        } else {
-            2
-        };
-        for entry in vlog.iter().rev().take(log_limit) {
+        for entry in vlog.iter().rev() {
             let ts = str_field(entry, "timestamp");
             let actor = str_field(entry, "actor");
             let st = str_field(entry, "status");
@@ -978,12 +975,7 @@ fn build_source_detail(
             audit_lines.push(String::new());
         }
         audit_lines.push(format!("### Reader Runs ({})", rlog.len()));
-        let rlog_limit = if budget == DetailBudget::Full {
-            rlog.len()
-        } else {
-            2
-        };
-        for entry in rlog.iter().rev().take(rlog_limit) {
+        for entry in rlog.iter().rev() {
             let ts = str_field(entry, "timestamp");
             let st = str_field(entry, "status");
             let jid = str_field(entry, "job_id");
@@ -1062,8 +1054,7 @@ fn build_source_detail(
     }
 
     if detailed
-        && budget == DetailBudget::Full
-        && let Some(bib) = snap.bibtex_by_source.get(sid)
+        && let Some(bib) = bibtex
         && !bib.trim().is_empty()
     {
         if !audit_lines.is_empty() {
@@ -1087,11 +1078,30 @@ fn build_source_detail(
     build_scrollable_detail_card(sid, header, lines.join("\n"), action_bar)
 }
 
-fn build_claim_detail(
-    snap: &PanelSnapshot<'_>,
+fn build_source_detail(snap: &PanelSnapshot<'_>, sid: &str, detailed: bool) -> Option<JsonValue> {
+    let src = snap.full_source(sid)?;
+    let spans = snap.spans_for_source(sid);
+    let notes = snap.notes_for_source(sid);
+    let bib = snap.bibtex_by_source.get(sid).map(String::as_str);
+    Some(build_source_detail_card(
+        src,
+        spans,
+        notes,
+        bib,
+        &snap.source_ids,
+        &snap.span_ids,
+        &snap.note_ids,
+        detailed,
+    ))
+}
+
+fn build_claim_detail_card(
     sp: &JsonValue,
+    parent_src: Option<&JsonValue>,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
     detailed: bool,
-    budget: DetailBudget,
 ) -> JsonValue {
     let target = if detailed {
         CitationTarget::Catalog
@@ -1100,8 +1110,7 @@ fn build_claim_detail(
     };
     let sp_id = str_field(sp, "id");
     let sid = str_field(sp, "source_id");
-    let src = snap.sources_by_id.get(sid).copied();
-    let src_title = src.map(|s| str_field(s, "title")).unwrap_or("");
+    let src_title = parent_src.map(|s| str_field(s, "title")).unwrap_or("");
     let status = {
         let s = str_field(sp, "verification_status");
         if s.is_empty() { "unverified" } else { s }
@@ -1134,12 +1143,6 @@ fn build_claim_detail(
         subtitle.as_deref(),
         None,
     );
-
-    let max_quote = match budget {
-        DetailBudget::Full => usize::MAX,
-        DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
-    };
 
     let mut lines: Vec<String> = vec![
         format!(
@@ -1176,11 +1179,7 @@ fn build_claim_detail(
     } else {
         lines.push(String::new());
         lines.push(String::from("### Verbatim Span"));
-        let quote = clip_multiline_for_budget(
-            str_field(sp, "quote"),
-            max_quote,
-            &format!("use `view(buffer=\"{}\")`", span_buffer_id(sp_id)),
-        );
+        let quote = str_field(sp, "quote");
         let quote_lines: Vec<String> = quote.lines().map(|ln| format!("> {ln}")).collect();
         if quote_lines.is_empty() {
             lines.push(String::from("> *(empty)*"));
@@ -1190,98 +1189,111 @@ fn build_claim_detail(
     }
 
     let vnotes = str_field(sp, "verifier_notes");
-    if !vnotes.is_empty()
-        && !matches!(budget, DetailBudget::Minimal | DetailBudget::UltraMinimal)
-    {
+    if !vnotes.is_empty() {
         lines.push(String::new());
         lines.push(String::from("### Verifier Notes"));
-        lines.push(snap.link_citations(vnotes, target));
+        lines.push(expand_science_citations_for_target(
+            vnotes,
+            source_ids,
+            span_ids,
+            note_ids,
+            target,
+        ));
     }
 
-    if budget != DetailBudget::Minimal {
-        let line_range = format_line_range(
-            opt_i64_field(sp, "line_start"),
-            opt_i64_field(sp, "line_end"),
-        );
-        if mode == "regex_buffer" {
-            let tbuf = {
-                let t = str_field(sp, "target_buffer");
-                if t.is_empty() { "fulltext" } else { t }
-            };
-            let buf_id = if tbuf == "fulltext" {
-                ref_fulltext_buffer_id(sid)
-            } else {
-                ref_abstract_buffer_id(sid)
-            };
-            lines.push(String::new());
-            lines.push(String::from("---"));
-            lines.push(String::new());
-            lines.push(String::from("### Regex Anchor Provenance"));
-            lines.push(format!("- **Buffer:** `{buf_id}`"));
-            lines.push(format!("- **Start regex:** `{}`", str_field(sp, "start_regex")));
-            lines.push(format!("- **End regex:** `{}`", str_field(sp, "end_regex")));
-            if let Some(lr) = line_range {
-                lines.push(format!("- **Lines:** `{lr}`"));
-            }
-            if status != "stale" {
-                lines.push(format!("- **Span buffer:** `{}`", span_buffer_id(sp_id)));
-            }
-        } else if mode == "exact_file" {
-            lines.push(String::new());
-            lines.push(String::from("---"));
-            lines.push(String::new());
-            lines.push(String::from("### File Provenance"));
-            lines.push(format!("- **Path:** `{}`", str_field(sp, "file_path")));
-            if let Some(lr) = line_range {
-                lines.push(format!("- **Lines:** `{lr}`"));
-            }
-            lines.push(format!("- **Readonly Buffer:** `{}`", span_buffer_id(sp_id)));
+    let line_range = format_line_range(
+        opt_i64_field(sp, "line_start"),
+        opt_i64_field(sp, "line_end"),
+    );
+    if mode == "regex_buffer" {
+        let tbuf = {
+            let t = str_field(sp, "target_buffer");
+            if t.is_empty() { "fulltext" } else { t }
+        };
+        let buf_id = if tbuf == "fulltext" {
+            ref_fulltext_buffer_id(sid)
+        } else {
+            ref_abstract_buffer_id(sid)
+        };
+        lines.push(String::new());
+        lines.push(String::from("---"));
+        lines.push(String::new());
+        lines.push(String::from("### Regex Anchor Provenance"));
+        lines.push(format!("- **Buffer:** `{buf_id}`"));
+        lines.push(format!("- **Start regex:** `{}`", str_field(sp, "start_regex")));
+        lines.push(format!("- **End regex:** `{}`", str_field(sp, "end_regex")));
+        if let Some(lr) = line_range {
+            lines.push(format!("- **Lines:** `{lr}`"));
         }
+        if status != "stale" {
+            lines.push(format!("- **Span buffer:** `{}`", span_buffer_id(sp_id)));
+        }
+    } else if mode == "exact_file" {
+        lines.push(String::new());
+        lines.push(String::from("---"));
+        lines.push(String::new());
+        lines.push(String::from("### File Provenance"));
+        lines.push(format!("- **Path:** `{}`", str_field(sp, "file_path")));
+        if let Some(lr) = line_range {
+            lines.push(format!("- **Lines:** `{lr}`"));
+        }
+        lines.push(format!("- **Readonly Buffer:** `{}`", span_buffer_id(sp_id)));
     }
 
-    let action_bar = if budget.uses_shared_action_bar() {
-        None
-    } else {
-        let mut buttons: Vec<(&str, JsonValue)> = vec![(
-            "insert cite",
-            ActionSpec::insert_text(format!("[{sp_id}]"), false),
-        )];
-        if src.is_some() {
-            buttons.push((
-                "copy BibTeX",
-                ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sp_id))])),
-            ));
-        }
+    let mut buttons: Vec<(&str, JsonValue)> = vec![(
+        "insert cite",
+        ActionSpec::insert_text(format!("[{sp_id}]"), false),
+    )];
+    if parent_src.is_some() {
         buttons.push((
-            "mark supported",
-            ActionSpec::emit(
-                "mark_supported",
-                json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
-            ),
+            "copy BibTeX",
+            ActionSpec::emit("copy_bib", json_obj([("item_id", json_str(sp_id))])),
         ));
-        buttons.push((
-            "mark disputed",
-            ActionSpec::emit(
-                "mark_disputed",
-                json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
-            ),
-        ));
-        Some(build_detail_action_bar(buttons))
-    };
+    }
+    buttons.push((
+        "mark supported",
+        ActionSpec::emit(
+            "mark_supported",
+            json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
+        ),
+    ));
+    buttons.push((
+        "mark disputed",
+        ActionSpec::emit(
+            "mark_disputed",
+            json_obj([("item_id", json_str(sp_id)), ("span_id", json_str(sp_id))]),
+        ),
+    ));
+    let action_bar = build_detail_action_bar(buttons);
 
     build_scrollable_detail_card(sp_id, header, lines.join("\n"), action_bar)
 }
 
-fn build_note_detail(
-    snap: &PanelSnapshot<'_>,
+fn build_claim_detail(snap: &PanelSnapshot<'_>, sp_id: &str, detailed: bool) -> Option<JsonValue> {
+    let sp = snap.full_span(sp_id)?;
+    let sid = str_field(sp, "source_id");
+    let parent_src = snap.sources_by_id.get(sid).copied();
+    Some(build_claim_detail_card(
+        sp,
+        parent_src,
+        &snap.source_ids,
+        &snap.span_ids,
+        &snap.note_ids,
+        detailed,
+    ))
+}
+
+fn build_note_detail_card(
     nt: &JsonValue,
-    budget: DetailBudget,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
 ) -> JsonValue {
     let nid = str_field(nt, "id");
-    let source_ids = str_list_field(nt, "source_ids");
-    let linked_md: Vec<String> = source_ids
+    let linked_source_ids = str_list_field(nt, "source_ids");
+    let linked_md: Vec<String> = linked_source_ids
         .iter()
-        .filter(|sid| snap.sources_by_id.contains_key(sid.as_str()))
+        .filter(|sid| source_ids.contains(sid.as_str()))
         .map(|sid| source_link_for(sid, CitationTarget::Docked))
         .collect();
     let links = if linked_md.is_empty() {
@@ -1293,8 +1305,8 @@ fn build_note_detail(
     let created = str_field(nt, "created_at").trim();
     let mut meta_parts = vec![format!(
         "{} linked source{}",
-        source_ids.len(),
-        if source_ids.len() == 1 { "" } else { "s" }
+        linked_source_ids.len(),
+        if linked_source_ids.len() == 1 { "" } else { "s" }
     )];
     if !created.is_empty() {
         meta_parts.push(created.to_string());
@@ -1309,16 +1321,12 @@ fn build_note_detail(
         None,
     );
 
-    let max_body = match budget {
-        DetailBudget::Full => usize::MAX,
-        DetailBudget::Compact { max_field_chars } => max_field_chars,
-        DetailBudget::Minimal | DetailBudget::UltraMinimal => 240,
-    };
-    let linked_body = snap.link_citations(str_field(nt, "body"), CitationTarget::Docked);
-    let body = clip_multiline_for_budget(
-        &linked_body,
-        max_body,
-        &format!("use `view(buffer=\"scinote_{nid}\")`"),
+    let body = expand_science_citations_for_target(
+        str_field(nt, "body"),
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationTarget::Docked,
     );
 
     let mut lines = vec![format!("**Linked Sources:** {links}")];
@@ -1328,16 +1336,22 @@ fn build_note_detail(
     lines.push(String::new());
     lines.push(body);
 
-    let action_bar = if budget.uses_shared_action_bar() {
-        None
-    } else {
-        Some(build_detail_action_bar(vec![(
-            "insert cite",
-            ActionSpec::insert_text(format!("[{nid}]"), false),
-        )]))
-    };
+    let action_bar = build_detail_action_bar(vec![(
+        "insert cite",
+        ActionSpec::insert_text(format!("[{nid}]"), false),
+    )]);
 
     build_scrollable_detail_card(nid, header, lines.join("\n"), action_bar)
+}
+
+fn build_note_detail(snap: &PanelSnapshot<'_>, nid: &str) -> Option<JsonValue> {
+    let nt = snap.full_note(nid)?;
+    Some(build_note_detail_card(
+        nt,
+        &snap.source_ids,
+        &snap.span_ids,
+        &snap.note_ids,
+    ))
 }
 
 // =========================================================================
@@ -1385,7 +1399,6 @@ fn build_sources_items(
     sources: &[&JsonValue],
     detailed: bool,
     include_mark_col: bool,
-    budget: DetailBudget,
 ) -> Vec<JsonValue> {
     let mut items = Vec::with_capacity(sources.len());
     for src in sources {
@@ -1399,11 +1412,12 @@ fn build_sources_items(
             if s.is_empty() { "none" } else { s }
         };
         let (access_label, access_tone) = access_tier_label(access);
-        let span_count = snap
-            .spans_by_source
-            .get(sid)
-            .map(Vec::len)
-            .unwrap_or(0);
+        let span_count = opt_u64_field(src, "span_count").unwrap_or_else(|| {
+            snap.spans_by_source
+                .get(sid)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0)
+        });
         let year_str = opt_i64_field(src, "year")
             .map(|y| y.to_string())
             .unwrap_or_default();
@@ -1449,33 +1463,13 @@ fn build_sources_items(
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{sid}]")));
-        if budget == DetailBudget::Full {
-            meta.insert(
-                String::from("link"),
-                json_str(source_link_for(sid, CitationTarget::Docked)),
-            );
-            meta.insert(
-                String::from("full_uri"),
-                json_str(format!("azo://panel/{PANEL_CATALOG_ID}/tab/all/item/{sid}")),
-            );
-        }
 
-        items.push(
-            ListItem::new(sid)
-                .cells(cells)
-                .meta(meta)
-                .detail(build_source_detail(snap, src, detailed, budget))
-                .into_json(),
-        );
+        items.push(ListItem::new(sid).cells(cells).meta(meta).into_json());
     }
     items
 }
 
-fn build_claims_items(
-    snap: &PanelSnapshot<'_>,
-    detailed: bool,
-    budget: DetailBudget,
-) -> Vec<JsonValue> {
+fn build_claims_items(snap: &PanelSnapshot<'_>, detailed: bool) -> Vec<JsonValue> {
     let mut items = Vec::with_capacity(snap.spans.len());
     for sp in &snap.spans {
         let sp_id = str_field(sp, "id");
@@ -1526,31 +1520,13 @@ fn build_claims_items(
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{sp_id}]")));
-        if budget == DetailBudget::Full {
-            meta.insert(
-                String::from("link"),
-                json_str(span_link_for(sp_id, CitationTarget::Docked)),
-            );
-            meta.insert(
-                String::from("full_uri"),
-                json_str(format!(
-                    "azo://panel/{PANEL_CATALOG_ID}/tab/claims/item/{sp_id}"
-                )),
-            );
-        }
 
-        items.push(
-            ListItem::new(sp_id)
-                .cells(cells)
-                .meta(meta)
-                .detail(build_claim_detail(snap, sp, detailed, budget))
-                .into_json(),
-        );
+        items.push(ListItem::new(sp_id).cells(cells).meta(meta).into_json());
     }
     items
 }
 
-fn build_notes_items(snap: &PanelSnapshot<'_>, budget: DetailBudget) -> Vec<JsonValue> {
+fn build_notes_items(snap: &PanelSnapshot<'_>) -> Vec<JsonValue> {
     let mut items = Vec::with_capacity(snap.notes.len());
     for nt in &snap.notes {
         let nid = str_field(nt, "id");
@@ -1560,12 +1536,6 @@ fn build_notes_items(snap: &PanelSnapshot<'_>, budget: DetailBudget) -> Vec<Json
         } else {
             raw_sids.join(", ")
         };
-        let full_uri = match snap.first_linked_source_for_note(nid) {
-            Some(first_sid) => {
-                format!("azo://panel/{PANEL_CATALOG_ID}/tab/all/item/{first_sid}")
-            }
-            None => format!("azo://panel/{PANEL_CATALOG_ID}/tab/all"),
-        };
 
         let mut cells = BTreeMap::new();
         cells.insert(String::from("id"), json_str(nid));
@@ -1574,27 +1544,15 @@ fn build_notes_items(snap: &PanelSnapshot<'_>, budget: DetailBudget) -> Vec<Json
 
         let mut meta = BTreeMap::new();
         meta.insert(String::from("cite"), json_str(format!("[{nid}]")));
-        if budget == DetailBudget::Full {
-            meta.insert(
-                String::from("link"),
-                json_str(note_link_for(nid, CitationTarget::Docked)),
-            );
-            meta.insert(String::from("full_uri"), json_str(full_uri));
-        }
 
-        items.push(
-            ListItem::new(nid)
-                .cells(cells)
-                .meta(meta)
-                .detail(build_note_detail(snap, nt, budget))
-                .into_json(),
-        );
+        items.push(ListItem::new(nid).cells(cells).meta(meta).into_json());
     }
     items
 }
 
 fn build_table_list(
     id: &str,
+    slot_id: &str,
     columns: Vec<JsonValue>,
     items: Vec<JsonValue>,
     selectable: &str,
@@ -1607,6 +1565,10 @@ fn build_table_list(
         .searchable(true)
         .filter_mode("local")
         .sort_mode("local")
+        .on_select(ActionSpec::emit(
+            "select_item",
+            json_obj([("slot", json_str(slot_id))]),
+        ))
         .on_activate(ActionSpec::insert_text("{{meta.cite}}", false))
         .into_json();
     list = insert_field(list, "filter_placeholder", json_str(filter_placeholder));
@@ -1622,10 +1584,10 @@ fn build_table_list(
 
 fn build_split_tab_body(
     list: JsonValue,
-    list_id: &str,
+    slot_id: &str,
     ratio_pct: u16,
+    initial_detail: Option<JsonValue>,
     empty_md: &str,
-    shared_action_bar: Option<JsonValue>,
 ) -> JsonValue {
     let left = insert_field(
         UiBox::col(vec![list])
@@ -1634,16 +1596,10 @@ fn build_split_tab_body(
         "pad",
         JsonValue::Array(vec![json_u64(0), json_u64(1), json_u64(0), json_u64(1)]),
     );
-    let detail = UiDetail::from_list(list_id)
-        .scroll(false)
-        .empty(UiMarkdown::new(empty_md).into_json())
-        .into_json();
-    let right_children = match shared_action_bar {
-        Some(bar) => vec![detail, bar],
-        None => vec![detail],
-    };
+    let slot_child = initial_detail.unwrap_or_else(|| UiMarkdown::new(empty_md).into_json());
+    let slot = build_detail_slot(slot_id, slot_child);
     let right = insert_field(
-        UiBox::col(right_children)
+        UiBox::col(vec![slot])
             .size(json_str("fill"))
             .border("left")
             .border_tone("dock_border")
@@ -1817,6 +1773,45 @@ fn build_panel_footer(actions: &[FooterActionDef], is_overlay: bool) -> JsonValu
 // Panel 1: `science.sources` (Docked Bottom Split)
 // =========================================================================
 
+fn pick_initial_source_id(
+    snap: &PanelSnapshot<'_>,
+    sources: &[&JsonValue],
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(pref) = preferred
+        && sources.iter().any(|s| str_field(s, "id") == pref)
+    {
+        return Some(pref.to_string());
+    }
+    PanelSnapshot::default_top_source_id(sources)
+        .or_else(|| sources.first().map(|s| str_field(s, "id").to_string()))
+        .filter(|s| !s.is_empty() && snap.sources_by_id.contains_key(s))
+}
+
+fn pick_initial_span_id(snap: &PanelSnapshot<'_>, preferred: Option<&str>) -> Option<String> {
+    if let Some(pref) = preferred
+        && snap.span_ids.contains(pref)
+    {
+        return Some(pref.to_string());
+    }
+    snap.spans
+        .first()
+        .map(|sp| str_field(sp, "id").to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn pick_initial_note_id(snap: &PanelSnapshot<'_>, preferred: Option<&str>) -> Option<String> {
+    if let Some(pref) = preferred
+        && snap.note_ids.contains(pref)
+    {
+        return Some(pref.to_string());
+    }
+    snap.notes
+        .first()
+        .map(|nt| str_field(nt, "id").to_string())
+        .filter(|s| !s.is_empty())
+}
+
 pub fn build_sources_panel(
     snap: &PanelSnapshot<'_>,
     jobs: &WorkbenchJobsState,
@@ -1824,23 +1819,24 @@ pub fn build_sources_panel(
     focus_on_open: bool,
     reopen: bool,
 ) -> JsonValue {
-    build_sources_panel_with_budget(
+    let empty_sel = BTreeMap::new();
+    build_sources_panel_with_selection(
         snap,
         jobs,
         active_sources_tab,
         focus_on_open,
         reopen,
-        DetailBudget::Full,
+        &empty_sel,
     )
 }
 
-pub fn build_sources_panel_with_budget(
+pub fn build_sources_panel_with_selection(
     snap: &PanelSnapshot<'_>,
     jobs: &WorkbenchJobsState,
     active_sources_tab: &str,
     focus_on_open: bool,
     reopen: bool,
-    budget: DetailBudget,
+    selected_by_slot: &BTreeMap<String, String>,
 ) -> JsonValue {
     let has_pinned = snap.sources.iter().any(|s| bool_field(s, "pinned"));
     let mut sources_cols = Vec::with_capacity(9);
@@ -1859,8 +1855,9 @@ pub fn build_sources_panel_with_budget(
     ]);
     let sources_table = build_table_list(
         "sources_table",
+        SLOT_SOURCES,
         sources_cols,
-        build_sources_items(snap, &snap.sources, false, has_pinned, budget),
+        build_sources_items(snap, &snap.sources, false, has_pinned),
         "single",
         "filter sources...",
         Some(("year", "desc")),
@@ -1876,8 +1873,9 @@ pub fn build_sources_panel_with_budget(
     ];
     let claims_table = build_table_list(
         "claims_table",
+        SLOT_CLAIMS,
         claims_cols,
-        build_claims_items(snap, false, budget),
+        build_claims_items(snap, false),
         "single",
         "filter claims & spans...",
         None,
@@ -1890,8 +1888,9 @@ pub fn build_sources_panel_with_budget(
     ];
     let notes_table = build_table_list(
         "notes_table",
+        SLOT_NOTES,
         notes_cols,
-        build_notes_items(snap, budget),
+        build_notes_items(snap),
         "single",
         "filter notes...",
         None,
@@ -1903,21 +1902,59 @@ pub fn build_sources_panel_with_budget(
         "sources"
     };
 
-    let shared_src_bar = if budget.uses_shared_action_bar() && !snap.sources.is_empty() {
-        Some(shared_source_detail_action_bar())
+    let init_src_detail = pick_initial_source_id(
+        snap,
+        &snap.sources,
+        selected_by_slot.get(SLOT_SOURCES).map(String::as_str),
+    )
+    .and_then(|sid| build_source_detail(snap, &sid, false));
+    let init_claim_detail = pick_initial_span_id(
+        snap,
+        selected_by_slot.get(SLOT_CLAIMS).map(String::as_str),
+    )
+    .and_then(|sp_id| build_claim_detail(snap, &sp_id, false));
+    let init_note_detail = pick_initial_note_id(
+        snap,
+        selected_by_slot.get(SLOT_NOTES).map(String::as_str),
+    )
+    .and_then(|nid| build_note_detail(snap, &nid));
+
+    // Single-row combined header + tabs bar reproducing original Science Workbench exactly:
+    // ` ▾ Science Workbench (N) │ Sources (N) │ Claims & Spans (M) │ Notes (K)     [flash]  ▾  × `
+    let title_tone = stateful(Some(json_str("title")), Some(json_str("accent")), None);
+    let active_workers = active_worker_count(jobs);
+    let count_label = if active_workers > 0 {
+        format!(" ({} · {active_workers} active)", snap.sources.len())
     } else {
-        None
+        format!(" ({})", snap.sources.len())
     };
-    let shared_claim_bar = if budget.uses_shared_action_bar() && !snap.spans.is_empty() {
-        Some(shared_claim_detail_action_bar())
-    } else {
-        None
-    };
-    let shared_note_bar = if budget.uses_shared_action_bar() && !snap.notes.is_empty() {
-        Some(shared_note_detail_action_bar())
-    } else {
-        None
-    };
+    let toggle_act = ActionSpec::toggle_collapse(None);
+    let header_leading = UiText::spans(vec![
+        SpanBuilder::text(" ▾ Science Workbench")
+            .tone(title_tone)
+            .bold()
+            .action(toggle_act.clone())
+            .into_json(),
+        SpanBuilder::text(count_label)
+            .tone("muted")
+            .action(toggle_act.clone())
+            .into_json(),
+    ])
+    .wrap(false)
+    .into_json();
+    let header_trailing = UiText::spans(vec![
+        SpanBuilder::flash(Some("· "), Some("  ")),
+        SpanBuilder::text(" ▾ ")
+            .tone("muted")
+            .action(toggle_act)
+            .into_json(),
+        SpanBuilder::text(" × ")
+            .tone("muted")
+            .action(ActionSpec::close_panel(None))
+            .into_json(),
+    ])
+    .wrap(false)
+    .into_json();
 
     let tabs = UiTabs::new(
         "workbench_tabs",
@@ -1927,10 +1964,10 @@ pub fn build_sources_panel_with_budget(
                 format!("Sources ({})", snap.sources.len()),
                 build_split_tab_body(
                     sources_table,
-                    "sources_table",
+                    SLOT_SOURCES,
                     62,
+                    init_src_detail,
                     "*No sources yet. Register papers with `register_source` or import a saved corpus via `/sources corpus import <key>`.*",
-                    shared_src_bar,
                 ),
             )
             .lazy(true)
@@ -1940,10 +1977,10 @@ pub fn build_sources_panel_with_budget(
                 format!("Claims & Spans ({})", snap.spans.len()),
                 build_split_tab_body(
                     claims_table,
-                    "claims_table",
+                    SLOT_CLAIMS,
                     58,
+                    init_claim_detail,
                     "*No attributed spans yet. Ground claims with `attribute_span`.*",
-                    shared_claim_bar,
                 ),
             )
             .lazy(true)
@@ -1953,10 +1990,10 @@ pub fn build_sources_panel_with_budget(
                 format!("Notes ({})", snap.notes.len()),
                 build_split_tab_body(
                     notes_table,
-                    "notes_table",
+                    SLOT_NOTES,
                     50,
+                    init_note_detail,
                     "*No research notes yet. Synthesize findings with `add_research_note`.*",
-                    shared_note_bar,
                 ),
             )
             .lazy(true)
@@ -1964,6 +2001,11 @@ pub fn build_sources_panel_with_budget(
         ],
     )
     .active_tab(active_tab)
+    .leading(header_leading)
+    .trailing(header_trailing)
+    .separator("│")
+    .active_bg("popup")
+    .active_tone("accent")
     .into_json();
 
     // Note: on docked bottom panels (`!is_overlay()`), `azo-tui` reserves lowercase `i` for
@@ -2053,7 +2095,7 @@ pub fn build_sources_panel_with_budget(
         ]))
         .chrome(json_obj([
             ("border", json_str("rule")),
-            ("show_header", JsonValue::Bool(true)),
+            ("show_header", JsonValue::Bool(false)),
             ("collapsible", JsonValue::Bool(true)),
             ("closable", JsonValue::Bool(true)),
             ("close_on_esc", JsonValue::Bool(false)),
@@ -2084,9 +2126,18 @@ fn catalog_source_columns() -> Vec<JsonValue> {
         col_spec("cites", "Cites", Some(5), true, "number", Some("info"), false),
         col_spec("spans", "Spans", Some(5), true, "number", Some("info"), false),
         col_spec("access", "Text", Some(4), true, "text", None, false),
-        col_spec("verify", "Verify", Some(9), true, "text", None, false),
+        col_spec("verify", "Verify", Some(10), true, "text", None, false),
         col_spec("tags", "Tags", Some(8), true, "text", Some("muted"), false),
     ]
+}
+
+fn build_bibtex_markdown(bib_doc: &str) -> String {
+    let body = bib_doc.trim_end_matches('\n');
+    format!(
+        "### Generated BibTeX Catalog\n\n\
+         Press `[y]` to copy all BibTeX entries to clipboard, or run `/sources export [path]` to save to disk.\n\n\
+         ```bibtex\n{body}\n```"
+    )
 }
 
 pub fn build_catalog_panel(
@@ -2096,23 +2147,24 @@ pub fn build_catalog_panel(
     focus_on_open: bool,
     reopen: bool,
 ) -> JsonValue {
-    build_catalog_panel_with_budget(
+    let empty_sel = BTreeMap::new();
+    build_catalog_panel_with_selection(
         snap,
         jobs,
         active_catalog_tab,
         focus_on_open,
         reopen,
-        DetailBudget::Full,
+        &empty_sel,
     )
 }
 
-pub fn build_catalog_panel_with_budget(
+pub fn build_catalog_panel_with_selection(
     snap: &PanelSnapshot<'_>,
     jobs: &WorkbenchJobsState,
     active_catalog_tab: &str,
     focus_on_open: bool,
     reopen: bool,
-    budget: DetailBudget,
+    selected_by_slot: &BTreeMap<String, String>,
 ) -> JsonValue {
     let pinned_sources: Vec<&JsonValue> = snap
         .sources
@@ -2123,8 +2175,9 @@ pub fn build_catalog_panel_with_budget(
 
     let catalog_table = build_table_list(
         "catalog_table",
+        SLOT_CATALOG_ALL,
         catalog_source_columns(),
-        build_sources_items(snap, &snap.sources, true, true, budget),
+        build_sources_items(snap, &snap.sources, true, true),
         "multi",
         "filter all sources...",
         Some(("year", "desc")),
@@ -2132,8 +2185,9 @@ pub fn build_catalog_panel_with_budget(
 
     let pinned_table = build_table_list(
         "pinned_table",
+        SLOT_CATALOG_PINNED,
         catalog_source_columns(),
-        build_sources_items(snap, &pinned_sources, true, true, budget),
+        build_sources_items(snap, &pinned_sources, true, true),
         "multi",
         "filter pinned sources...",
         Some(("year", "desc")),
@@ -2150,28 +2204,39 @@ pub fn build_catalog_panel_with_budget(
     ];
     let catalog_claims_table = build_table_list(
         "catalog_claims_table",
+        SLOT_CATALOG_CLAIMS,
         catalog_claims_cols,
-        build_claims_items(snap, true, budget),
+        build_claims_items(snap, true),
         "multi",
         "filter claims & provenance...",
         None,
     );
 
-    let bib_raw = snap.bibtex_document.trim_end_matches('\n');
-    let bib_body = match budget {
-        DetailBudget::Full => bib_raw.to_string(),
-        DetailBudget::Compact { .. } => {
-            clip_multiline_for_budget(bib_raw, 40_000, "run `/sources export sources.bib` for full file")
-        }
-        DetailBudget::Minimal | DetailBudget::UltraMinimal => {
-            clip_multiline_for_budget(bib_raw, 8_000, "run `/sources export sources.bib` for full file")
-        }
+    let init_all_detail = pick_initial_source_id(
+        snap,
+        &snap.sources,
+        selected_by_slot.get(SLOT_CATALOG_ALL).map(String::as_str),
+    )
+    .and_then(|sid| build_source_detail(snap, &sid, true));
+    let init_pinned_detail = pick_initial_source_id(
+        snap,
+        &pinned_sources,
+        selected_by_slot.get(SLOT_CATALOG_PINNED).map(String::as_str),
+    )
+    .and_then(|sid| build_source_detail(snap, &sid, true));
+    let init_claims_detail = pick_initial_span_id(
+        snap,
+        selected_by_slot.get(SLOT_CATALOG_CLAIMS).map(String::as_str),
+    )
+    .and_then(|sp_id| build_claim_detail(snap, &sp_id, true));
+
+    let bib_md = if snap.bibtex_hydrated {
+        build_bibtex_markdown(&snap.bibtex_document)
+    } else {
+        String::from(
+            "### Generated BibTeX Catalog\n\n*Loading full BibTeX catalog...*",
+        )
     };
-    let bib_md = format!(
-        "### Generated BibTeX Catalog\n\n\
-         Press `[y]` to copy all BibTeX entries to clipboard, or run `/sources export [path]` to save to disk.\n\n\
-         ```bibtex\n{bib_body}\n```"
-    );
 
     let active_tab = if VALID_CATALOG_TABS.contains(&active_catalog_tab) {
         active_catalog_tab
@@ -2179,21 +2244,34 @@ pub fn build_catalog_panel_with_budget(
         "all"
     };
 
-    let shared_all_bar = if budget.uses_shared_action_bar() && !snap.sources.is_empty() {
-        Some(shared_source_detail_action_bar())
+    let badge = header_badge_summary(&snap.stats, jobs);
+    let collapsed = collapsed_summary_text(&snap.stats, &badge);
+    let title = if snap.corpus_key.is_empty() {
+        String::from("Science Catalog")
     } else {
-        None
+        format!("Science Catalog ({})", snap.corpus_key)
     };
-    let shared_pinned_bar = if budget.uses_shared_action_bar() && !pinned_sources.is_empty() {
-        Some(shared_source_detail_action_bar())
-    } else {
-        None
-    };
-    let shared_claims_bar = if budget.uses_shared_action_bar() && !snap.spans.is_empty() {
-        Some(shared_claim_detail_action_bar())
-    } else {
-        None
-    };
+
+    let catalog_leading = UiText::spans(vec![
+        SpanBuilder::text(format!(" {title}"))
+            .tone("accent")
+            .bold()
+            .into_json(),
+        SpanBuilder::text(format!(" ({badge})"))
+            .tone("muted")
+            .into_json(),
+    ])
+    .wrap(false)
+    .into_json();
+    let catalog_trailing = UiText::spans(vec![
+        SpanBuilder::flash(Some("· "), Some("  ")),
+        SpanBuilder::text(" × ")
+            .tone("muted")
+            .action(ActionSpec::close_panel(None))
+            .into_json(),
+    ])
+    .wrap(false)
+    .into_json();
 
     let tabs = UiTabs::new(
         "catalog_tabs",
@@ -2203,10 +2281,10 @@ pub fn build_catalog_panel_with_budget(
                 format!("All ({})", snap.sources.len()),
                 build_split_tab_body(
                     catalog_table,
-                    "catalog_table",
+                    SLOT_CATALOG_ALL,
                     62,
+                    init_all_detail,
                     "*Select a source to inspect provenance, buffers, and BibTeX.*",
-                    shared_all_bar,
                 ),
             )
             .lazy(true)
@@ -2216,10 +2294,10 @@ pub fn build_catalog_panel_with_budget(
                 format!("Pinned ({})", pinned_sources.len()),
                 build_split_tab_body(
                     pinned_table,
-                    "pinned_table",
+                    SLOT_CATALOG_PINNED,
                     62,
+                    init_pinned_detail,
                     "*No pinned sources yet. Press `[p]` on any source to pin it.*",
-                    shared_pinned_bar,
                 ),
             )
             .lazy(true)
@@ -2229,10 +2307,10 @@ pub fn build_catalog_panel_with_budget(
                 format!("Spans ({})", snap.spans.len()),
                 build_split_tab_body(
                     catalog_claims_table,
-                    "catalog_claims_table",
+                    SLOT_CATALOG_CLAIMS,
                     54,
+                    init_claims_detail,
                     "*No attributed claims yet. Use `attribute_span` to anchor verbatim spans.*",
-                    shared_claims_bar,
                 ),
             )
             .lazy(true)
@@ -2250,6 +2328,11 @@ pub fn build_catalog_panel_with_budget(
         ],
     )
     .active_tab(active_tab)
+    .leading(catalog_leading)
+    .trailing(catalog_trailing)
+    .separator("│")
+    .active_bg("popup")
+    .active_tone("accent")
     .into_json();
 
     let footer_defs = vec![
@@ -2322,13 +2405,6 @@ pub fn build_catalog_panel_with_budget(
     ];
 
     let root = UiBox::col(vec![tabs, build_panel_footer(&footer_defs, true)]).into_json();
-    let badge = header_badge_summary(&snap.stats, jobs);
-    let collapsed = collapsed_summary_text(&snap.stats, &badge);
-    let title = if snap.corpus_key.is_empty() {
-        String::from("Science Catalog")
-    } else {
-        format!("Science Catalog ({})", snap.corpus_key)
-    };
 
     let mut panel = Panel::new(PANEL_CATALOG_ID, "fullscreen", root)
         .title(title)
@@ -2336,7 +2412,7 @@ pub fn build_catalog_panel_with_budget(
         .accent_tone("accent")
         .focus_on_open(focus_on_open)
         .chrome(json_obj([
-            ("show_header", JsonValue::Bool(true)),
+            ("show_header", JsonValue::Bool(false)),
             ("collapsible", JsonValue::Bool(false)),
             ("closable", JsonValue::Bool(true)),
             ("close_on_esc", JsonValue::Bool(true)),
@@ -2439,76 +2515,49 @@ pub fn hide_all_panels(st: &mut WorkbenchState) {
     close_panel(PANEL_SOURCES_ID);
 }
 
-/// Build a panel within `PANEL_JSON_BUDGET_BYTES` (2 MiB cap), choosing an intelligent
-/// starting tier from `source_count` to avoid wasted WASM fuel and progressively degrading
-/// through `Full` -> `Compact` -> `Minimal` -> `UltraMinimal` so large corpora never get
-/// silently dropped by `azo-ui-panels`.
-pub fn fit_panel_to_budget_for_count<F>(
-    source_count: usize,
-    mut build_fn: F,
-) -> (JsonValue, DetailBudget)
-where
-    F: FnMut(DetailBudget) -> JsonValue,
-{
-    let tiers: &[DetailBudget] = if source_count <= 160 {
-        &[
-            DetailBudget::Full,
-            DetailBudget::Compact {
-                max_field_chars: 800,
-            },
-            DetailBudget::Compact {
-                max_field_chars: 250,
-            },
-            DetailBudget::Minimal,
-            DetailBudget::UltraMinimal,
-        ]
-    } else if source_count <= 450 {
-        &[
-            DetailBudget::Compact {
-                max_field_chars: 800,
-            },
-            DetailBudget::Compact {
-                max_field_chars: 250,
-            },
-            DetailBudget::Minimal,
-            DetailBudget::UltraMinimal,
-        ]
-    } else if source_count <= 900 {
-        &[
-            DetailBudget::Compact {
-                max_field_chars: 600,
-            },
-            DetailBudget::Compact {
-                max_field_chars: 250,
-            },
-            DetailBudget::Minimal,
-            DetailBudget::UltraMinimal,
-        ]
-    } else {
-        &[DetailBudget::Minimal, DetailBudget::UltraMinimal]
-    };
+// =========================================================================
+// Refresh Request, Snapshot Publication & On-Demand Detail Patching
+// =========================================================================
 
-    let mut last: Option<(JsonValue, DetailBudget)> = None;
-    for &budget in tiers {
-        let panel = build_fn(budget);
-        if stringify_json(&panel).len() <= PANEL_JSON_BUDGET_BYTES {
-            return (panel, budget);
+fn collect_selected_ids_for_snapshot(
+    rt: &WorkbenchRuntime,
+    extra_item: Option<&str>,
+) -> Vec<JsonValue> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for val in rt.last_selected_by_slot.values() {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            seen.insert(trimmed.to_string());
         }
-        last = Some((panel, budget));
     }
-    last.expect("budget tiers non-empty")
+    if let Some(extra) = extra_item.and_then(non_empty_opt) {
+        seen.insert(extra.to_string());
+    }
+    seen.into_iter().map(json_str).collect()
 }
 
-pub fn fit_panel_to_budget<F>(build_fn: F) -> (JsonValue, DetailBudget)
-where
-    F: FnMut(DetailBudget) -> JsonValue,
-{
-    fit_panel_to_budget_for_count(0, build_fn)
+fn slot_for_panel_tab(panel_id: &str, tab_id: Option<&str>, item_id: &str) -> Option<&'static str> {
+    if panel_id == PANEL_CATALOG_ID {
+        match tab_id {
+            Some("pinned") => Some(SLOT_CATALOG_PINNED),
+            Some("claims") => Some(SLOT_CATALOG_CLAIMS),
+            Some("all") => Some(SLOT_CATALOG_ALL),
+            _ if item_id.starts_with("span_") => Some(SLOT_CATALOG_CLAIMS),
+            _ if item_id.starts_with("src_") => Some(SLOT_CATALOG_ALL),
+            _ => None,
+        }
+    } else {
+        match tab_id {
+            Some("claims") => Some(SLOT_CLAIMS),
+            Some("notes") => Some(SLOT_NOTES),
+            Some("sources") => Some(SLOT_SOURCES),
+            _ if item_id.starts_with("span_") => Some(SLOT_CLAIMS),
+            _ if item_id.starts_with("note_") => Some(SLOT_NOTES),
+            _ if item_id.starts_with("src_") => Some(SLOT_SOURCES),
+            _ => None,
+        }
+    }
 }
-
-// =========================================================================
-// Refresh Request & Snapshot Publication
-// =========================================================================
 
 pub fn request_panel_refresh(
     st: &mut WorkbenchState,
@@ -2531,9 +2580,21 @@ pub fn request_panel_refresh_with_navigate(
     if rt.is_rlm_bridge || st.active_view == "none" {
         return;
     }
+    let nav_item = pending_navigate.and_then(|(_, _, i)| i);
+    if let Some((nav_panel, nav_tab, Some(iid))) = pending_navigate
+        && !iid.trim().is_empty()
+        && let Some(slot) = slot_for_panel_tab(nav_panel, nav_tab, iid.trim())
+    {
+        rt.last_selected_by_slot
+            .insert(slot.to_string(), iid.trim().to_string());
+    }
+    let selected_ids = collect_selected_ids_for_snapshot(rt, nav_item);
+    let include_bib = st.active_view == "full" && st.active_catalog_tab == "bibtex";
     let req = json_obj([
         ("action", json_str("panel_snapshot")),
         ("corpus_key", json_str(st.effective_corpus_key())),
+        ("selected_ids", JsonValue::Array(selected_ids)),
+        ("include_bibtex_doc", JsonValue::Bool(include_bib)),
     ]);
     if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
         let mut meta = BTreeMap::new();
@@ -2562,6 +2623,7 @@ pub fn request_panel_refresh_with_navigate(
 pub fn publish_panel_snapshot_result(
     raw_snapshot: &JsonValue,
     st: &mut WorkbenchState,
+    selected_by_slot: &BTreeMap<String, String>,
     reopen: bool,
     focus_sources: bool,
     focus_catalog: bool,
@@ -2621,44 +2683,212 @@ pub fn publish_panel_snapshot_result(
     let snap = PanelSnapshot::from_json(raw_snapshot, &st.effective_corpus_key());
     let jobs = WorkbenchJobsState::load();
 
-    let n_sources = snap.sources.len();
     if st.active_view == "full" {
-        // Keep the background docked panel synchronized on normal corpora; on large corpora
-        // (>160 sources) avoid doubling WASM work/fuel while hidden behind the fullscreen overlay
-        // (closing `science.catalog` triggers an immediate refresh of `science.sources`).
-        if st.last_docked_view == "split" && n_sources <= 160 {
-            let (docked, _) = fit_panel_to_budget_for_count(n_sources, |b| {
-                build_sources_panel_with_budget(&snap, &jobs, &st.active_sources_tab, false, false, b)
-            });
-            let _ = ui::publish(&docked);
-        }
-        let (catalog, _) = fit_panel_to_budget_for_count(n_sources, |b| {
-            build_catalog_panel_with_budget(
-                &snap,
-                &jobs,
-                &st.active_catalog_tab,
-                focus_catalog,
-                reopen,
-                b,
-            )
-        });
-        let _ = ui::publish(&catalog);
-    } else {
-        close_panel(PANEL_CATALOG_ID);
-        let (docked, _) = fit_panel_to_budget_for_count(n_sources, |b| {
-            build_sources_panel_with_budget(
+        if st.last_docked_view == "split" && snap.sources.len() <= 500 {
+            let docked = build_sources_panel_with_selection(
                 &snap,
                 &jobs,
                 &st.active_sources_tab,
-                focus_sources,
-                reopen,
-                b,
-            )
-        });
+                false,
+                false,
+                selected_by_slot,
+            );
+            let _ = ui::publish(&docked);
+        }
+        let catalog = build_catalog_panel_with_selection(
+            &snap,
+            &jobs,
+            &st.active_catalog_tab,
+            focus_catalog,
+            reopen,
+            selected_by_slot,
+        );
+        let _ = ui::publish(&catalog);
+    } else {
+        close_panel(PANEL_CATALOG_ID);
+        let docked = build_sources_panel_with_selection(
+            &snap,
+            &jobs,
+            &st.active_sources_tab,
+            focus_sources,
+            reopen,
+            selected_by_slot,
+        );
         let _ = ui::publish(&docked);
     }
 
     Some(snap.corpus_key)
+}
+
+/// Dispatch an on-demand, single-item `detail_snapshot` query and cancel any superseded
+/// in-flight hydration for the same detail slot so rapid scrolling never flickers.
+fn submit_detail_snapshot(
+    st: &WorkbenchState,
+    rt: &mut WorkbenchRuntime,
+    panel_id: &str,
+    slot: &str,
+    item_id: &str,
+    detailed: bool,
+) {
+    let clean_item = item_id.trim();
+    if clean_item.is_empty() || slot.is_empty() {
+        return;
+    }
+    if let Some(prev_op) = rt.detail_inflight_by_slot.remove(slot) {
+        rt.in_flight_ops.remove(&prev_op);
+        if let Some(uid) = UniqueId::from_wire(&prev_op) {
+            let _ = cancel(uid);
+        }
+    }
+    let kind = if clean_item == "__bibtex__" {
+        "bibtex"
+    } else if clean_item.starts_with("span_") {
+        "span"
+    } else if clean_item.starts_with("note_") {
+        "note"
+    } else {
+        "source"
+    };
+    let req = json_obj([
+        ("action", json_str("detail_snapshot")),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        ("item_id", json_str(clean_item)),
+        ("kind", json_str(kind)),
+    ]);
+    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+        let wire = op_id.to_wire();
+        rt.detail_inflight_by_slot
+            .insert(slot.to_string(), wire.clone());
+        rt.in_flight_ops.insert(
+            wire,
+            json_obj([
+                ("kind", json_str("panel_detail_patch")),
+                ("panel_id", json_str(panel_id)),
+                ("slot", json_str(slot)),
+                ("item_id", json_str(clean_item)),
+                ("detailed", JsonValue::Bool(detailed)),
+            ]),
+        );
+        rt.save();
+    }
+}
+
+/// Build an in-place `ui::patch` document from a `detail_snapshot` query response.
+pub fn build_detail_patch_from_response(
+    panel_id: &str,
+    slot: &str,
+    detailed: bool,
+    res: &JsonValue,
+) -> Option<JsonValue> {
+    let kind = res.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    if kind == "bibtex" {
+        let bib_doc = res
+            .get("bibtex_document")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let md = build_bibtex_markdown(bib_doc);
+        return Some(
+            Patch::new(panel_id)
+                .set_fields(slot, json_obj([("content", json_str(md))]))
+                .into_json(),
+        );
+    }
+
+    if !res.get("found").and_then(JsonValue::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let source_ids = parse_id_set(res, "source_ids");
+    let span_ids = parse_id_set(res, "span_ids");
+    let note_ids = parse_id_set(res, "note_ids");
+
+    let card = match kind {
+        "source" => {
+            let src = res.get("source")?;
+            let spans: Vec<&JsonValue> = res
+                .get("spans")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            let notes: Vec<&JsonValue> = res
+                .get("notes")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            let bib = res.get("bibtex").and_then(JsonValue::as_str);
+            build_source_detail_card(
+                src,
+                &spans,
+                &notes,
+                bib,
+                &source_ids,
+                &span_ids,
+                &note_ids,
+                detailed,
+            )
+        }
+        "span" => {
+            let sp = res.get("span")?;
+            let parent_src = res.get("source").filter(|v| v.as_object().is_some());
+            build_claim_detail_card(
+                sp,
+                parent_src,
+                &source_ids,
+                &span_ids,
+                &note_ids,
+                detailed,
+            )
+        }
+        "note" => {
+            let nt = res.get("note")?;
+            build_note_detail_card(nt, &source_ids, &span_ids, &note_ids)
+        }
+        _ => return None,
+    };
+
+    Some(
+        Patch::new(panel_id)
+            .replace_node(slot, build_detail_slot(slot, card))
+            .into_json(),
+    )
+}
+
+/// Handle terminal `science.corpus.query` response for `"panel_detail_patch"`.
+pub fn handle_detail_patch_io(
+    op_wire: &str,
+    meta: &JsonValue,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) {
+    let slot = meta.get("slot").and_then(JsonValue::as_str).unwrap_or("");
+    let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
+    let detailed = meta
+        .get("detailed")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if slot.is_empty() || panel_id.is_empty() {
+        return;
+    }
+    // Discard stale responses if a newer selection already superseded this slot.
+    if rt
+        .detail_inflight_by_slot
+        .get(slot)
+        .map(String::as_str)
+        != Some(op_wire)
+    {
+        return;
+    }
+    rt.detail_inflight_by_slot.remove(slot);
+
+    let outcome = frame.get("outcome");
+    if outcome.and_then(|o| o.get("status")).and_then(JsonValue::as_str) != Some("completed") {
+        return;
+    }
+    let Some(res) = outcome.and_then(|o| o.get("res")) else {
+        return;
+    };
+    if let Some(patch_doc) = build_detail_patch_from_response(panel_id, slot, detailed, res) {
+        let _ = ui::patch(&patch_doc);
+    }
 }
 
 /// Resolve an item ID for a pending navigation (maps `note_XX` -> first linked source when
@@ -2736,12 +2966,16 @@ fn submit_panel_mutation(
     mut_payload: JsonValue,
     severity: &str,
 ) {
+    let selected_ids = collect_selected_ids_for_snapshot(rt, None);
+    let include_bib = st.active_view == "full" && st.active_catalog_tab == "bibtex";
     let req = json_obj([
         ("corpus_key", json_str(st.effective_corpus_key())),
         ("op", json_str("panel_mutation")),
         ("payload", mut_payload),
         ("max_span_chars", json_i64(rt.config.max_span_chars)),
         ("include_panel_snapshot", JsonValue::Bool(true)),
+        ("selected_ids", JsonValue::Array(selected_ids)),
+        ("include_bibtex_doc", JsonValue::Bool(include_bib)),
     ]);
     match submit_json(EFFECT_CAS_MUTATE, &req) {
         Ok(op_id) => {
@@ -2794,6 +3028,16 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
             } else if panel_id == PANEL_CATALOG_ID && VALID_CATALOG_TABS.contains(&tab_id) {
                 st.active_catalog_tab = tab_id.to_string();
                 st.save();
+                if tab_id == "bibtex" {
+                    submit_detail_snapshot(
+                        &st,
+                        &mut rt,
+                        PANEL_CATALOG_ID,
+                        "catalog_bibtex_md",
+                        "__bibtex__",
+                        true,
+                    );
+                }
             }
             return true;
         }
@@ -2886,6 +3130,23 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
         .collect();
 
     match action_id {
+        "select_item" => {
+            let slot = payload
+                .get("payload")
+                .and_then(|p| p.get("slot"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim();
+            let chosen = non_empty_opt(item_id).or_else(|| targets.first().map(String::as_str));
+            if let Some(chosen_id) = chosen
+                && !slot.is_empty()
+            {
+                let detailed = panel_id == PANEL_CATALOG_ID;
+                rt.last_selected_by_slot
+                    .insert(slot.to_string(), chosen_id.to_string());
+                submit_detail_snapshot(&st, &mut rt, panel_id, slot, chosen_id, detailed);
+            }
+        }
         "open_full" => {
             let first_target = targets.first().map(String::as_str).or(non_empty_opt(item_id));
             let target_tab =
@@ -3353,6 +3614,30 @@ mod tests {
         .unwrap()
     }
 
+    fn slot_card(tab_obj: &JsonValue) -> &JsonValue {
+        // tab.body = row([left(col([list])), right(col([slot(col([card]))]))])
+        let right = &tab_obj
+            .get("body")
+            .unwrap()
+            .get("children")
+            .unwrap()
+            .as_array()
+            .unwrap()[1];
+        let slot = &right.get("children").unwrap().as_array().unwrap()[0];
+        &slot.get("children").unwrap().as_array().unwrap()[0]
+    }
+
+    fn tab_slot(tab_obj: &JsonValue) -> &JsonValue {
+        let right = &tab_obj
+            .get("body")
+            .unwrap()
+            .get("children")
+            .unwrap()
+            .as_array()
+            .unwrap()[1];
+        &right.get("children").unwrap().as_array().unwrap()[0]
+    }
+
     fn detail_markdown(detail_card: &JsonValue) -> &str {
         // detail_card = col([scroll_body(col([header, markdown])), action_bar])
         let scroll_body = &detail_card.get("children").unwrap().as_array().unwrap()[0];
@@ -3364,7 +3649,7 @@ mod tests {
     }
 
     #[test]
-    fn sources_panel_v2_structure_chrome_scrollable_header_and_detail_order() {
+    fn sources_panel_v2_single_row_header_tabs_slot_and_detail_order() {
         let raw = sample_snapshot_json();
         let snap = PanelSnapshot::from_json(&raw, "scaling-2026");
         let mut jobs = WorkbenchJobsState::default();
@@ -3429,8 +3714,10 @@ mod tests {
             panel.get("collapsed_summary").and_then(JsonValue::as_str),
             Some("(1/2 verified · 1 full text · 1 stale · 1 active) · 2 spans · 1 note")
         );
+        // Combined single-row header+tabs hides built-in chrome header while keeping thin top rule
         let chrome = panel.get("chrome").unwrap();
-        assert_eq!(chrome.get("show_header").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(chrome.get("border").and_then(JsonValue::as_str), Some("rule"));
+        assert_eq!(chrome.get("show_header").and_then(JsonValue::as_bool), Some(false));
         assert_eq!(chrome.get("collapsible").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(chrome.get("closable").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(chrome.get("close_on_esc").and_then(JsonValue::as_bool), Some(false));
@@ -3444,27 +3731,52 @@ mod tests {
             .unwrap();
         assert!(ins_act.get("key").is_none());
 
-        // Tabs must be `lazy: true` so tab switches persist active_sources_tab
+        // Tabs carry leading title, trailing flash+collapse+close, separator "│", flat active_bg
         let root_children = panel.get("root").unwrap().get("children").unwrap().as_array().unwrap();
         let tabs = &root_children[0];
+        assert_eq!(tabs.get("separator").and_then(JsonValue::as_str), Some("│"));
+        assert_eq!(tabs.get("active_bg").and_then(JsonValue::as_str), Some("popup"));
+        assert_eq!(tabs.get("active_tone").and_then(JsonValue::as_str), Some("accent"));
+        let leading_str = stringify_json(tabs.get("leading").unwrap());
+        assert!(leading_str.contains("Science Workbench"));
+        assert!(leading_str.contains("toggle_collapse"));
+        let trailing_str = stringify_json(tabs.get("trailing").unwrap());
+        assert!(trailing_str.contains("\"flash\""));
+        assert!(trailing_str.contains("toggle_collapse"));
+        assert!(trailing_str.contains("close_panel"));
+
         let tab_arr = tabs.get("tabs").unwrap().as_array().unwrap();
         assert_eq!(tab_arr.len(), 3);
         for t in tab_arr {
             assert_eq!(t.get("lazy").and_then(JsonValue::as_bool), Some(true));
         }
 
-        // Source detail card scrolls header+markdown together, keeps responsive 2-row action bar pinned
+        // List rows carry ZERO inline detail trees; selection triggers on_select -> slot hydration
         let sources_list = &tab_arr[0].get("body").unwrap().get("children").unwrap().as_array().unwrap()[0]
             .get("children")
             .unwrap()
             .as_array()
             .unwrap()[0];
+        let on_sel = sources_list.get("on_select").unwrap();
+        assert_eq!(on_sel.get("action_id").and_then(JsonValue::as_str), Some("select_item"));
+        assert_eq!(
+            on_sel.get("payload").and_then(|p| p.get("slot")).and_then(JsonValue::as_str),
+            Some(SLOT_SOURCES)
+        );
         let items = sources_list.get("items").unwrap().as_array().unwrap();
-        let src1_detail = items[0].get("detail").unwrap();
+        for it in items {
+            assert!(it.get("detail").is_none(), "list items must not embed inline detail trees");
+        }
+
+        // Initial detail card lives inside named `detail_slot.sources` for top-sorted `src_01`
+        assert_eq!(tab_slot(&tab_arr[0]).get("id").and_then(JsonValue::as_str), Some(SLOT_SOURCES));
+        let src1_detail = slot_card(&tab_arr[0]);
         let scroll_body = &src1_detail.get("children").unwrap().as_array().unwrap()[0];
         assert_eq!(scroll_body.get("id").and_then(JsonValue::as_str), Some("detail_md.src_01"));
         let action_bar = &src1_detail.get("children").unwrap().as_array().unwrap()[1];
         assert_eq!(action_bar.get("dir").and_then(JsonValue::as_str), Some("first_fit"));
+        // Pinned source shows exact per-item "unpin" button
+        assert!(stringify_json(action_bar).contains("\"unpin\""));
 
         let md = detail_markdown(src1_detail);
         let pos_abs = md.find("### Abstract").unwrap();
@@ -3478,20 +3790,19 @@ mod tests {
         assert!(pos_abs < pos_find && pos_find < pos_spans && pos_spans < pos_lnotes);
         assert!(pos_lnotes < pos_notes && pos_notes < pos_prov && pos_prov < pos_runs && pos_runs < pos_bufs);
         assert!(md.contains("50,000 chars, 800 lines"));
-        // abstract_chars == 0 falls back to abstract length (53 chars)
         assert!(md.contains("53 chars"));
         assert!(md.contains("/Users/researcher/papers/p1.pdf"));
-        // Docked detail links point to science.sources
         assert!(md.contains("azo://panel/science.sources/tab/sources/item/src_02"));
         assert!(md.contains("azo://panel/science.sources/tab/claims/item/span_01"));
         assert!(md.contains("azo://panel/science.sources/tab/notes/item/note_01"));
 
-        // Whitespace-only venue displays as "—" and ephemeral /tmp path is hidden
+        // Whitespace-only venue displays as "—" and ephemeral /tmp path is hidden on src_02
         assert_eq!(
             items[1].get("cells").unwrap().get("venue").and_then(JsonValue::as_str),
             Some("—")
         );
-        let src2_md = detail_markdown(items[1].get("detail").unwrap());
+        let src2_detail = build_source_detail(&snap, "src_02", false).unwrap();
+        let src2_md = detail_markdown(&src2_detail);
         assert!(!src2_md.contains("/tmp/scratch_p2.pdf"));
 
         // Claim with line_start=25, line_end=None formats cleanly as "L25" (never "L25-L")
@@ -3508,7 +3819,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_panel_v2_in_place_links_multi_checkbox_and_budget_guards() {
+    fn catalog_panel_v2_in_place_links_multi_checkbox_and_detail_patch() {
         let raw = sample_snapshot_json();
         let snap = PanelSnapshot::from_json(&raw, "scaling-2026");
         let jobs = WorkbenchJobsState::default();
@@ -3519,6 +3830,10 @@ mod tests {
         assert_eq!(
             cat.get("title").and_then(JsonValue::as_str),
             Some("Science Catalog (scaling-2026)")
+        );
+        assert_eq!(
+            cat.get("chrome").unwrap().get("show_header").and_then(JsonValue::as_bool),
+            Some(false)
         );
 
         // Fullscreen catalog keeps `key: "i"` for insert_cite (is_overlay() == true)
@@ -3551,12 +3866,64 @@ mod tests {
         assert!(col0_w >= 5);
 
         // Catalog detail links stay in-place in `science.catalog` (and route notes via `open_note` action)
-        let src1_md = detail_markdown(all_list.get("items").unwrap().as_array().unwrap()[0].get("detail").unwrap());
+        let src1_md = detail_markdown(slot_card(&tab_arr[0]));
         assert!(src1_md.contains("### BibTeX"));
         assert!(src1_md.contains("azo://panel/science.catalog/tab/all/item/src_02"));
         assert!(src1_md.contains("azo://panel/science.catalog/tab/claims/item/span_01"));
         assert!(src1_md.contains("azo://action/science.catalog/open_note?item=note_01"));
         assert!(!src1_md.contains("azo://panel/science.sources/"));
+
+        // On-demand `detail_snapshot` patch builds 100% untruncated replacement node
+        let huge_abstract = "Long scientific abstract sentence with empirical results. ".repeat(120);
+        let detail_res = json_obj([
+            ("kind", json_str("source")),
+            ("found", JsonValue::Bool(true)),
+            ("source_ids", JsonValue::Array(vec![json_str("src_99")])),
+            ("span_ids", JsonValue::Array(Vec::new())),
+            ("note_ids", JsonValue::Array(Vec::new())),
+            (
+                "source",
+                json_obj([
+                    ("id", json_str("src_99")),
+                    ("title", json_str("Huge Abstract Paper")),
+                    ("abstract", json_str(&huge_abstract)),
+                    ("verification_status", json_str("verified")),
+                    ("access_tier", json_str("full_text")),
+                ]),
+            ),
+            ("spans", JsonValue::Array(Vec::new())),
+            ("notes", JsonValue::Array(Vec::new())),
+            ("bibtex", json_str("@article{src_99, title={Huge Abstract Paper}}")),
+        ]);
+        let patch = build_detail_patch_from_response(
+            PANEL_SOURCES_ID,
+            SLOT_SOURCES,
+            false,
+            &detail_res,
+        )
+        .unwrap();
+        let patch_str = stringify_json(&patch);
+        assert!(patch_str.contains("\"replace_node\""));
+        assert!(patch_str.contains(SLOT_SOURCES));
+        assert!(patch_str.contains(&huge_abstract), "detail patch must never truncate abstracts");
+        assert!(!patch_str.contains("truncated"));
+        assert!(!patch_str.contains("view(buffer"));
+
+        // BibTeX on-demand patch updates `catalog_bibtex_md` content untruncated
+        let bib_res = json_obj([
+            ("kind", json_str("bibtex")),
+            ("bibtex_document", json_str("@article{a, title={Alpha}}\n")),
+        ]);
+        let bib_patch = build_detail_patch_from_response(
+            PANEL_CATALOG_ID,
+            "catalog_bibtex_md",
+            true,
+            &bib_res,
+        )
+        .unwrap();
+        let bib_patch_str = stringify_json(&bib_patch);
+        assert!(bib_patch_str.contains("\"set_fields\""));
+        assert!(bib_patch_str.contains("@article{a, title={Alpha}}"));
 
         // Note -> catalog navigation resolves to note's first linked source
         assert_eq!(
@@ -3606,43 +3973,51 @@ mod tests {
     }
 
     #[test]
-    fn large_corpus_600_sources_fits_under_2mib_panel_budget() {
-        let abstract_sample = "This paper evaluates large-scale language model harnesses across multi-turn scientific literature review benchmarks, comparing citation grounding accuracy, full-text verification latency, and span-anchored claim attribution under constrained memory and context budgets. ".repeat(6);
-        let mut sources = Vec::with_capacity(600);
-        let mut source_ids = Vec::with_capacity(600);
-        let mut bib_map = BTreeMap::new();
-        for i in 1..=600 {
-            let sid = format!("src_{i:03}");
+    fn large_corpus_2000_sources_fits_under_2mib_with_zero_truncation() {
+        let full_abstract = "This paper evaluates large-scale language model harnesses across multi-turn scientific literature review benchmarks, comparing citation grounding accuracy, full-text verification latency, and span-anchored claim attribution. ".repeat(20);
+        let mut sources = Vec::with_capacity(2000);
+        let mut source_ids = Vec::with_capacity(2000);
+        for i in 1..=2000 {
+            let sid = format!("src_{i:04}");
             source_ids.push(json_str(&sid));
-            bib_map.insert(
-                sid.clone(),
-                json_str(format!(
-                    "@inproceedings{{{sid}, title={{Benchmark Paper {i}}}, author={{Author {i}}}, year={{2026}}}}"
-                )),
-            );
             sources.push(json_obj([
                 ("id", json_str(&sid)),
                 ("title", json_str(format!("Evaluating Agentic Literature Review Harness #{i}"))),
-                ("authors", JsonValue::Array(vec![json_str(format!("Researcher {i}")), json_str("Coauthor B")])),
+                ("authors", json_str(format!("Researcher {i}, Coauthor B"))),
                 ("year", json_i64(2026)),
                 ("venue", json_str("ICML 2026")),
-                ("url", json_str(format!("https://arxiv.org/abs/2607.{i:05}"))),
-                ("doi", json_str(format!("10.48550/arXiv.2607.{i:05}"))),
-                ("abstract", json_str(&abstract_sample)),
+                ("citations", json_i64(i as i64)),
+                ("span_count", json_u64(2)),
                 ("verification_status", json_str(if i % 3 == 0 { "verified" } else { "unverified" })),
                 ("access_tier", json_str(if i % 3 == 0 { "full_text" } else { "abstract_only" })),
-                ("pinned", JsonValue::Bool(i <= 10)),
+                ("pinned", JsonValue::Bool(i <= 20)),
+                ("tags", JsonValue::Array(vec![json_str("eval")])),
             ]));
         }
+        let mut detail_sources = BTreeMap::new();
+        detail_sources.insert(
+            String::from("src_0001"),
+            json_obj([
+                ("id", json_str("src_0001")),
+                ("title", json_str("Evaluating Agentic Literature Review Harness #1")),
+                ("authors", json_str("Researcher 1, Coauthor B")),
+                ("year", json_i64(2026)),
+                ("venue", json_str("ICML 2026")),
+                ("abstract", json_str(&full_abstract)),
+                ("verification_status", json_str("verified")),
+                ("access_tier", json_str("full_text")),
+                ("pinned", JsonValue::Bool(true)),
+            ]),
+        );
         let raw = json_obj([
-            ("corpus_key", json_str("stress-600")),
+            ("corpus_key", json_str("stress-2000")),
             (
                 "stats",
                 json_obj([
-                    ("sources", json_u64(600)),
-                    ("verified_sources", json_u64(200)),
-                    ("fulltext_sources", json_u64(200)),
-                    ("pinned_sources", json_u64(10)),
+                    ("sources", json_u64(2000)),
+                    ("verified_sources", json_u64(666)),
+                    ("fulltext_sources", json_u64(666)),
+                    ("pinned_sources", json_u64(20)),
                 ]),
             ),
             ("source_ids", JsonValue::Array(source_ids)),
@@ -3651,28 +4026,32 @@ mod tests {
             ("sources", JsonValue::Array(sources)),
             ("spans", JsonValue::Array(Vec::new())),
             ("notes", JsonValue::Array(Vec::new())),
-            ("bibtex_by_source", JsonValue::Object(bib_map)),
-            ("bibtex_document", json_str("% bibtex\n".repeat(4000))),
+            ("detail_sources", JsonValue::Object(detail_sources)),
+            ("bibtex_hydrated", JsonValue::Bool(false)),
         ]);
-        let snap = PanelSnapshot::from_json(&raw, "stress-600");
+        let snap = PanelSnapshot::from_json(&raw, "stress-2000");
         let jobs = WorkbenchJobsState::default();
 
-        let (sources_panel, sb) = fit_panel_to_budget_for_count(snap.sources.len(), |b| {
-            build_sources_panel_with_budget(&snap, &jobs, "sources", false, false, b)
-        });
-        let sources_bytes = stringify_json(&sources_panel).len();
+        let sources_panel = build_sources_panel(&snap, &jobs, "sources", false, false);
+        let sources_json = stringify_json(&sources_panel);
         assert!(
-            sources_bytes <= PANEL_JSON_BUDGET_BYTES,
-            "600-source docked panel {sources_bytes}B exceeded budget (tier={sb:?})"
+            sources_json.len() <= 1_800_000,
+            "2000-source docked panel {}B too large",
+            sources_json.len()
         );
+        assert!(sources_json.contains(&full_abstract), "top source detail must be 100% untruncated");
+        assert!(!sources_json.contains("truncated"));
+        assert!(!sources_json.contains("view(buffer"));
 
-        let (catalog_panel, cb) = fit_panel_to_budget_for_count(snap.sources.len(), |b| {
-            build_catalog_panel_with_budget(&snap, &jobs, "all", false, false, b)
-        });
-        let catalog_bytes = stringify_json(&catalog_panel).len();
+        let catalog_panel = build_catalog_panel(&snap, &jobs, "all", false, false);
+        let catalog_json = stringify_json(&catalog_panel);
         assert!(
-            catalog_bytes <= PANEL_JSON_BUDGET_BYTES,
-            "600-source catalog panel {catalog_bytes}B exceeded budget (tier={cb:?})"
+            catalog_json.len() <= 1_800_000,
+            "2000-source catalog panel {}B too large",
+            catalog_json.len()
         );
+        assert!(catalog_json.contains(&full_abstract), "catalog top source detail must be 100% untruncated");
+        assert!(!catalog_json.contains("truncated"));
+        assert!(!catalog_json.contains("view(buffer"));
     }
 }

@@ -14,6 +14,7 @@ from typing import Any
 
 from driver.queries import (
     format_db_search_completion,
+    run_detail_snapshot,
     run_export_bibtex,
     run_export_corpus_inspector,
     run_format_scan_results,
@@ -24,6 +25,7 @@ from driver.queries import (
     run_plan_scan,
     run_search_corpus,
     run_validate_scan_output,
+    select_initial_detail_source_ids,
 )
 from science_workbench_lib._compat import (
     atomic_write_json,
@@ -207,6 +209,57 @@ def _load_corpus_for_read(
         populate_inline_abstracts=True,
     )
     return durable, rt, max(ver, cas_version), manifest
+
+
+def _hydrate_selected_abstracts_for_panel(
+    state_root: str,
+    project_name: str,
+    corpus_key: str,
+    durable: ScienceWorkbenchState,
+    selected_ids: list[str] | None,
+) -> None:
+    """Populate inline abstracts from CAS blobs ONLY for the few initially hydrated sources."""
+    sids = select_initial_detail_source_ids(durable, selected_ids=selected_ids)
+    missing = [
+        sid
+        for sid in sids
+        if sid in durable.sources
+        and not str(durable.sources[sid].get("abstract") or "").strip()
+        and str(durable.sources[sid].get("abstract_blob_rel") or "").strip()
+    ]
+    if not missing:
+        return
+    cdir = corpus_dir(state_root or None, project_name, corpus_key)
+    if not cdir.is_dir():
+        return
+    with file_lock(cdir / ".corpus.lock"):
+        for sid in missing:
+            rel = str(durable.sources[sid].get("abstract_blob_rel") or "").strip()
+            if rel:
+                txt = _read_blob(cdir, rel)
+                if txt is not None:
+                    durable.sources[sid]["abstract"] = txt
+
+
+def _build_panel_snapshot_for_req(
+    *,
+    state_root: str,
+    project_name: str,
+    corpus_key: str,
+    durable: ScienceWorkbenchState,
+    req: Mapping[str, Any],
+) -> dict[str, Any]:
+    args = req.get("args") if isinstance(req.get("args"), Mapping) else {}
+    raw_sel = req.get("selected_ids") or args.get("selected_ids")
+    sel_ids = [str(x) for x in raw_sel] if isinstance(raw_sel, list) else None
+    include_bib = bool(req.get("include_bibtex_doc") or args.get("include_bibtex_doc", False))
+    _hydrate_selected_abstracts_for_panel(state_root, project_name, corpus_key, durable, sel_ids)
+    return run_panel_snapshot(
+        durable,
+        corpus_key=corpus_key,
+        selected_ids=sel_ids,
+        include_bibtex_doc=include_bib,
+    )
 
 
 def _load_cfg_for_req(req: Mapping[str, Any]) -> ScienceWorkbenchConfig:
@@ -408,7 +461,13 @@ def handle_cas_sync(req: Mapping[str, Any]) -> dict[str, Any]:
             for bid in render_buffers
         }
     if include_panel_snapshot and durable is not None:
-        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
+        out["panel_snapshot"] = _build_panel_snapshot_for_req(
+            state_root=state_root,
+            project_name=project_name,
+            corpus_key=corpus_key,
+            durable=durable,
+            req=req,
+        )
     return out
 
 
@@ -511,7 +570,13 @@ def _run_populate_demo_op(
     if include_manifest:
         out["manifest"] = out_manifest
     if include_panel_snapshot:
-        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
+        out["panel_snapshot"] = _build_panel_snapshot_for_req(
+            state_root=state_root,
+            project_name=project_name,
+            corpus_key=corpus_key,
+            durable=durable,
+            req=req,
+        )
     return out
 
 
@@ -647,7 +712,13 @@ def handle_cas_mutate(req: Mapping[str, Any]) -> dict[str, Any]:
         durable, _, _ = durable_from_manifest(
             manifest, corpus_key=corpus_key, blobs_by_buf=None, populate_inline_abstracts=False
         )
-        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
+        out["panel_snapshot"] = _build_panel_snapshot_for_req(
+            state_root=state_root,
+            project_name=project_name,
+            corpus_key=corpus_key,
+            durable=durable,
+            req=req,
+        )
     return out
 
 
@@ -801,7 +872,23 @@ def handle_query(req: Mapping[str, Any]) -> dict[str, Any]:
         durable, _rt, cas_ver, _ = _load_corpus_for_read(
             state_root=state_root, project_name=project_name, corpus_key=corpus_key, hydrate="none"
         )
-        res = run_panel_snapshot(durable, corpus_key=corpus_key)
+        res = _build_panel_snapshot_for_req(
+            state_root=state_root,
+            project_name=project_name,
+            corpus_key=corpus_key,
+            durable=durable,
+            req=req,
+        )
+        return {"status": "complete", "cas_version": cas_ver, **res}
+
+    if action == "detail_snapshot":
+        item_id = str(args.get("item_id") or req.get("item_id") or "").strip()
+        kind = str(args.get("kind") or req.get("kind") or "").strip().lower()
+        hydrate = f"single:{item_id}" if item_id.startswith("src_") else "none"
+        durable, _rt, cas_ver, _ = _load_corpus_for_read(
+            state_root=state_root, project_name=project_name, corpus_key=corpus_key, hydrate=hydrate
+        )
+        res = run_detail_snapshot(durable, corpus_key=corpus_key, item_id=item_id, kind=kind)
         return {"status": "complete", "cas_version": cas_ver, **res}
 
     if action == "export_bibtex":
@@ -1011,7 +1098,13 @@ def handle_db_search(
         durable, _, _ = durable_from_manifest(
             manifest, corpus_key=corpus_key, blobs_by_buf=None, populate_inline_abstracts=False
         )
-        out["panel_snapshot"] = run_panel_snapshot(durable, corpus_key=corpus_key)
+        out["panel_snapshot"] = _build_panel_snapshot_for_req(
+            state_root=state_root,
+            project_name=project_name,
+            corpus_key=corpus_key,
+            durable=durable,
+            req=req,
+        )
     return out
 
 

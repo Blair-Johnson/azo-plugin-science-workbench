@@ -639,15 +639,51 @@ def test_subprocess_cas_mutations_queries_panels_buffers_and_scanner(tmp_path: P
             assert vb["exists"] is True, bid
             assert needle in vb["text"], (bid, vb["text"])
 
-        # UI-agnostic corpus snapshot for WASM `ui:panels-v2` builders + citation expansion + BibTeX export
+        # UI-agnostic corpus snapshot for WASM `ui:panels-v2` builders + on-demand `detail_snapshot`
         snap = client.execute("science.corpus.query", {"corpus_key": ck, "action": "panel_snapshot"})
         assert snap["is_error"] is False
         assert snap["source_ids"] == ["src_01", "src_02"]
         assert len(snap["sources"]) == 2
         assert len(snap["spans"]) == 1
         assert len(snap["notes"]) == 1
+        assert "src_01" in snap["detail_sources"]
         assert "src_01" in snap["bibtex_by_source"]
         assert "@inproceedings{" in snap["bibtex_document"]
+
+        det_src = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "detail_snapshot", "item_id": "src_01", "kind": "source"},
+        )
+        assert det_src["found"] is True
+        assert det_src["kind"] == "source"
+        assert "1.4T tokens" in det_src["source"]["abstract"]
+        assert len(det_src["spans"]) == 1
+        assert len(det_src["notes"]) == 1
+        assert "@inproceedings{" in det_src["bibtex"]
+
+        det_span = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "detail_snapshot", "item_id": "span_01", "kind": "span"},
+        )
+        assert det_span["found"] is True
+        assert det_span["kind"] == "span"
+        assert det_span["source"]["id"] == "src_01"
+
+        det_note = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "detail_snapshot", "item_id": "note_01", "kind": "note"},
+        )
+        assert det_note["found"] is True
+        assert det_note["kind"] == "note"
+        assert det_note["note"]["id"] == "note_01"
+
+        det_bib = client.execute(
+            "science.corpus.query",
+            {"corpus_key": ck, "action": "detail_snapshot", "item_id": "__bibtex__", "kind": "bibtex"},
+        )
+        assert det_bib["kind"] == "bibtex"
+        assert det_bib["source_count"] == 2
+        assert "@inproceedings{" in det_bib["bibtex_document"]
 
         exp = client.execute(
             "science.corpus.query",

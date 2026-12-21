@@ -983,16 +983,163 @@ def run_export_corpus_inspector(
 # ---------------------------------------------------------------------------
 
 
+def _default_top_source_id(sources: Sequence[Mapping[str, Any]]) -> str | None:
+    """Match ``default_sort: (year, desc)`` so row 0 is pre-hydrated on initial publish."""
+    if not sources:
+        return None
+    best_sid: str | None = None
+    best_year: int | None = None
+    for src in sources:
+        sid = str(src.get("id") or "")
+        if not sid:
+            continue
+        raw_y = src.get("year")
+        try:
+            yr = int(raw_y) if raw_y is not None and str(raw_y).strip() != "" else None
+        except (TypeError, ValueError):
+            yr = None
+        if best_sid is None:
+            best_sid, best_year = sid, yr
+        elif yr is not None and (best_year is None or yr > best_year):
+            best_sid, best_year = sid, yr
+    return best_sid
+
+
+def _source_row_summary(src: Mapping[str, Any], span_count: int) -> dict[str, Any]:
+    return {
+        "id": str(src.get("id") or ""),
+        "title": str(src.get("title") or ""),
+        "authors": src.get("authors") if isinstance(src.get("authors"), list) else str(src.get("authors") or ""),
+        "year": src.get("year"),
+        "venue": str(src.get("venue") or ""),
+        "citations": src.get("citations"),
+        "tags": list(src.get("tags") or ()) if isinstance(src.get("tags"), list) else [],
+        "pinned": bool(src.get("pinned", False)),
+        "access_tier": str(src.get("access_tier") or "none"),
+        "verification_status": str(src.get("verification_status") or "unverified"),
+        "span_count": span_count,
+    }
+
+
+def _span_row_summary(sp: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(sp.get("id") or ""),
+        "source_id": str(sp.get("source_id") or ""),
+        "claim": str(sp.get("claim") or ""),
+        "location": str(sp.get("location") or ""),
+        "line_start": sp.get("line_start"),
+        "line_end": sp.get("line_end"),
+        "mode": str(sp.get("mode") or ""),
+        "target_buffer": str(sp.get("target_buffer") or ""),
+        "verification_status": str(sp.get("verification_status") or "unverified"),
+    }
+
+
+def _note_row_summary(nt: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(nt.get("id") or ""),
+        "title": str(nt.get("title") or ""),
+        "source_ids": list(nt.get("source_ids") or ()) if isinstance(nt.get("source_ids"), list) else [],
+    }
+
+
+def select_initial_detail_source_ids(
+    durable: ScienceWorkbenchState,
+    *,
+    selected_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Return the small set of source IDs whose full detail cards should be pre-hydrated."""
+    sources = list(durable.sources.values())
+    wanted: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sid: str | None) -> None:
+        if sid and sid in durable.sources and sid not in seen:
+            seen.add(sid)
+            wanted.append(sid)
+
+    for raw in selected_ids or ():
+        s = str(raw or "").strip()
+        if s.startswith("src_"):
+            _add(s)
+        elif s.startswith("span_") and s in durable.spans:
+            _add(str(durable.spans[s].get("source_id") or ""))
+        elif s.startswith("note_") and s in durable.notes:
+            for lsid in durable.notes[s].get("source_ids") or ():
+                _add(str(lsid))
+    _add(_default_top_source_id(sources))
+    pinned = [s for s in sources if bool(s.get("pinned", False))]
+    _add(_default_top_source_id(pinned))
+    if durable.spans:
+        first_sp = next(iter(durable.spans.values()))
+        _add(str(first_sp.get("source_id") or ""))
+    if durable.notes:
+        first_nt = next(iter(durable.notes.values()))
+        for lsid in first_nt.get("source_ids") or ():
+            _add(str(lsid))
+    return wanted
+
+
 def run_panel_snapshot(
     durable: ScienceWorkbenchState,
     *,
     corpus_key: str = "",
+    selected_ids: Sequence[str] | None = None,
+    include_bibtex_doc: bool = False,
 ) -> dict[str, Any]:
-    """Return a clean, UI-agnostic corpus snapshot for WASM `ui:panels-v2` rendering."""
-    sources = list(durable.sources.values())
-    spans = list(durable.spans.values())
-    notes = list(durable.notes.values())
-    bibtex_by_source = {str(src["id"]): format_bibtex_entry(src) for src in sources if src.get("id")}
+    """Return a scalable, UI-agnostic corpus snapshot for WASM `ui:panels-v2` rendering.
+
+    Table rows carry only lightweight metadata so corpora with thousands of references
+    stay well under the 2 MiB panel wire cap, while initially visible/selected items are
+    pre-hydrated with 100% untruncated full details (and any other item hydrates on demand
+    via ``run_detail_snapshot`` + ``ui::patch``).
+    """
+    all_sources = list(durable.sources.values())
+    all_spans = list(durable.spans.values())
+    all_notes = list(durable.notes.values())
+
+    span_counts: dict[str, int] = {}
+    for sp in all_spans:
+        sid = str(sp.get("source_id") or "")
+        if sid:
+            span_counts[sid] = span_counts.get(sid, 0) + 1
+
+    hydrated_sids = set(select_initial_detail_source_ids(durable, selected_ids=selected_ids))
+    hydrated_spids: set[str] = set()
+    hydrated_nids: set[str] = set()
+    for raw in selected_ids or ():
+        s = str(raw or "").strip()
+        if s.startswith("span_") and s in durable.spans:
+            hydrated_spids.add(s)
+        elif s.startswith("note_") and s in durable.notes:
+            hydrated_nids.add(s)
+    if all_spans:
+        hydrated_spids.add(str(all_spans[0].get("id") or ""))
+    if all_notes:
+        hydrated_nids.add(str(all_notes[0].get("id") or ""))
+
+    # Include all spans/notes linked to any hydrated source so its detail card is 100% complete
+    for sp in all_spans:
+        if str(sp.get("source_id") or "") in hydrated_sids:
+            sp_id = str(sp.get("id") or "")
+            if sp_id:
+                hydrated_spids.add(sp_id)
+    for nt in all_notes:
+        linked = nt.get("source_ids") or ()
+        if any(str(lsid) in hydrated_sids for lsid in linked):
+            nid = str(nt.get("id") or "")
+            if nid:
+                hydrated_nids.add(nid)
+
+    detail_sources = {sid: durable.sources[sid] for sid in hydrated_sids if sid in durable.sources}
+    detail_spans = {sp_id: durable.spans[sp_id] for sp_id in hydrated_spids if sp_id in durable.spans}
+    detail_notes = {nid: durable.notes[nid] for nid in hydrated_nids if nid in durable.notes}
+    bibtex_by_source = {
+        sid: format_bibtex_entry(src) for sid, src in detail_sources.items() if src.get("id")
+    }
+    want_bib_doc = include_bibtex_doc or len(all_sources) <= 150
+    bibtex_doc = format_bibtex_document(all_sources) if want_bib_doc else ""
+
     return {
         "is_error": False,
         "corpus_key": str(corpus_key or durable.corpus_key or "default"),
@@ -1000,12 +1147,97 @@ def run_panel_snapshot(
         "source_ids": list(durable.sources.keys()),
         "span_ids": list(durable.spans.keys()),
         "note_ids": list(durable.notes.keys()),
-        "sources": sources,
-        "spans": spans,
-        "notes": notes,
+        "sources": [_source_row_summary(s, span_counts.get(str(s.get("id") or ""), 0)) for s in all_sources],
+        "spans": [_span_row_summary(sp) for sp in all_spans],
+        "notes": [_note_row_summary(nt) for nt in all_notes],
+        "detail_sources": detail_sources,
+        "detail_spans": detail_spans,
+        "detail_notes": detail_notes,
         "bibtex_by_source": bibtex_by_source,
-        "bibtex_document": format_bibtex_document(sources),
+        "bibtex_document": bibtex_doc,
+        "bibtex_hydrated": want_bib_doc,
     }
+
+
+def run_detail_snapshot(
+    durable: ScienceWorkbenchState,
+    *,
+    corpus_key: str = "",
+    item_id: str = "",
+    kind: str = "",
+) -> dict[str, Any]:
+    """Return a single item's 100% untruncated detail payload for on-demand ``ui::patch``."""
+    clean_id = str(item_id or "").strip()
+    clean_kind = str(kind or "").strip().lower()
+    if clean_kind == "bibtex" or clean_id == "__bibtex__":
+        all_sources = list(durable.sources.values())
+        return {
+            "is_error": False,
+            "kind": "bibtex",
+            "corpus_key": str(corpus_key or durable.corpus_key or "default"),
+            "source_count": len(all_sources),
+            "bibtex_document": format_bibtex_document(all_sources),
+        }
+
+    base: dict[str, Any] = {
+        "is_error": False,
+        "corpus_key": str(corpus_key or durable.corpus_key or "default"),
+        "item_id": clean_id,
+        "source_ids": list(durable.sources.keys()),
+        "span_ids": list(durable.spans.keys()),
+        "note_ids": list(durable.notes.keys()),
+    }
+
+    if clean_id.startswith("src_") or clean_kind == "source":
+        src = durable.sources.get(clean_id)
+        if src is None:
+            return {**base, "kind": "source", "found": False}
+        linked_spans = [sp for sp in durable.spans.values() if str(sp.get("source_id") or "") == clean_id]
+        linked_notes = [
+            nt for nt in durable.notes.values() if clean_id in (str(x) for x in (nt.get("source_ids") or ()))
+        ]
+        return {
+            **base,
+            "kind": "source",
+            "found": True,
+            "source": src,
+            "spans": linked_spans,
+            "notes": linked_notes,
+            "bibtex": format_bibtex_entry(src),
+        }
+
+    if clean_id.startswith("span_") or clean_kind == "span":
+        sp = durable.spans.get(clean_id)
+        if sp is None:
+            return {**base, "kind": "span", "found": False}
+        sid = str(sp.get("source_id") or "")
+        parent_src = durable.sources.get(sid)
+        return {
+            **base,
+            "kind": "span",
+            "found": True,
+            "span": sp,
+            "source": parent_src,
+        }
+
+    if clean_id.startswith("note_") or clean_kind == "note":
+        nt = durable.notes.get(clean_id)
+        if nt is None:
+            return {**base, "kind": "note", "found": False}
+        linked_sources = [
+            {"id": str(sid), "title": str(durable.sources[str(sid)].get("title") or "")}
+            for sid in (nt.get("source_ids") or ())
+            if str(sid) in durable.sources
+        ]
+        return {
+            **base,
+            "kind": "note",
+            "found": True,
+            "note": nt,
+            "linked_sources": linked_sources,
+        }
+
+    return {**base, "kind": clean_kind or "unknown", "found": False}
 
 # ---------------------------------------------------------------------------
 # Database Search Formatting (100% Parity with scanner.py)

@@ -804,6 +804,9 @@ pub struct WorkbenchRuntime {
     pub reader_hydrated_header: String,
     pub reader_interactive: bool,
     pub reader_parent_transcript_text: String,
+    /// On-demand UI detail hydration tracking: `slot_id` -> last selected `item_id` / active `op_id`.
+    pub last_selected_by_slot: BTreeMap<String, String>,
+    pub detail_inflight_by_slot: BTreeMap<String, String>,
 }
 
 impl WorkbenchRuntime {
@@ -960,6 +963,16 @@ impl WorkbenchRuntime {
             "reader_parent_transcript_text".into(),
             json_str(&self.reader_parent_transcript_text),
         );
+        let mut last_sel = BTreeMap::new();
+        for (k, v) in &self.last_selected_by_slot {
+            last_sel.insert(k.clone(), json_str(v));
+        }
+        m.insert("last_selected_by_slot".into(), JsonValue::Object(last_sel));
+        let mut det_in = BTreeMap::new();
+        for (k, v) in &self.detail_inflight_by_slot {
+            det_in.insert(k.clone(), json_str(v));
+        }
+        m.insert("detail_inflight_by_slot".into(), JsonValue::Object(det_in));
         JsonValue::Object(m)
     }
 
@@ -1051,6 +1064,23 @@ impl WorkbenchRuntime {
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
         rt.reader_parent_transcript_text = str_field(v, "reader_parent_transcript_text");
+        if let Some(obj) = v.get("last_selected_by_slot").and_then(JsonValue::as_object) {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.last_selected_by_slot.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v
+            .get("detail_inflight_by_slot")
+            .and_then(JsonValue::as_object)
+        {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.detail_inflight_by_slot.insert(k.clone(), s.to_string());
+                }
+            }
+        }
         rt
     }
 }

@@ -544,6 +544,7 @@ fn bootstrap_science_coordinator(origin: &str) {
     rt.llm_call_to_scan.clear();
     rt.verifier_drain_timer_op = None;
     rt.parent_transcript_inflight_op = None;
+    rt.detail_inflight_by_slot.clear();
 
     let had_explicit_corpus =
         !st.corpus_key.trim().is_empty() && st.corpus_key.trim() != "default";
@@ -823,7 +824,14 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 if let Some(panel_snapshot) = res.get("panel_snapshot")
                     && panel_snapshot.as_object().is_some()
                 {
-                    panels::publish_panel_snapshot_result(panel_snapshot, &mut st, true, false, false);
+                    panels::publish_panel_snapshot_result(
+                        panel_snapshot,
+                        &mut st,
+                        &rt.last_selected_by_slot,
+                        true,
+                        false,
+                        false,
+                    );
                 }
             }
             rt.save();
@@ -876,6 +884,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             panels::publish_panel_snapshot_result(
                                 panel_snapshot,
                                 &mut st,
+                                &rt.last_selected_by_slot,
                                 false,
                                 false,
                                 false,
@@ -925,6 +934,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             panels::publish_panel_snapshot_result(
                                 panel_snapshot,
                                 &mut st,
+                                &rt.last_selected_by_slot,
                                 false,
                                 false,
                                 false,
@@ -1023,6 +1033,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                         panels::publish_panel_snapshot_result(
                             res,
                             &mut st,
+                            &rt.last_selected_by_slot,
                             reopen,
                             focus_sources,
                             focus_catalog,
@@ -1045,6 +1056,11 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             }
                         }
                     }
+                    rt.save();
+                }
+                "panel_detail_patch" => {
+                    let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
+                    panels::handle_detail_patch_io(&op_wire, &meta, frame, &mut rt);
                     rt.save();
                 }
                 "panel_copy_bib" => {
