@@ -8,8 +8,8 @@ use azo_plugin_sdk::{
 
 use crate::panels::{close_panel, hide_all_panels, request_panel_refresh, resolve_export_path};
 use crate::state::{
-    EFFECT_BINDING, EFFECT_CAS_MUTATE, EFFECT_QUERY, PANEL_CATALOG_ID, WorkbenchRuntime,
-    WorkbenchState, validate_corpus_segment,
+    EFFECT_SCIENCE_STORE, PANEL_CATALOG_ID, WorkbenchRuntime, WorkbenchState,
+    current_session_cwd, validate_corpus_segment,
 };
 
 pub fn build_slash_command_specs() -> JsonValue {
@@ -30,7 +30,7 @@ pub fn build_slash_command_specs() -> JsonValue {
         ("argument_name", json_str("subcommand")),
         (
             "usage",
-            json_str("/sources [full|hide|export [path]|corpus [save [key]|import <key>]]"),
+            json_str("/sources [full|hide|export [path]|corpus [save [key]|import <key>|sync [--evict]|export-bundle [path]|import-bundle <path>]]"),
         ),
         ("raw", JsonValue::Bool(false)),
         ("aliases", JsonValue::Array(Vec::new())),
@@ -43,6 +43,9 @@ pub fn build_slash_command_specs() -> JsonValue {
                 choice("corpus", "Inspect active corpus stats and saved project corpora"),
                 choice("corpus save", "Snapshot current workbench corpus under project + key"),
                 choice("corpus import", "Import a saved project corpus into this session"),
+                choice("corpus sync", "Push local artifact blobs to configured remote backend"),
+                choice("corpus export-bundle", "Export portable JSONL corpus bundle"),
+                choice("corpus import-bundle", "Import a portable JSONL corpus bundle"),
             ]),
         ),
         ("available", JsonValue::Bool(true)),
@@ -116,9 +119,10 @@ pub fn handle_slash_command_input(payload: &JsonValue) -> bool {
             let req = json_obj([
                 ("action", json_str("export_bibtex")),
                 ("corpus_key", json_str(st.effective_corpus_key())),
-                ("args", json_obj([("export_path", json_str(&export_path))])),
+                ("export_path", json_str(&export_path)),
+                ("cwd", json_str(current_session_cwd())),
             ]);
-            match submit_json(EFFECT_QUERY, &req) {
+            match submit_json(EFFECT_SCIENCE_STORE, &req) {
                 Ok(op_id) => {
                     rt.in_flight_ops.insert(
                         op_id.to_wire(),
@@ -168,7 +172,7 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
                 ("action", json_str("export_corpus_inspector")),
                 ("corpus_key", json_str(st.effective_corpus_key())),
             ]);
-            if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
                 rt.in_flight_ops.insert(
                     op_id.to_wire(),
                     json_obj([("kind", json_str("cmd_corpus_inspector"))]),
@@ -194,9 +198,9 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
             st.save();
             if !rt.root_session_id.is_empty() {
                 let _ = submit_json(
-                    EFFECT_BINDING,
+                    EFFECT_SCIENCE_STORE,
                     &json_obj([
-                        ("action", json_str("write")),
+                        ("action", json_str("binding_write")),
                         ("root_session_id", json_str(&rt.root_session_id)),
                         ("corpus_key", json_str(&clean_key)),
                         ("mode", json_str("science")),
@@ -204,11 +208,12 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
                 );
             }
             let req = json_obj([
+                ("action", json_str("mutate")),
                 ("corpus_key", json_str(cur_key)),
                 ("op", json_str("save_corpus")),
                 ("payload", json_obj([("target_corpus_key", json_str(&clean_key))])),
             ]);
-            if let Ok(op_id) = submit_json(EFFECT_CAS_MUTATE, &req) {
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
                 rt.in_flight_ops.insert(
                     op_id.to_wire(),
                     json_obj([
@@ -239,6 +244,7 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
                 }
             };
             let req = json_obj([
+                ("action", json_str("mutate")),
                 ("corpus_key", json_str(st.effective_corpus_key())),
                 ("op", json_str("import_corpus")),
                 (
@@ -250,7 +256,7 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
                 ),
                 ("max_span_chars", json_i64(rt.config.max_span_chars)),
             ]);
-            if let Ok(op_id) = submit_json(EFFECT_CAS_MUTATE, &req) {
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
                 rt.in_flight_ops.insert(
                     op_id.to_wire(),
                     json_obj([
@@ -265,10 +271,92 @@ fn handle_corpus_subcommand(rest: &str, st: &mut WorkbenchState, rt: &mut Workbe
                 );
             }
         }
+        "sync" => {
+            let evict = arg.split_whitespace().any(|a| a == "--evict");
+            let req = json_obj([
+                ("action", json_str("mutate")),
+                ("corpus_key", json_str(st.effective_corpus_key())),
+                ("op", json_str("sync_blobs")),
+                ("payload", json_obj([("evict_local", JsonValue::Bool(evict))])),
+            ]);
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
+                rt.in_flight_ops.insert(
+                    op_id.to_wire(),
+                    json_obj([("kind", json_str("cmd_corpus_save"))]),
+                );
+                rt.save();
+                let _ = emit_json(
+                    "l3.frontend.set_notice",
+                    &json_str("Syncing artifact blobs to remote backend..."),
+                );
+            }
+        }
+        "export-bundle" => {
+            let path = if arg.is_empty() {
+                format!("{}.jsonl", st.effective_corpus_key())
+            } else {
+                arg.to_string()
+            };
+            let req = json_obj([
+                ("action", json_str("mutate")),
+                ("corpus_key", json_str(st.effective_corpus_key())),
+                ("op", json_str("export_bundle")),
+                (
+                    "payload",
+                    json_obj([
+                        ("path", json_str(&path)),
+                        ("cwd", json_str(current_session_cwd())),
+                    ]),
+                ),
+            ]);
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
+                rt.in_flight_ops.insert(
+                    op_id.to_wire(),
+                    json_obj([("kind", json_str("cmd_corpus_save"))]),
+                );
+                rt.save();
+                let _ = emit_json(
+                    "l3.frontend.set_notice",
+                    &json_str(format!("Exporting JSONL bundle to {path}...")),
+                );
+            }
+        }
+        "import-bundle" => {
+            if arg.is_empty() {
+                let _ = emit_json(
+                    "l3.frontend.set_notice",
+                    &json_str("Usage: /sources corpus import-bundle <path>"),
+                );
+                return;
+            }
+            let req = json_obj([
+                ("action", json_str("mutate")),
+                ("corpus_key", json_str(st.effective_corpus_key())),
+                ("op", json_str("import_bundle")),
+                (
+                    "payload",
+                    json_obj([
+                        ("path", json_str(arg)),
+                        ("cwd", json_str(current_session_cwd())),
+                    ]),
+                ),
+            ]);
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
+                rt.in_flight_ops.insert(
+                    op_id.to_wire(),
+                    json_obj([("kind", json_str("cmd_corpus_import"))]),
+                );
+                rt.save();
+                let _ = emit_json(
+                    "l3.frontend.set_notice",
+                    &json_str(format!("Importing JSONL bundle '{arg}'...")),
+                );
+            }
+        }
         _ => {
             let _ = emit_json(
                 "l3.frontend.set_notice",
-                &json_str("Usage: /sources corpus [save [key]|import <key>]"),
+                &json_str("Usage: /sources corpus [save [key]|import <key>|sync [--evict]|export-bundle [path]|import-bundle <path>]"),
             );
         }
     }

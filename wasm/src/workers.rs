@@ -19,10 +19,10 @@ use crate::citations::sync_summary_and_reproject;
 use crate::panels::{emit_panel_notice_with_severity, request_panel_refresh};
 use crate::prompts::format_local_tools_guidance;
 use crate::state::{
-    CHANNEL_READER_REPORT, CHANNEL_SCIENCE, DIRECT_LAUNCH_INLINE_BYTES, EFFECT_CAS_MUTATE,
-    EFFECT_QUERY, EFFECT_VERIFIER_POOL, LastReaderRecord, MODE_READER, MODE_VERIFIER,
-    PARAM_READER_SOURCE, PendingToolCall, WorkbenchJobsState, WorkbenchRuntime, WorkbenchState,
-    WorkerJobRecord, current_session_cwd, sha256_hex,
+    CHANNEL_READER_REPORT, CHANNEL_SCIENCE, DIRECT_LAUNCH_INLINE_BYTES, EFFECT_SCIENCE_STORE,
+    LastReaderRecord, MODE_READER, MODE_VERIFIER, PARAM_READER_SOURCE, PendingToolCall,
+    WorkbenchJobsState, WorkbenchRuntime, WorkbenchState, WorkerJobRecord, current_session_cwd,
+    sha256_hex,
 };
 use crate::subagent_wire::{
     ChildContractWire, FinishLifecycleWire, PARAM_KEY_SUBAGENT_CONTRACT, WIRE_KIND_SUBAGENT_START,
@@ -389,7 +389,8 @@ fn submit_verify_acquire(
     };
 
     let req = json_obj([
-        ("action", json_str("acquire")),
+        ("action", json_str("verifier_pool")),
+        ("pool_action", json_str("acquire")),
         ("root_session_id", json_str(&root_sid)),
         ("corpus_key", json_str(st.effective_corpus_key())),
         ("job_id", json_str(&job_id)),
@@ -402,7 +403,7 @@ fn submit_verify_acquire(
             json_i64(rt.config.max_concurrent_verifiers),
         ),
     ]);
-    match submit_json(EFFECT_VERIFIER_POOL, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             let op_wire = op_id.to_wire();
             let mut meta = BTreeMap::new();
@@ -464,7 +465,10 @@ pub fn handle_verifier_pool_io(
         }
         "verify_pool_claim" => {
             if let Some(r) = res
-                && r.get("status").and_then(JsonValue::as_str) == Some("complete")
+                && matches!(
+                    r.get("status").and_then(JsonValue::as_str),
+                    Some("launch" | "complete")
+                )
             {
                 let mut jobs = WorkbenchJobsState::load();
                 let mut to_launch: Vec<(String, String, String, String, String, JsonValue)> =
@@ -538,6 +542,7 @@ pub fn handle_verifier_pool_io(
                 for rel_jid in to_release {
                     release_verifier_slot(&rel_jid, rt);
                 }
+                let launched_any = !to_launch.is_empty();
                 for (jid, sid, csid, notes, profile, src) in to_launch {
                     launch_verifier_with_source(&jid, &sid, &csid, &notes, &profile, &src, rt);
                 }
@@ -546,6 +551,16 @@ pub fn handle_verifier_pool_io(
                     .get("owner_has_queued")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
+                let active_cnt = r.get("active_count").and_then(JsonValue::as_u64).unwrap_or(0) as i64;
+                let eff_lim = r
+                    .get("effective_limit")
+                    .or_else(|| r.get("limit"))
+                    .and_then(JsonValue::as_i64)
+                    .unwrap_or(rt.config.max_concurrent_verifiers);
+                let still_has_slot = eff_lim == 0 || active_cnt < eff_lim;
+                if launched_any && owner_queued && still_has_slot {
+                    request_verifier_queue_drain(rt);
+                }
                 arm_verifier_drain_timer(rt, queued > 0 || owner_queued);
                 let mut st = WorkbenchState::load();
                 request_panel_refresh(&mut st, rt, false, false, false);
@@ -649,7 +664,12 @@ fn handle_verify_acquire_result(
                 .or_else(|| r.get("queue_position"))
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(1);
-            let limit = r.get("limit").and_then(JsonValue::as_i64).unwrap_or(4);
+            let limit = r
+                .get("effective_limit")
+                .or_else(|| r.get("max_concurrent"))
+                .or_else(|| r.get("limit"))
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(4);
             jobs.active_jobs.insert(
                 job_id.to_string(),
                 WorkerJobRecord {
@@ -1011,19 +1031,14 @@ pub fn start_ask_source_tool(
     let req = json_obj([
         ("action", json_str("get_source_for_reader")),
         ("corpus_key", json_str(st.effective_corpus_key())),
+        ("source_id", json_str(source_id)),
+        ("allow_abstract_only", JsonValue::Bool(allow_abs)),
         (
-            "args",
-            json_obj([
-                ("source_id", json_str(source_id)),
-                ("allow_abstract_only", JsonValue::Bool(allow_abs)),
-                (
-                    "max_reader_inline_chars",
-                    json_i64(rt.config.max_reader_inline_chars),
-                ),
-            ]),
+            "max_reader_inline_chars",
+            json_i64(rt.config.max_reader_inline_chars),
         ),
     ]);
-    match submit_json(EFFECT_QUERY, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             let op_wire = op_id.to_wire();
             rt.in_flight_ops.insert(
@@ -1071,19 +1086,14 @@ pub fn launch_interactive_reader(source_id: &str, panel_id: &str) {
     let req = json_obj([
         ("action", json_str("get_source_for_reader")),
         ("corpus_key", json_str(st.effective_corpus_key())),
+        ("source_id", json_str(source_id)),
+        ("allow_abstract_only", JsonValue::Bool(true)),
         (
-            "args",
-            json_obj([
-                ("source_id", json_str(source_id)),
-                ("allow_abstract_only", JsonValue::Bool(true)),
-                (
-                    "max_reader_inline_chars",
-                    json_i64(rt.config.max_reader_inline_chars),
-                ),
-            ]),
+            "max_reader_inline_chars",
+            json_i64(rt.config.max_reader_inline_chars),
         ),
     ]);
-    match submit_json(EFFECT_QUERY, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             rt.in_flight_ops.insert(
                 op_id.to_wire(),
@@ -1883,8 +1893,9 @@ fn finalize_verifier_run(
     }
 
     if let Ok(mut_op) = submit_json(
-        EFFECT_CAS_MUTATE,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
+            ("action", json_str("mutate")),
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("op", json_str("ingest_verification")),
             ("payload", JsonValue::Object(payload)),
@@ -2048,13 +2059,21 @@ fn finalize_reader_run(
     jobs.prune_terminal_jobs();
     jobs.save();
 
-    // Persist reader run log in CAS and refresh panels atomically upon completion (no race!)
+    // Persist reader run log in CAS; let completion handler call `request_panel_refresh`
+    // so active panel filters/sorts/BibTeX tabs are preserved.
+    let report_buf_id = if ok {
+        format!("reader_report_{job_id}")
+    } else {
+        String::new()
+    };
+    let err_for_log = if ok { String::new() } else { report_body.clone() };
     match submit_json(
-        EFFECT_CAS_MUTATE,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
+            ("action", json_str("mutate")),
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("op", json_str("record_reader_run")),
-            ("include_panel_snapshot", JsonValue::Bool(st.active_view != "none")),
+            ("include_panel_snapshot", JsonValue::Bool(false)),
             (
                 "payload",
                 json_obj([
@@ -2063,12 +2082,14 @@ fn finalize_reader_run(
                     ("status", json_str(if ok { "completed" } else { "failed" })),
                     ("buffer_kind", json_str(buffer_kind)),
                     ("question_count", json_u64(q_count)),
+                    ("buffer_id", json_str(&report_buf_id)),
                     ("child_session_id", json_str(child_sid)),
                     ("text_sha256", json_str(text_sha)),
                     (
                         "summary",
                         json_str(decoded.map(|d| d.summary.as_str()).unwrap_or("")),
                     ),
+                    ("error", json_str(&err_for_log)),
                 ]),
             ),
         ]),
@@ -2104,9 +2125,10 @@ pub fn release_verifier_slot(job_id: &str, rt: &mut WorkbenchRuntime) {
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     if let Ok(op_id) = submit_json(
-        EFFECT_VERIFIER_POOL,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
-            ("action", json_str("release")),
+            ("action", json_str("verifier_pool")),
+            ("pool_action", json_str("release")),
             ("root_session_id", json_str(&root_sid)),
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("job_id", json_str(job_id)),
@@ -2126,9 +2148,10 @@ pub fn request_verifier_queue_drain(rt: &mut WorkbenchRuntime) {
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     if let Ok(op_id) = submit_json(
-        EFFECT_VERIFIER_POOL,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
-            ("action", json_str("claim_next")),
+            ("action", json_str("verifier_pool")),
+            ("pool_action", json_str("claim_next")),
             ("root_session_id", json_str(&root_sid)),
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("owner_session_id", json_str(&own_sid)),
@@ -2220,9 +2243,10 @@ pub fn reconcile_workers_on_restore(rt: &mut WorkbenchRuntime) {
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     if let Ok(rec_op) = submit_json(
-        EFFECT_VERIFIER_POOL,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
-            ("action", json_str("reconcile")),
+            ("action", json_str("verifier_pool")),
+            ("pool_action", json_str("reconcile")),
             ("root_session_id", json_str(&root_sid)),
             ("corpus_key", json_str(st.effective_corpus_key())),
             ("owner_session_id", json_str(&own_sid)),
@@ -2509,11 +2533,7 @@ pub fn collect_controllable_sessions(
     }
     for (run_key, run) in &rt.active_scans {
         let total = run.get("total").and_then(JsonValue::as_u64).unwrap_or(0);
-        let done = run
-            .get("results")
-            .and_then(JsonValue::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
+        let done = run.get("done").and_then(JsonValue::as_u64).unwrap_or(0);
         items.push(json_obj([
             ("owner_kind", json_str("science_scanner")),
             ("handle", json_str(run_key)),
@@ -2552,6 +2572,7 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
     let mut rt = WorkbenchRuntime::load();
     if owner_kind == "science_scanner" {
         let msg = crate::scanner::cancel_scan_jobs(&mut rt, handle);
+        rt.save();
         let _ = emit_json(
             "l2.session_control.cancel_outcome",
             &json_obj([
@@ -2567,7 +2588,9 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
     let mut jobs = WorkbenchJobsState::load();
     if let Some(job) = jobs.active_jobs.get_mut(handle) {
         let child_sid = job.child_session_id.clone();
+        let source_id = job.source_id.clone();
         let is_verify = job.job_type == "verify";
+        let was_queued = job.active_op_id.is_none() && job.status == "queued";
         job.status = String::from("cancelled");
         if let Some(op_w) = job.active_op_id.take()
             && let Some(uid) = UniqueId::from_wire(&op_w)
@@ -2575,7 +2598,7 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
             let _ = cancel(uid);
         }
         jobs.save();
-        if !child_sid.is_empty() {
+        if !child_sid.is_empty() && !was_queued {
             let _ = submit_json(
                 "ms.session.control",
                 &json_obj([
@@ -2596,10 +2619,29 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
                 ]),
             );
         }
+        let mut st = WorkbenchState::load();
         if is_verify {
             release_verifier_slot(handle, &mut rt);
+            if was_queued && !source_id.is_empty() {
+                let _ = submit_json(
+                    EFFECT_SCIENCE_STORE,
+                    &json_obj([
+                        ("action", json_str("mutate")),
+                        ("corpus_key", json_str(st.effective_corpus_key())),
+                        ("op", json_str("ingest_verification")),
+                        (
+                            "payload",
+                            json_obj([
+                                ("source_id", json_str(&source_id)),
+                                ("outcome", json_str("failed")),
+                                ("fallback_status", json_str("unverified")),
+                                ("reason", json_str("Verification cancelled while queued.")),
+                            ]),
+                        ),
+                    ]),
+                );
+            }
         }
-        let mut st = WorkbenchState::load();
         request_panel_refresh(&mut st, &mut rt, false, false, false);
         rt.save();
         let _ = emit_json(
@@ -2648,11 +2690,7 @@ pub fn active_interrupt_sources(jobs: &WorkbenchJobsState, rt: &WorkbenchRuntime
     }
     for (run_key, run) in &rt.active_scans {
         let total = run.get("total").and_then(JsonValue::as_u64).unwrap_or(0);
-        let done = run
-            .get("results")
-            .and_then(JsonValue::as_array)
-            .map(Vec::len)
-            .unwrap_or(0);
+        let done = run.get("done").and_then(JsonValue::as_u64).unwrap_or(0);
         out.push(json_obj([
             ("kind", json_str("science_scanner")),
             ("id", json_str(run_key)),

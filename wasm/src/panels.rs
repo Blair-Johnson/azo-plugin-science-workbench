@@ -18,12 +18,10 @@ use azo_plugin_sdk::{
     submit_json,
 };
 
-use crate::citations::{
-    CitationTarget, expand_science_citations_for_target, sync_summary_and_reproject,
-};
+use crate::citations::{CitationTarget, expand_science_citations_for_target};
 use crate::state::{
-    CorpusStats, EFFECT_CAS_MUTATE, EFFECT_QUERY, PANEL_CATALOG_ID, PANEL_SOURCES_ID,
-    WorkbenchJobsState, WorkbenchRuntime, WorkbenchState, current_session_cwd,
+    CorpusStats, EFFECT_SCIENCE_STORE, PANEL_CATALOG_ID, PANEL_SOURCES_ID, WorkbenchJobsState,
+    WorkbenchRuntime, WorkbenchState, current_session_cwd,
 };
 
 pub const PLUGIN_ID: &str = "science_workbench";
@@ -306,23 +304,52 @@ pub struct PanelSnapshot<'a> {
     pub span_ids: BTreeSet<String>,
     pub note_ids: BTreeSet<String>,
     pub sources: Vec<&'a JsonValue>,
+    pub sources_has_more: bool,
+    pub pinned_sources: Vec<&'a JsonValue>,
+    pub pinned_has_more: bool,
     pub sources_by_id: BTreeMap<String, &'a JsonValue>,
     pub detail_sources: BTreeMap<String, &'a JsonValue>,
     pub spans: Vec<&'a JsonValue>,
+    pub spans_has_more: bool,
     pub spans_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub detail_spans: BTreeMap<String, &'a JsonValue>,
     pub detail_spans_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub notes: Vec<&'a JsonValue>,
+    pub notes_has_more: bool,
     pub notes_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub detail_notes: BTreeMap<String, &'a JsonValue>,
     pub detail_notes_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
+    pub detail_artifacts_by_source: BTreeMap<String, Vec<&'a JsonValue>>,
     pub bibtex_by_source: BTreeMap<String, String>,
     pub bibtex_document: String,
     pub bibtex_hydrated: bool,
 }
 
+fn extract_page_items<'a>(raw: &'a JsonValue, key: &str) -> (Vec<&'a JsonValue>, bool) {
+    match raw.get(key) {
+        Some(JsonValue::Array(arr)) => (arr.iter().collect(), false),
+        Some(JsonValue::Object(obj)) => {
+            let items = obj
+                .get("items")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            let has_more = obj
+                .get("has_more")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            (items, has_more)
+        }
+        _ => (Vec::new(), false),
+    }
+}
+
 impl<'a> PanelSnapshot<'a> {
     pub fn from_json(raw: &'a JsonValue, fallback_corpus_key: &str) -> Self {
+        let raw = raw
+            .get("panel_snapshot")
+            .filter(|v| v.as_object().is_some())
+            .unwrap_or(raw);
         let corpus_key = raw
             .get("corpus_key")
             .and_then(JsonValue::as_str)
@@ -336,19 +363,38 @@ impl<'a> PanelSnapshot<'a> {
             .map(CorpusStats::from_json)
             .unwrap_or_default();
 
+        let (raw_sources, sources_has_more) = extract_page_items(raw, "sources");
         let mut sources: Vec<&'a JsonValue> = Vec::new();
         let mut sources_by_id: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
         let mut source_ids: BTreeSet<String> = BTreeSet::new();
-        if let Some(arr) = raw.get("sources").and_then(JsonValue::as_array) {
-            for src in arr {
+        for src in raw_sources {
+            let sid = str_field(src, "id");
+            if !sid.is_empty() {
+                sources.push(src);
+                sources_by_id.insert(sid.to_string(), src);
+                source_ids.insert(sid.to_string());
+            }
+        }
+        let (pinned_sources, pinned_has_more) = if raw.get("pinned_sources").is_some() {
+            let (raw_pinned, has_more) = extract_page_items(raw, "pinned_sources");
+            let mut out = Vec::new();
+            for src in raw_pinned {
                 let sid = str_field(src, "id");
                 if !sid.is_empty() {
-                    sources.push(src);
-                    sources_by_id.insert(sid.to_string(), src);
+                    out.push(src);
+                    sources_by_id.entry(sid.to_string()).or_insert(src);
                     source_ids.insert(sid.to_string());
                 }
             }
-        }
+            (out, has_more)
+        } else {
+            let derived = sources
+                .iter()
+                .copied()
+                .filter(|s| bool_field(s, "pinned"))
+                .collect();
+            (derived, false)
+        };
         if let Some(arr) = raw.get("source_ids").and_then(JsonValue::as_array) {
             for v in arr {
                 if let Some(s) = v.as_str()
@@ -366,19 +412,18 @@ impl<'a> PanelSnapshot<'a> {
             }
         }
 
+        let (raw_spans, spans_has_more) = extract_page_items(raw, "spans");
         let mut spans: Vec<&'a JsonValue> = Vec::new();
         let mut spans_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
         let mut span_ids: BTreeSet<String> = BTreeSet::new();
-        if let Some(arr) = raw.get("spans").and_then(JsonValue::as_array) {
-            for sp in arr {
-                let sp_id = str_field(sp, "id");
-                if !sp_id.is_empty() {
-                    spans.push(sp);
-                    span_ids.insert(sp_id.to_string());
-                    let sid = str_field(sp, "source_id");
-                    if !sid.is_empty() {
-                        spans_by_source.entry(sid.to_string()).or_default().push(sp);
-                    }
+        for sp in raw_spans {
+            let sp_id = str_field(sp, "id");
+            if !sp_id.is_empty() {
+                spans.push(sp);
+                span_ids.insert(sp_id.to_string());
+                let sid = str_field(sp, "source_id");
+                if !sid.is_empty() {
+                    spans_by_source.entry(sid.to_string()).or_default().push(sp);
                 }
             }
         }
@@ -394,31 +439,45 @@ impl<'a> PanelSnapshot<'a> {
 
         let mut detail_spans: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
         let mut detail_spans_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
+        if let Some(obj) = raw.get("detail_spans_by_source").and_then(JsonValue::as_object) {
+            for (sid, arr_val) in obj {
+                if let Some(arr) = arr_val.as_array() {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for sp in arr {
+                        let sp_id = str_field(sp, "id");
+                        if !sp_id.is_empty() {
+                            detail_spans.insert(sp_id.to_string(), sp);
+                        }
+                        list.push(sp);
+                    }
+                    detail_spans_by_source.insert(sid.clone(), list);
+                }
+            }
+        }
         if let Some(obj) = raw.get("detail_spans").and_then(JsonValue::as_object) {
             for (k, v) in obj {
                 detail_spans.insert(k.clone(), v);
                 let sid = str_field(v, "source_id");
                 if !sid.is_empty() {
-                    detail_spans_by_source
-                        .entry(sid.to_string())
-                        .or_default()
-                        .push(v);
+                    let entry = detail_spans_by_source.entry(sid.to_string()).or_default();
+                    if !entry.iter().any(|existing| str_field(existing, "id") == k) {
+                        entry.push(v);
+                    }
                 }
             }
         }
 
+        let (raw_notes, notes_has_more) = extract_page_items(raw, "notes");
         let mut notes: Vec<&'a JsonValue> = Vec::new();
         let mut notes_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
         let mut note_ids: BTreeSet<String> = BTreeSet::new();
-        if let Some(arr) = raw.get("notes").and_then(JsonValue::as_array) {
-            for nt in arr {
-                let nid = str_field(nt, "id");
-                if !nid.is_empty() {
-                    notes.push(nt);
-                    note_ids.insert(nid.to_string());
-                    for sid in str_list_field(nt, "source_ids") {
-                        notes_by_source.entry(sid).or_default().push(nt);
-                    }
+        for nt in raw_notes {
+            let nid = str_field(nt, "id");
+            if !nid.is_empty() {
+                notes.push(nt);
+                note_ids.insert(nid.to_string());
+                for sid in str_list_field(nt, "source_ids") {
+                    notes_by_source.entry(sid).or_default().push(nt);
                 }
             }
         }
@@ -434,11 +493,41 @@ impl<'a> PanelSnapshot<'a> {
 
         let mut detail_notes: BTreeMap<String, &'a JsonValue> = BTreeMap::new();
         let mut detail_notes_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
+        if let Some(obj) = raw.get("detail_notes_by_source").and_then(JsonValue::as_object) {
+            for (sid, arr_val) in obj {
+                if let Some(arr) = arr_val.as_array() {
+                    let mut list = Vec::with_capacity(arr.len());
+                    for nt in arr {
+                        let nid = str_field(nt, "id");
+                        if !nid.is_empty() {
+                            detail_notes.insert(nid.to_string(), nt);
+                        }
+                        list.push(nt);
+                    }
+                    detail_notes_by_source.insert(sid.clone(), list);
+                }
+            }
+        }
         if let Some(obj) = raw.get("detail_notes").and_then(JsonValue::as_object) {
             for (k, v) in obj {
                 detail_notes.insert(k.clone(), v);
                 for sid in str_list_field(v, "source_ids") {
-                    detail_notes_by_source.entry(sid).or_default().push(v);
+                    let entry = detail_notes_by_source.entry(sid).or_default();
+                    if !entry.iter().any(|existing| str_field(existing, "id") == k) {
+                        entry.push(v);
+                    }
+                }
+            }
+        }
+
+        let mut detail_artifacts_by_source: BTreeMap<String, Vec<&'a JsonValue>> = BTreeMap::new();
+        if let Some(obj) = raw
+            .get("detail_artifacts_by_source")
+            .and_then(JsonValue::as_object)
+        {
+            for (sid, arr_val) in obj {
+                if let Some(arr) = arr_val.as_array() {
+                    detail_artifacts_by_source.insert(sid.clone(), arr.iter().collect());
                 }
             }
         }
@@ -468,20 +557,71 @@ impl<'a> PanelSnapshot<'a> {
             span_ids,
             note_ids,
             sources,
+            sources_has_more,
+            pinned_sources,
+            pinned_has_more,
             sources_by_id,
             detail_sources,
             spans,
+            spans_has_more,
             spans_by_source,
             detail_spans,
             detail_spans_by_source,
             notes,
+            notes_has_more,
             notes_by_source,
             detail_notes,
             detail_notes_by_source,
+            detail_artifacts_by_source,
             bibtex_by_source,
             bibtex_document,
             bibtex_hydrated,
         }
+    }
+
+    fn effective_sources_count(&self) -> usize {
+        if self.stats.sources > 0 {
+            self.stats.sources as usize
+        } else {
+            self.sources.len()
+        }
+    }
+
+    fn effective_pinned_count(&self) -> usize {
+        if self.stats.pinned_sources > 0 {
+            self.stats.pinned_sources as usize
+        } else {
+            self.pinned_sources.len()
+        }
+    }
+
+    fn effective_spans_count(&self) -> usize {
+        if self.stats.spans > 0 {
+            self.stats.spans as usize
+        } else {
+            self.spans.len()
+        }
+    }
+
+    fn effective_notes_count(&self) -> usize {
+        if self.stats.notes > 0 {
+            self.stats.notes as usize
+        } else {
+            self.notes.len()
+        }
+    }
+
+    fn has_pinned_sources(&self) -> bool {
+        self.stats.pinned_sources > 0
+            || !self.pinned_sources.is_empty()
+            || self.sources.iter().any(|s| bool_field(s, "pinned"))
+    }
+
+    fn artifacts_for_source(&self, sid: &str) -> &[&'a JsonValue] {
+        self.detail_artifacts_by_source
+            .get(sid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn full_source(&self, sid: &str) -> Option<&'a JsonValue> {
@@ -721,10 +861,21 @@ fn parse_id_set(raw: &JsonValue, key: &str) -> BTreeSet<String> {
     set
 }
 
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn build_source_detail_card(
     src: &JsonValue,
     spans: &[&JsonValue],
     notes: &[&JsonValue],
+    artifacts: &[&JsonValue],
     bibtex: Option<&str>,
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
@@ -1053,6 +1204,32 @@ fn build_source_detail_card(
         audit_lines.extend(buf_lines);
     }
 
+    if !artifacts.is_empty() {
+        if !audit_lines.is_empty() {
+            audit_lines.push(String::new());
+        }
+        audit_lines.push(format!("### Tracked Artifacts ({})", artifacts.len()));
+        for art in artifacts {
+            let aid = str_field(art, "id");
+            let role = str_field(art, "role");
+            let fname = str_field(art, "filename");
+            let state = str_field(art, "storage_state");
+            let bytes = opt_u64_field(art, "byte_len").unwrap_or(0);
+            let remote = str_field(art, "remote_uri");
+            let ext = str_field(art, "external_path");
+            let mut line = format!(
+                "- `{aid}` ({role}) **{fname}** — {}, `{state}`",
+                format_bytes_human(bytes)
+            );
+            if !remote.is_empty() {
+                line.push_str(&format!(" · `{remote}`"));
+            } else if !ext.is_empty() && !is_ephemeral_temp_path(ext) {
+                line.push_str(&format!(" · `{ext}`"));
+            }
+            audit_lines.push(line);
+        }
+    }
+
     if detailed
         && let Some(bib) = bibtex
         && !bib.trim().is_empty()
@@ -1082,11 +1259,13 @@ fn build_source_detail(snap: &PanelSnapshot<'_>, sid: &str, detailed: bool) -> O
     let src = snap.full_source(sid)?;
     let spans = snap.spans_for_source(sid);
     let notes = snap.notes_for_source(sid);
+    let artifacts = snap.artifacts_for_source(sid);
     let bib = snap.bibtex_by_source.get(sid).map(String::as_str);
     Some(build_source_detail_card(
         src,
         spans,
         notes,
+        artifacts,
         bib,
         &snap.source_ids,
         &snap.span_ids,
@@ -1272,7 +1451,7 @@ fn build_claim_detail_card(
 fn build_claim_detail(snap: &PanelSnapshot<'_>, sp_id: &str, detailed: bool) -> Option<JsonValue> {
     let sp = snap.full_span(sp_id)?;
     let sid = str_field(sp, "source_id");
-    let parent_src = snap.sources_by_id.get(sid).copied();
+    let parent_src = snap.full_source(sid);
     Some(build_claim_detail_card(
         sp,
         parent_src,
@@ -1394,9 +1573,9 @@ fn marker_cell(symbol: &str, tone: &str) -> JsonValue {
         .into_json()
 }
 
-fn build_sources_items(
-    snap: &PanelSnapshot<'_>,
+fn build_sources_items_raw(
     sources: &[&JsonValue],
+    spans_by_source: Option<&BTreeMap<String, Vec<&JsonValue>>>,
     detailed: bool,
     include_mark_col: bool,
 ) -> Vec<JsonValue> {
@@ -1413,8 +1592,8 @@ fn build_sources_items(
         };
         let (access_label, access_tone) = access_tier_label(access);
         let span_count = opt_u64_field(src, "span_count").unwrap_or_else(|| {
-            snap.spans_by_source
-                .get(sid)
+            spans_by_source
+                .and_then(|m| m.get(sid))
                 .map(|v| v.len() as u64)
                 .unwrap_or(0)
         });
@@ -1469,9 +1648,18 @@ fn build_sources_items(
     items
 }
 
-fn build_claims_items(snap: &PanelSnapshot<'_>, detailed: bool) -> Vec<JsonValue> {
-    let mut items = Vec::with_capacity(snap.spans.len());
-    for sp in &snap.spans {
+fn build_sources_items(
+    snap: &PanelSnapshot<'_>,
+    sources: &[&JsonValue],
+    detailed: bool,
+    include_mark_col: bool,
+) -> Vec<JsonValue> {
+    build_sources_items_raw(sources, Some(&snap.spans_by_source), detailed, include_mark_col)
+}
+
+fn build_claims_items_raw(spans: &[&JsonValue], detailed: bool) -> Vec<JsonValue> {
+    let mut items = Vec::with_capacity(spans.len());
+    for sp in spans {
         let sp_id = str_field(sp, "id");
         let sid = str_field(sp, "source_id");
         let status = {
@@ -1526,9 +1714,13 @@ fn build_claims_items(snap: &PanelSnapshot<'_>, detailed: bool) -> Vec<JsonValue
     items
 }
 
-fn build_notes_items(snap: &PanelSnapshot<'_>) -> Vec<JsonValue> {
-    let mut items = Vec::with_capacity(snap.notes.len());
-    for nt in &snap.notes {
+fn build_claims_items(snap: &PanelSnapshot<'_>, detailed: bool) -> Vec<JsonValue> {
+    build_claims_items_raw(&snap.spans, detailed)
+}
+
+fn build_notes_items_raw(notes: &[&JsonValue]) -> Vec<JsonValue> {
+    let mut items = Vec::with_capacity(notes.len());
+    for nt in notes {
         let nid = str_field(nt, "id");
         let raw_sids = str_list_field(nt, "source_ids");
         let sids_str = if raw_sids.is_empty() {
@@ -1550,6 +1742,10 @@ fn build_notes_items(snap: &PanelSnapshot<'_>) -> Vec<JsonValue> {
     items
 }
 
+fn build_notes_items(snap: &PanelSnapshot<'_>) -> Vec<JsonValue> {
+    build_notes_items_raw(&snap.notes)
+}
+
 fn build_table_list(
     id: &str,
     slot_id: &str,
@@ -1563,11 +1759,11 @@ fn build_table_list(
         .columns(columns)
         .selectable(selectable)
         .searchable(true)
-        .filter_mode("local")
-        .sort_mode("local")
+        .filter_mode("server")
+        .sort_mode("server")
         .on_select(ActionSpec::emit(
             "select_item",
-            json_obj([("slot", json_str(slot_id))]),
+            json_obj([("slot", json_str(slot_id)), ("widget_id", json_str(id))]),
         ))
         .on_activate(ActionSpec::insert_text("{{meta.cite}}", false))
         .into_json();
@@ -1783,8 +1979,10 @@ fn pick_initial_source_id(
     {
         return Some(pref.to_string());
     }
-    PanelSnapshot::default_top_source_id(sources)
-        .or_else(|| sources.first().map(|s| str_field(s, "id").to_string()))
+    sources
+        .first()
+        .map(|s| str_field(s, "id").to_string())
+        .or_else(|| PanelSnapshot::default_top_source_id(sources))
         .filter(|s| !s.is_empty() && snap.sources_by_id.contains_key(s))
 }
 
@@ -1838,7 +2036,7 @@ pub fn build_sources_panel_with_selection(
     reopen: bool,
     selected_by_slot: &BTreeMap<String, String>,
 ) -> JsonValue {
-    let has_pinned = snap.sources.iter().any(|s| bool_field(s, "pinned"));
+    let has_pinned = snap.has_pinned_sources();
     let mut sources_cols = Vec::with_capacity(9);
     if has_pinned {
         sources_cols.push(col_spec("mark", "", Some(2), false, "text", None, false));
@@ -1923,10 +2121,11 @@ pub fn build_sources_panel_with_selection(
     // ` ▾ Science Workbench (N) │ Sources (N) │ Claims & Spans (M) │ Notes (K)     [flash]  ▾  × `
     let title_tone = stateful(Some(json_str("title")), Some(json_str("accent")), None);
     let active_workers = active_worker_count(jobs);
+    let src_total = snap.effective_sources_count();
     let count_label = if active_workers > 0 {
-        format!(" ({} · {active_workers} active)", snap.sources.len())
+        format!(" ({src_total} · {active_workers} active)")
     } else {
-        format!(" ({})", snap.sources.len())
+        format!(" ({src_total})")
     };
     let toggle_act = ActionSpec::toggle_collapse(None);
     let header_leading = UiText::spans(vec![
@@ -1961,7 +2160,7 @@ pub fn build_sources_panel_with_selection(
         vec![
             TabItem::new(
                 "sources",
-                format!("Sources ({})", snap.sources.len()),
+                format!("Sources ({src_total})"),
                 build_split_tab_body(
                     sources_table,
                     SLOT_SOURCES,
@@ -1974,7 +2173,7 @@ pub fn build_sources_panel_with_selection(
             .into_json(),
             TabItem::new(
                 "claims",
-                format!("Claims & Spans ({})", snap.spans.len()),
+                format!("Claims & Spans ({})", snap.effective_spans_count()),
                 build_split_tab_body(
                     claims_table,
                     SLOT_CLAIMS,
@@ -1987,7 +2186,7 @@ pub fn build_sources_panel_with_selection(
             .into_json(),
             TabItem::new(
                 "notes",
-                format!("Notes ({})", snap.notes.len()),
+                format!("Notes ({})", snap.effective_notes_count()),
                 build_split_tab_body(
                     notes_table,
                     SLOT_NOTES,
@@ -2175,12 +2374,7 @@ pub fn build_catalog_panel_with_selection(
     reopen: bool,
     selected_by_slot: &BTreeMap<String, String>,
 ) -> JsonValue {
-    let pinned_sources: Vec<&JsonValue> = snap
-        .sources
-        .iter()
-        .copied()
-        .filter(|s| bool_field(s, "pinned"))
-        .collect();
+    let pinned_sources: &[&JsonValue] = &snap.pinned_sources;
 
     let catalog_table = build_table_list(
         "catalog_table",
@@ -2196,7 +2390,7 @@ pub fn build_catalog_panel_with_selection(
         "pinned_table",
         SLOT_CATALOG_PINNED,
         catalog_source_columns(),
-        build_sources_items(snap, &pinned_sources, true, true),
+        build_sources_items(snap, pinned_sources, true, true),
         "multi",
         "filter pinned sources...",
         Some(("year", "desc")),
@@ -2229,7 +2423,7 @@ pub fn build_catalog_panel_with_selection(
     .and_then(|sid| build_source_detail(snap, &sid, true));
     let init_pinned_detail = pick_initial_source_id(
         snap,
-        &pinned_sources,
+        pinned_sources,
         selected_by_slot.get(SLOT_CATALOG_PINNED).map(String::as_str),
     )
     .and_then(|sid| build_source_detail(snap, &sid, true));
@@ -2287,7 +2481,7 @@ pub fn build_catalog_panel_with_selection(
         vec![
             TabItem::new(
                 "all",
-                format!("All ({})", snap.sources.len()),
+                format!("All ({})", snap.effective_sources_count()),
                 build_split_tab_body(
                     catalog_table,
                     SLOT_CATALOG_ALL,
@@ -2300,7 +2494,7 @@ pub fn build_catalog_panel_with_selection(
             .into_json(),
             TabItem::new(
                 "pinned",
-                format!("Pinned ({})", pinned_sources.len()),
+                format!("Pinned ({})", snap.effective_pinned_count()),
                 build_split_tab_body(
                     pinned_table,
                     SLOT_CATALOG_PINNED,
@@ -2313,7 +2507,7 @@ pub fn build_catalog_panel_with_selection(
             .into_json(),
             TabItem::new(
                 "claims",
-                format!("Spans ({})", snap.spans.len()),
+                format!("Spans ({})", snap.effective_spans_count()),
                 build_split_tab_body(
                     catalog_claims_table,
                     SLOT_CATALOG_CLAIMS,
@@ -2568,6 +2762,150 @@ fn slot_for_panel_tab(panel_id: &str, tab_id: Option<&str>, item_id: &str) -> Op
     }
 }
 
+fn widget_meta_for_id(widget_id: &str) -> Option<(&'static str, &'static str, bool, bool)> {
+    match widget_id {
+        "sources_table" => Some((PANEL_SOURCES_ID, SLOT_SOURCES, false, false)),
+        "claims_table" => Some((PANEL_SOURCES_ID, SLOT_CLAIMS, false, false)),
+        "notes_table" => Some((PANEL_SOURCES_ID, SLOT_NOTES, false, false)),
+        "catalog_table" => Some((PANEL_CATALOG_ID, SLOT_CATALOG_ALL, true, false)),
+        "pinned_table" => Some((PANEL_CATALOG_ID, SLOT_CATALOG_PINNED, true, true)),
+        "catalog_claims_table" => Some((PANEL_CATALOG_ID, SLOT_CATALOG_CLAIMS, true, false)),
+        _ => None,
+    }
+}
+
+fn widget_id_for_slot(slot: &str) -> Option<&'static str> {
+    match slot {
+        SLOT_SOURCES => Some("sources_table"),
+        SLOT_CLAIMS => Some("claims_table"),
+        SLOT_NOTES => Some("notes_table"),
+        SLOT_CATALOG_ALL => Some("catalog_table"),
+        SLOT_CATALOG_PINNED => Some("pinned_table"),
+        SLOT_CATALOG_CLAIMS => Some("catalog_claims_table"),
+        _ => None,
+    }
+}
+
+fn default_sort_for_widget(widget_id: &str) -> (&'static str, &'static str) {
+    match widget_id {
+        "sources_table" | "catalog_table" | "pinned_table" => ("year", "desc"),
+        _ => ("", ""),
+    }
+}
+
+fn page_query_for_widget(
+    rt: &WorkbenchRuntime,
+    widget_id: &str,
+    pinned_only: bool,
+    offset: usize,
+    ensure_item_id: Option<&str>,
+) -> JsonValue {
+    let query = rt
+        .widget_query
+        .get(widget_id)
+        .map(String::as_str)
+        .unwrap_or("");
+    let (def_col, def_dir) = default_sort_for_widget(widget_id);
+    let sort_col = rt
+        .widget_sort_col
+        .get(widget_id)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(def_col);
+    let sort_dir = rt
+        .widget_sort_dir
+        .get(widget_id)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(def_dir);
+    let mut map = BTreeMap::new();
+    map.insert(String::from("query"), json_str(query));
+    map.insert(String::from("sort_col"), json_str(sort_col));
+    map.insert(String::from("sort_dir"), json_str(sort_dir));
+    map.insert(String::from("offset"), json_u64(offset as u64));
+    map.insert(String::from("limit"), json_u64(200));
+    map.insert(String::from("pinned_only"), JsonValue::Bool(pinned_only));
+    if let Some(eid) = ensure_item_id.and_then(non_empty_opt) {
+        map.insert(String::from("ensure_item_id"), json_str(eid));
+    }
+    JsonValue::Object(map)
+}
+
+fn sync_widget_pages_from_snapshot(
+    snap: &PanelSnapshot<'_>,
+    active_view: &str,
+    rt: &mut WorkbenchRuntime,
+) {
+    let src_ids: Vec<String> = snap
+        .sources
+        .iter()
+        .map(|s| str_field(s, "id").to_string())
+        .collect();
+    let pin_ids: Vec<String> = snap
+        .pinned_sources
+        .iter()
+        .map(|s| str_field(s, "id").to_string())
+        .collect();
+    let sp_ids: Vec<String> = snap
+        .spans
+        .iter()
+        .map(|s| str_field(s, "id").to_string())
+        .collect();
+    let nt_ids: Vec<String> = snap
+        .notes
+        .iter()
+        .map(|n| str_field(n, "id").to_string())
+        .collect();
+
+    let (primary_src_wid, other_src_wid) = if active_view == "full" {
+        ("catalog_table", "sources_table")
+    } else {
+        ("sources_table", "catalog_table")
+    };
+    rt.widget_loaded_ids
+        .insert(primary_src_wid.to_string(), src_ids.clone());
+    rt.widget_has_more
+        .insert(primary_src_wid.to_string(), snap.sources_has_more);
+    if rt.widget_query.get(other_src_wid) == rt.widget_query.get(primary_src_wid)
+        && rt.widget_sort_col.get(other_src_wid) == rt.widget_sort_col.get(primary_src_wid)
+        && rt.widget_sort_dir.get(other_src_wid) == rt.widget_sort_dir.get(primary_src_wid)
+    {
+        rt.widget_loaded_ids
+            .insert(other_src_wid.to_string(), src_ids);
+        rt.widget_has_more
+            .insert(other_src_wid.to_string(), snap.sources_has_more);
+    }
+
+    rt.widget_loaded_ids
+        .insert(String::from("pinned_table"), pin_ids);
+    rt.widget_has_more
+        .insert(String::from("pinned_table"), snap.pinned_has_more);
+
+    let (primary_sp_wid, other_sp_wid) = if active_view == "full" {
+        ("catalog_claims_table", "claims_table")
+    } else {
+        ("claims_table", "catalog_claims_table")
+    };
+    rt.widget_loaded_ids
+        .insert(primary_sp_wid.to_string(), sp_ids.clone());
+    rt.widget_has_more
+        .insert(primary_sp_wid.to_string(), snap.spans_has_more);
+    if rt.widget_query.get(other_sp_wid) == rt.widget_query.get(primary_sp_wid)
+        && rt.widget_sort_col.get(other_sp_wid) == rt.widget_sort_col.get(primary_sp_wid)
+        && rt.widget_sort_dir.get(other_sp_wid) == rt.widget_sort_dir.get(primary_sp_wid)
+    {
+        rt.widget_loaded_ids
+            .insert(other_sp_wid.to_string(), sp_ids);
+        rt.widget_has_more
+            .insert(other_sp_wid.to_string(), snap.spans_has_more);
+    }
+
+    rt.widget_loaded_ids
+        .insert(String::from("notes_table"), nt_ids);
+    rt.widget_has_more
+        .insert(String::from("notes_table"), snap.notes_has_more);
+}
+
 pub fn request_panel_refresh(
     st: &mut WorkbenchState,
     rt: &mut WorkbenchRuntime,
@@ -2599,13 +2937,42 @@ pub fn request_panel_refresh_with_navigate(
     }
     let selected_ids = collect_selected_ids_for_snapshot(rt, nav_item);
     let include_bib = st.active_view == "full" && st.active_catalog_tab == "bibtex";
+    let src_wid = if st.active_view == "full" {
+        "catalog_table"
+    } else {
+        "sources_table"
+    };
+    let sp_wid = if st.active_view == "full" {
+        "catalog_claims_table"
+    } else {
+        "claims_table"
+    };
+    let ensure_src = nav_item.filter(|i| i.starts_with("src_"));
+    let ensure_span = nav_item.filter(|i| i.starts_with("span_"));
+    let ensure_note = nav_item.filter(|i| i.starts_with("note_"));
     let req = json_obj([
         ("action", json_str("panel_snapshot")),
         ("corpus_key", json_str(st.effective_corpus_key())),
         ("selected_ids", JsonValue::Array(selected_ids)),
         ("include_bibtex_doc", JsonValue::Bool(include_bib)),
+        (
+            "sources_page",
+            page_query_for_widget(rt, src_wid, false, 0, ensure_src),
+        ),
+        (
+            "pinned_page",
+            page_query_for_widget(rt, "pinned_table", true, 0, ensure_src),
+        ),
+        (
+            "spans_page",
+            page_query_for_widget(rt, sp_wid, false, 0, ensure_span),
+        ),
+        (
+            "notes_page",
+            page_query_for_widget(rt, "notes_table", false, 0, ensure_note),
+        ),
     ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+    if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
         let mut meta = BTreeMap::new();
         meta.insert(String::from("kind"), json_str("render_panels"));
         meta.insert(String::from("reopen"), JsonValue::Bool(reopen));
@@ -2632,55 +2999,42 @@ pub fn request_panel_refresh_with_navigate(
 pub fn publish_panel_snapshot_result(
     raw_snapshot: &JsonValue,
     st: &mut WorkbenchState,
-    selected_by_slot: &BTreeMap<String, String>,
+    rt: &mut WorkbenchRuntime,
     reopen: bool,
     focus_sources: bool,
     focus_catalog: bool,
 ) -> Option<String> {
-    if let Some(src_ids) = raw_snapshot.get("source_ids").and_then(JsonValue::as_array) {
-        let summary = json_obj([
-            (
-                "corpus_key",
-                json_str(
-                    raw_snapshot
-                        .get("corpus_key")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or(&st.corpus_key),
-                ),
-            ),
-            (
-                "cas_version",
-                json_u64(
-                    raw_snapshot
-                        .get("cas_version")
-                        .and_then(JsonValue::as_u64)
-                        .unwrap_or(st.cas_version),
-                ),
-            ),
-            (
-                "stats",
-                raw_snapshot
-                    .get("stats")
-                    .cloned()
-                    .unwrap_or_else(|| st.stats.to_json()),
-            ),
-            ("source_ids", JsonValue::Array(src_ids.clone())),
-            (
-                "span_ids",
-                raw_snapshot
-                    .get("span_ids")
-                    .cloned()
-                    .unwrap_or_else(|| JsonValue::Array(Vec::new())),
-            ),
-            (
-                "note_ids",
-                raw_snapshot
-                    .get("note_ids")
-                    .cloned()
-                    .unwrap_or_else(|| JsonValue::Array(Vec::new())),
-            ),
-        ]);
-        sync_summary_and_reproject(st, &summary);
+    let raw_snapshot = raw_snapshot
+        .get("panel_snapshot")
+        .filter(|v| v.as_object().is_some())
+        .unwrap_or(raw_snapshot);
+    if let Some(stats_val) = raw_snapshot.get("stats") {
+        st.stats = CorpusStats::from_json(stats_val);
+        if let Some(ck) = raw_snapshot
+            .get("corpus_key")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            st.corpus_key = ck.trim().to_string();
+        }
+        if let Some(v) = raw_snapshot.get("cas_version").and_then(JsonValue::as_u64) {
+            st.cas_version = v;
+        }
+        st.save();
+    }
+
+    // Cancel any stale in-flight page or detail patches so they cannot overwrite this fresh snapshot
+    for (_, prev_op) in std::mem::take(&mut rt.widget_page_inflight) {
+        rt.in_flight_ops.remove(&prev_op);
+        if let Some(uid) = UniqueId::from_wire(&prev_op) {
+            let _ = cancel(uid);
+        }
+    }
+    for (_, prev_op) in std::mem::take(&mut rt.detail_inflight_by_slot) {
+        rt.in_flight_ops.remove(&prev_op);
+        if let Some(uid) = UniqueId::from_wire(&prev_op) {
+            let _ = cancel(uid);
+        }
     }
 
     if st.active_view == "none" {
@@ -2690,17 +3044,18 @@ pub fn publish_panel_snapshot_result(
     }
 
     let snap = PanelSnapshot::from_json(raw_snapshot, &st.effective_corpus_key());
+    sync_widget_pages_from_snapshot(&snap, &st.active_view, rt);
     let jobs = WorkbenchJobsState::load();
 
     if st.active_view == "full" {
-        if st.last_docked_view == "split" && snap.sources.len() <= 500 {
+        if st.last_docked_view == "split" {
             let docked = build_sources_panel_with_selection(
                 &snap,
                 &jobs,
                 &st.active_sources_tab,
                 false,
                 false,
-                selected_by_slot,
+                &rt.last_selected_by_slot,
             );
             let _ = ui::publish(&docked);
         }
@@ -2710,7 +3065,7 @@ pub fn publish_panel_snapshot_result(
             &st.active_catalog_tab,
             focus_catalog,
             reopen,
-            selected_by_slot,
+            &rt.last_selected_by_slot,
         );
         let _ = ui::publish(&catalog);
     } else {
@@ -2721,12 +3076,184 @@ pub fn publish_panel_snapshot_result(
             &st.active_sources_tab,
             focus_sources,
             reopen,
-            selected_by_slot,
+            &rt.last_selected_by_slot,
         );
         let _ = ui::publish(&docked);
     }
 
     Some(snap.corpus_key)
+}
+
+/// Dispatch a server-side `panel_page` query for filter, sort, or scroll-append paging.
+fn submit_panel_page(
+    st: &WorkbenchState,
+    rt: &mut WorkbenchRuntime,
+    panel_id: &str,
+    widget_id: &str,
+    offset: usize,
+    ensure_item_id: Option<&str>,
+) {
+    let Some((_, _, _, pinned_only)) = widget_meta_for_id(widget_id) else {
+        return;
+    };
+    if let Some(prev_op) = rt.widget_page_inflight.remove(widget_id) {
+        rt.in_flight_ops.remove(&prev_op);
+        if let Some(uid) = UniqueId::from_wire(&prev_op) {
+            let _ = cancel(uid);
+        }
+    }
+    let page = page_query_for_widget(rt, widget_id, pinned_only, offset, ensure_item_id);
+    let req = json_obj([
+        ("action", json_str("panel_page")),
+        ("corpus_key", json_str(st.effective_corpus_key())),
+        ("widget_id", json_str(widget_id)),
+        ("page", page),
+    ]);
+    if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
+        let wire = op_id.to_wire();
+        rt.widget_page_inflight
+            .insert(widget_id.to_string(), wire.clone());
+        rt.in_flight_ops.insert(
+            wire,
+            json_obj([
+                ("kind", json_str("panel_page")),
+                ("panel_id", json_str(panel_id)),
+                ("widget_id", json_str(widget_id)),
+                ("offset", json_u64(offset as u64)),
+            ]),
+        );
+        rt.save();
+    }
+}
+
+/// Handle terminal `science.store` response for `"panel_page"` (filter, sort, or page append).
+pub fn handle_panel_page_io(
+    op_wire: &str,
+    meta: &JsonValue,
+    frame: &JsonValue,
+    rt: &mut WorkbenchRuntime,
+) {
+    let widget_id = meta
+        .get("widget_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let panel_id = meta
+        .get("panel_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if widget_id.is_empty() || panel_id.is_empty() {
+        return;
+    }
+    if rt
+        .widget_page_inflight
+        .get(widget_id)
+        .map(String::as_str)
+        != Some(op_wire)
+    {
+        return;
+    }
+    rt.widget_page_inflight.remove(widget_id);
+
+    let outcome = frame.get("outcome");
+    if outcome.and_then(|o| o.get("status")).and_then(JsonValue::as_str) != Some("completed") {
+        return;
+    }
+    let Some(res) = outcome.and_then(|o| o.get("res")) else {
+        return;
+    };
+    let Some(page) = res.get("page") else {
+        return;
+    };
+    let Some((_, slot_id, detailed, _)) = widget_meta_for_id(widget_id) else {
+        return;
+    };
+
+    let offset = page
+        .get("offset")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0) as usize;
+    let has_more = page
+        .get("has_more")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let raw_items: Vec<&JsonValue> = page
+        .get("items")
+        .and_then(JsonValue::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+
+    let has_pinned = res
+        .get("stats")
+        .map(CorpusStats::from_json)
+        .map(|s| s.pinned_sources > 0)
+        .unwrap_or(false)
+        || raw_items.iter().any(|s| bool_field(s, "pinned"));
+
+    let rendered = match widget_id {
+        "sources_table" => build_sources_items_raw(&raw_items, None, false, has_pinned),
+        "catalog_table" | "pinned_table" => build_sources_items_raw(&raw_items, None, true, true),
+        "claims_table" => build_claims_items_raw(&raw_items, false),
+        "catalog_claims_table" => build_claims_items_raw(&raw_items, true),
+        "notes_table" => build_notes_items_raw(&raw_items),
+        _ => return,
+    };
+
+    let item_ids: Vec<String> = raw_items
+        .iter()
+        .map(|it| str_field(it, "id").to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if offset == 0 {
+        if let Some(prev_detail) = rt.detail_inflight_by_slot.remove(slot_id) {
+            rt.in_flight_ops.remove(&prev_detail);
+            if let Some(uid) = UniqueId::from_wire(&prev_detail) {
+                let _ = cancel(uid);
+            }
+        }
+        rt.widget_loaded_ids
+            .insert(widget_id.to_string(), item_ids.clone());
+        rt.widget_has_more.insert(widget_id.to_string(), has_more);
+
+        let mut patch = Patch::new(panel_id).set_fields(
+            widget_id,
+            json_obj([("items", JsonValue::Array(rendered))]),
+        );
+
+        if let Some(first_id) = item_ids.first() {
+            rt.last_selected_by_slot
+                .insert(slot_id.to_string(), first_id.clone());
+            if let Some(top_detail) = res.get("top_detail").filter(|v| v.as_object().is_some())
+                && let Some(card) = build_detail_card_from_response(detailed, top_detail)
+            {
+                patch = patch.replace_node(slot_id, build_detail_slot(slot_id, card));
+            }
+        } else {
+            patch = patch.replace_node(
+                slot_id,
+                build_detail_slot(slot_id, UiMarkdown::new("*No matching items.*").into_json()),
+            );
+        }
+        let _ = ui::patch(&patch.into_json());
+    } else {
+        let loaded = rt
+            .widget_loaded_ids
+            .entry(widget_id.to_string())
+            .or_default();
+        let existing: BTreeSet<String> = loaded.iter().cloned().collect();
+        let mut append_items = Vec::new();
+        for (id, item_json) in item_ids.into_iter().zip(rendered.into_iter()) {
+            if !existing.contains(&id) {
+                loaded.push(id);
+                append_items.push(item_json);
+            }
+        }
+        rt.widget_has_more.insert(widget_id.to_string(), has_more);
+        if !append_items.is_empty() {
+            let patch = Patch::new(panel_id).list_append(widget_id, append_items);
+            let _ = ui::patch(&patch.into_json());
+        }
+    }
 }
 
 /// Dispatch an on-demand, single-item `detail_snapshot` query and cancel any superseded
@@ -2764,7 +3291,7 @@ fn submit_detail_snapshot(
         ("item_id", json_str(clean_item)),
         ("kind", json_str(kind)),
     ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+    if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
         let wire = op_id.to_wire();
         rt.detail_inflight_by_slot
             .insert(slot.to_string(), wire.clone());
@@ -2782,27 +3309,12 @@ fn submit_detail_snapshot(
     }
 }
 
-/// Build an in-place `ui::patch` document from a `detail_snapshot` query response.
-pub fn build_detail_patch_from_response(
-    panel_id: &str,
-    slot: &str,
-    detailed: bool,
-    res: &JsonValue,
-) -> Option<JsonValue> {
+fn build_detail_card_from_response(detailed: bool, raw_res: &JsonValue) -> Option<JsonValue> {
+    let res = raw_res
+        .get("detail")
+        .filter(|v| v.as_object().is_some())
+        .unwrap_or(raw_res);
     let kind = res.get("kind").and_then(JsonValue::as_str).unwrap_or("");
-    if kind == "bibtex" {
-        let bib_doc = res
-            .get("bibtex_document")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let md = build_bibtex_markdown(bib_doc);
-        return Some(
-            Patch::new(panel_id)
-                .set_fields(slot, json_obj([("content", json_str(md))]))
-                .into_json(),
-        );
-    }
-
     if !res.get("found").and_then(JsonValue::as_bool).unwrap_or(false) {
         return None;
     }
@@ -2823,11 +3335,17 @@ pub fn build_detail_patch_from_response(
                 .and_then(JsonValue::as_array)
                 .map(|a| a.iter().collect())
                 .unwrap_or_default();
+            let artifacts: Vec<&JsonValue> = res
+                .get("artifacts")
+                .and_then(JsonValue::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
             let bib = res.get("bibtex").and_then(JsonValue::as_str);
             build_source_detail_card(
                 src,
                 &spans,
                 &notes,
+                &artifacts,
                 bib,
                 &source_ids,
                 &span_ids,
@@ -2853,7 +3371,35 @@ pub fn build_detail_patch_from_response(
         }
         _ => return None,
     };
+    Some(card)
+}
 
+/// Build an in-place `ui::patch` document from a `detail_snapshot` query response.
+pub fn build_detail_patch_from_response(
+    panel_id: &str,
+    slot: &str,
+    detailed: bool,
+    raw_res: &JsonValue,
+) -> Option<JsonValue> {
+    let res = raw_res
+        .get("detail")
+        .filter(|v| v.as_object().is_some())
+        .unwrap_or(raw_res);
+    let kind = res.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+    if kind == "bibtex" {
+        let bib_doc = res
+            .get("bibtex_document")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let md = build_bibtex_markdown(bib_doc);
+        return Some(
+            Patch::new(panel_id)
+                .set_fields(slot, json_obj([("content", json_str(md))]))
+                .into_json(),
+        );
+    }
+
+    let card = build_detail_card_from_response(detailed, res)?;
     Some(
         Patch::new(panel_id)
             .replace_node(slot, build_detail_slot(slot, card))
@@ -2977,7 +3523,18 @@ fn submit_panel_mutation(
 ) {
     let selected_ids = collect_selected_ids_for_snapshot(rt, None);
     let include_bib = st.active_view == "full" && st.active_catalog_tab == "bibtex";
+    let src_wid = if st.active_view == "full" {
+        "catalog_table"
+    } else {
+        "sources_table"
+    };
+    let sp_wid = if st.active_view == "full" {
+        "catalog_claims_table"
+    } else {
+        "claims_table"
+    };
     let req = json_obj([
+        ("action", json_str("mutate")),
         ("corpus_key", json_str(st.effective_corpus_key())),
         ("op", json_str("panel_mutation")),
         ("payload", mut_payload),
@@ -2985,8 +3542,24 @@ fn submit_panel_mutation(
         ("include_panel_snapshot", JsonValue::Bool(true)),
         ("selected_ids", JsonValue::Array(selected_ids)),
         ("include_bibtex_doc", JsonValue::Bool(include_bib)),
+        (
+            "sources_page",
+            page_query_for_widget(rt, src_wid, false, 0, None),
+        ),
+        (
+            "pinned_page",
+            page_query_for_widget(rt, "pinned_table", true, 0, None),
+        ),
+        (
+            "spans_page",
+            page_query_for_widget(rt, sp_wid, false, 0, None),
+        ),
+        (
+            "notes_page",
+            page_query_for_widget(rt, "notes_table", false, 0, None),
+        ),
     ]);
-    match submit_json(EFFECT_CAS_MUTATE, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             let mut meta = BTreeMap::new();
             meta.insert(String::from("kind"), json_str("panel_mutation"));
@@ -3117,6 +3690,69 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
             }
             return true;
         }
+        "filter" => {
+            let widget_id = payload
+                .get("widget_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim();
+            if widget_meta_for_id(widget_id).is_some() {
+                let query = payload
+                    .get("payload")
+                    .and_then(|p| p.get("query"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let prev = rt
+                    .widget_query
+                    .get(widget_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if prev != query {
+                    rt.widget_query.insert(widget_id.to_string(), query);
+                    submit_panel_page(&st, &mut rt, panel_id, widget_id, 0, None);
+                }
+            }
+            return true;
+        }
+        "sort" => {
+            let widget_id = payload
+                .get("widget_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .trim();
+            if widget_meta_for_id(widget_id).is_some() {
+                let sort_obj = payload.get("payload").and_then(|p| p.get("sort"));
+                let col = sort_obj
+                    .and_then(|s| s.get("column"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let dir = sort_obj
+                    .and_then(|s| s.get("direction"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("asc")
+                    .trim()
+                    .to_string();
+                let prev_col = rt
+                    .widget_sort_col
+                    .get(widget_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let prev_dir = rt
+                    .widget_sort_dir
+                    .get(widget_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if prev_col != col || prev_dir != dir {
+                    rt.widget_sort_col.insert(widget_id.to_string(), col);
+                    rt.widget_sort_dir.insert(widget_id.to_string(), dir);
+                    submit_panel_page(&st, &mut rt, panel_id, widget_id, 0, None);
+                }
+            }
+            return true;
+        }
         "action" => {}
         _ => return true,
     }
@@ -3146,6 +3782,14 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .trim();
+            let widget_id = payload
+                .get("payload")
+                .and_then(|p| p.get("widget_id"))
+                .and_then(JsonValue::as_str)
+                .or_else(|| payload.get("widget_id").and_then(JsonValue::as_str))
+                .or_else(|| widget_id_for_slot(slot))
+                .unwrap_or("")
+                .trim();
             let chosen = non_empty_opt(item_id).or_else(|| targets.first().map(String::as_str));
             if let Some(chosen_id) = chosen
                 && !slot.is_empty()
@@ -3154,6 +3798,17 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
                 rt.last_selected_by_slot
                     .insert(slot.to_string(), chosen_id.to_string());
                 submit_detail_snapshot(&st, &mut rt, panel_id, slot, chosen_id, detailed);
+                // Tail-proximity auto-append: prefetch next 200-row page when nearing end
+                if !widget_id.is_empty()
+                    && rt.widget_has_more.get(widget_id).copied().unwrap_or(false)
+                    && !rt.widget_page_inflight.contains_key(widget_id)
+                    && let Some(loaded) = rt.widget_loaded_ids.get(widget_id)
+                    && let Some(pos) = loaded.iter().position(|id| id == chosen_id)
+                    && pos + 20 >= loaded.len()
+                {
+                    let next_offset = loaded.len();
+                    submit_panel_page(&st, &mut rt, panel_id, widget_id, next_offset, None);
+                }
             }
         }
         "open_full" => {
@@ -3397,24 +4052,21 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
                 || (tab_id.is_empty()
                     && panel_id == PANEL_CATALOG_ID
                     && st.active_catalog_tab == "bibtex");
-            let mut req_args = BTreeMap::new();
+            let mut req_map = BTreeMap::new();
+            req_map.insert(String::from("action"), json_str("export_bibtex"));
+            req_map.insert(String::from("corpus_key"), json_str(st.effective_corpus_key()));
             let bib_targets: Vec<String> = if !source_targets.is_empty() {
                 source_targets.clone()
             } else {
                 span_targets.clone()
             };
             if !on_bib_tab && !bib_targets.is_empty() {
-                req_args.insert(
+                req_map.insert(
                     String::from("source_ids"),
                     JsonValue::Array(bib_targets.iter().map(json_str).collect()),
                 );
             }
-            let req = json_obj([
-                ("action", json_str("export_bibtex")),
-                ("corpus_key", json_str(st.effective_corpus_key())),
-                ("args", JsonValue::Object(req_args)),
-            ]);
-            match submit_json(EFFECT_QUERY, &req) {
+            match submit_json(EFFECT_SCIENCE_STORE, &JsonValue::Object(req_map)) {
                 Ok(op_id) => {
                     rt.in_flight_ops.insert(
                         op_id.to_wire(),
@@ -3441,25 +4093,23 @@ pub fn handle_ui_panel_action(payload: &JsonValue) -> bool {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("sources.bib");
             let export_path = resolve_export_path(raw_path);
-            let mut req_args = BTreeMap::new();
-            req_args.insert(String::from("export_path"), json_str(&export_path));
+            let mut req_map = BTreeMap::new();
+            req_map.insert(String::from("action"), json_str("export_bibtex"));
+            req_map.insert(String::from("corpus_key"), json_str(st.effective_corpus_key()));
+            req_map.insert(String::from("export_path"), json_str(&export_path));
+            req_map.insert(String::from("cwd"), json_str(current_session_cwd()));
             let bib_targets: Vec<String> = if !source_targets.is_empty() {
                 source_targets.clone()
             } else {
                 span_targets.clone()
             };
             if !bib_targets.is_empty() {
-                req_args.insert(
+                req_map.insert(
                     String::from("source_ids"),
                     JsonValue::Array(bib_targets.iter().map(json_str).collect()),
                 );
             }
-            let req = json_obj([
-                ("action", json_str("export_bibtex")),
-                ("corpus_key", json_str(st.effective_corpus_key())),
-                ("args", JsonValue::Object(req_args)),
-            ]);
-            match submit_json(EFFECT_QUERY, &req) {
+            match submit_json(EFFECT_SCIENCE_STORE, &JsonValue::Object(req_map)) {
                 Ok(op_id) => {
                     rt.in_flight_ops.insert(
                         op_id.to_wire(),

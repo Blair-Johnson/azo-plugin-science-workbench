@@ -23,13 +23,97 @@ pub enum CitationTarget {
     Catalog,
 }
 
+/// Range-fallback citation membership for corpora > 2,000 sources where `WorkbenchState`
+/// stores `max_*_num` instead of enumerating every ID string.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CitationBounds {
+    pub id_lists_complete: bool,
+    pub max_source_num: u64,
+    pub max_span_num: u64,
+    pub max_note_num: u64,
+}
+
+impl CitationBounds {
+    pub fn from_state(st: &WorkbenchState) -> Self {
+        Self {
+            id_lists_complete: st.id_lists_complete,
+            max_source_num: st.max_source_num,
+            max_span_num: st.max_span_num,
+            max_note_num: st.max_note_num,
+        }
+    }
+
+    pub fn exact() -> Self {
+        Self {
+            id_lists_complete: true,
+            max_source_num: 0,
+            max_span_num: 0,
+            max_note_num: 0,
+        }
+    }
+
+    fn has_any(&self, source_ids: &BTreeSet<String>, span_ids: &BTreeSet<String>, note_ids: &BTreeSet<String>) -> bool {
+        !source_ids.is_empty()
+            || !span_ids.is_empty()
+            || !note_ids.is_empty()
+            || (!self.id_lists_complete
+                && (self.max_source_num > 0 || self.max_span_num > 0 || self.max_note_num > 0))
+    }
+
+    fn contains_source(&self, token_id: &str, source_ids: &BTreeSet<String>) -> bool {
+        if source_ids.contains(token_id) {
+            return true;
+        }
+        if !self.id_lists_complete
+            && let Some(rest) = token_id.strip_prefix("src_")
+            && let Ok(n) = rest.parse::<u64>()
+        {
+            return n >= 1 && n <= self.max_source_num;
+        }
+        false
+    }
+
+    fn contains_span(&self, token_id: &str, span_ids: &BTreeSet<String>) -> bool {
+        if span_ids.contains(token_id) {
+            return true;
+        }
+        if !self.id_lists_complete
+            && let Some(rest) = token_id.strip_prefix("span_")
+            && let Ok(n) = rest.parse::<u64>()
+        {
+            return n >= 1 && n <= self.max_span_num;
+        }
+        false
+    }
+
+    fn contains_note(&self, token_id: &str, note_ids: &BTreeSet<String>) -> bool {
+        if note_ids.contains(token_id) {
+            return true;
+        }
+        if !self.id_lists_complete
+            && let Some(rest) = token_id.strip_prefix("note_")
+            && let Ok(n) = rest.parse::<u64>()
+        {
+            return n >= 1 && n <= self.max_note_num;
+        }
+        false
+    }
+}
+
 pub fn uri_for_id(
     token_id: &str,
     source_ids: &BTreeSet<String>,
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
 ) -> Option<String> {
-    uri_for_id_target(token_id, source_ids, span_ids, note_ids, CitationTarget::Docked)
+    uri_for_id_target_bounded(
+        token_id,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationBounds::exact(),
+        CitationTarget::Docked,
+    )
 }
 
 pub fn uri_for_id_target(
@@ -39,7 +123,25 @@ pub fn uri_for_id_target(
     note_ids: &BTreeSet<String>,
     target: CitationTarget,
 ) -> Option<String> {
-    if token_id.starts_with("src_") && source_ids.contains(token_id) {
+    uri_for_id_target_bounded(
+        token_id,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationBounds::exact(),
+        target,
+    )
+}
+
+fn uri_for_id_target_bounded(
+    token_id: &str,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    bounds: CitationBounds,
+    target: CitationTarget,
+) -> Option<String> {
+    if token_id.starts_with("src_") && bounds.contains_source(token_id, source_ids) {
         return Some(match target {
             CitationTarget::Docked => {
                 format!("azo://panel/science.sources/tab/sources/item/{token_id}")
@@ -49,7 +151,7 @@ pub fn uri_for_id_target(
             }
         });
     }
-    if token_id.starts_with("span_") && span_ids.contains(token_id) {
+    if token_id.starts_with("span_") && bounds.contains_span(token_id, span_ids) {
         return Some(match target {
             CitationTarget::Docked => {
                 format!("azo://panel/science.sources/tab/claims/item/{token_id}")
@@ -59,7 +161,7 @@ pub fn uri_for_id_target(
             }
         });
     }
-    if token_id.starts_with("note_") && note_ids.contains(token_id) {
+    if token_id.starts_with("note_") && bounds.contains_note(token_id, note_ids) {
         return Some(match target {
             CitationTarget::Docked => {
                 format!("azo://panel/science.sources/tab/notes/item/{token_id}")
@@ -539,12 +641,63 @@ pub fn expand_science_citations_for_target(
     note_ids: &BTreeSet<String>,
     target: CitationTarget,
 ) -> String {
+    expand_science_citations_bounded(
+        text,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationBounds::exact(),
+        target,
+    )
+}
+
+pub fn expand_science_citations_bounded(
+    text: &str,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    bounds: CitationBounds,
+    target: CitationTarget,
+) -> String {
     if text.is_empty()
         || (!text.contains("src_") && !text.contains("span_") && !text.contains("note_"))
-        || (source_ids.is_empty() && span_ids.is_empty() && note_ids.is_empty())
+        || !bounds.has_any(source_ids, span_ids, note_ids)
     {
         return text.to_string();
     }
+
+    // When `!bounds.id_lists_complete`, synthesize a minimal per-text ID set of only the
+    // valid in-range tokens that actually appear in `text` (O(|text|), zero O(50k) allocations).
+    let mut synth_src = BTreeSet::new();
+    let mut synth_span = BTreeSet::new();
+    let mut synth_note = BTreeSet::new();
+    let (eff_src, eff_span, eff_note) = if !bounds.id_lists_complete {
+        let (rs, rp, rn) = science_core::normalize::extract_referenced_ids(text);
+        for id in rs {
+            if bounds.contains_source(&id, source_ids) {
+                synth_src.insert(id);
+            }
+        }
+        for id in rp {
+            if bounds.contains_span(&id, span_ids) {
+                synth_span.insert(id);
+            }
+        }
+        for id in rn {
+            if bounds.contains_note(&id, note_ids) {
+                synth_note.insert(id);
+            }
+        }
+        if synth_src.is_empty() && synth_span.is_empty() && synth_note.is_empty() {
+            return text.to_string();
+        }
+        (&synth_src, &synth_span, &synth_note)
+    } else {
+        (source_ids, span_ids, note_ids)
+    };
+    let source_ids = eff_src;
+    let span_ids = eff_span;
+    let note_ids = eff_note;
 
     if !text.contains('`')
         && !text.contains('~')
@@ -668,6 +821,22 @@ pub fn transform_projected_item(
     span_ids: &BTreeSet<String>,
     note_ids: &BTreeSet<String>,
 ) -> JsonValue {
+    transform_projected_item_bounded(
+        fold_env,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationBounds::exact(),
+    )
+}
+
+pub fn transform_projected_item_bounded(
+    fold_env: &JsonValue,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    bounds: CitationBounds,
+) -> JsonValue {
     let acc = fold_env
         .get("acc")
         .and_then(JsonValue::as_str)
@@ -680,8 +849,82 @@ pub fn transform_projected_item(
     if !matches!(role, "assistant" | "user") {
         return json_str(acc);
     }
-    let expanded = expand_science_citations(acc, source_ids, span_ids, note_ids);
+    let expanded = expand_science_citations_bounded(
+        acc,
+        source_ids,
+        span_ids,
+        note_ids,
+        bounds,
+        CitationTarget::Docked,
+    );
     json_str(expanded)
+}
+
+/// Batched fold handler for `l3.frontend.transform_projected_items` (Track A optimization:
+/// expands citations across the entire transcript in a single WASM FFI crossing).
+pub fn transform_projected_items_batch(
+    fold_env: &JsonValue,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+) -> JsonValue {
+    transform_projected_items_batch_bounded(
+        fold_env,
+        source_ids,
+        span_ids,
+        note_ids,
+        CitationBounds::exact(),
+    )
+}
+
+pub fn transform_projected_items_batch_bounded(
+    fold_env: &JsonValue,
+    source_ids: &BTreeSet<String>,
+    span_ids: &BTreeSet<String>,
+    note_ids: &BTreeSet<String>,
+    bounds: CitationBounds,
+) -> JsonValue {
+    let inputs = fold_env
+        .get("input")
+        .and_then(|i| {
+            i.get("items")
+                .and_then(JsonValue::as_array)
+                .or_else(|| i.as_array())
+        })
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let acc_items = fold_env
+        .get("acc")
+        .and_then(JsonValue::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if !bounds.has_any(source_ids, span_ids, note_ids) {
+        return JsonValue::Array(acc_items.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(acc_items.len());
+    for (idx, item) in acc_items.iter().enumerate() {
+        let text = item.as_str().unwrap_or("");
+        let role = inputs
+            .get(idx)
+            .and_then(|i| i.get("role"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if matches!(role, "assistant" | "user") {
+            out.push(json_str(expand_science_citations_bounded(
+                text,
+                source_ids,
+                span_ids,
+                note_ids,
+                bounds,
+                CitationTarget::Docked,
+            )));
+        } else {
+            out.push(json_str(text));
+        }
+    }
+    JsonValue::Array(out)
 }
 
 /// Apply a CAS `summary` to durable state and emit `l3.frontend.reproject_transcript`

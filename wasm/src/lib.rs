@@ -25,14 +25,14 @@ pub mod transcript;
 pub mod workers;
 
 use azo_plugin_sdk::{
-    ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, JsonValue, UniqueId, cancel, decode_base64,
-    emit_json, json_obj, json_str, json_u64, parse_json, query_json, read_input, session_id,
-    submit_json, write_error, write_output_json,
+    ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, HOST_CAP_TRANSFORM_PROJECTED_ITEMS_BATCH,
+    JsonValue, UniqueId, cancel, decode_base64, emit_json, json_obj, json_str, json_u64,
+    parse_json, query_json, read_input, register_input_has_capability, session_context,
+    session_id, submit_json, write_error, write_output_json,
 };
 
 use state::{
-    ALL_CUSTOM_EFFECTS, EFFECT_BINDING, EFFECT_CAS_MUTATE, EFFECT_CAS_SYNC, EFFECT_CLIP_SPAN,
-    EFFECT_CONFIG, EFFECT_DB_SEARCH, EFFECT_QUERY, EFFECT_TRANSCRIPT, EFFECT_VERIFIER_POOL,
+    ALL_CUSTOM_EFFECTS, EFFECT_SCIENCE_FS, EFFECT_SCIENCE_SEARCH, EFFECT_SCIENCE_STORE,
     MODE_READER, MODE_SCIENCE, MODE_SUBAGENT, MODE_SUBAGENT_READONLY, MODE_VERIFIER,
     PARAM_READER_SOURCE, SLICE_JOBS, SLICE_RUNTIME, SLICE_STATE, ScienceConfig, WorkbenchJobsState,
     WorkbenchRuntime, WorkbenchState, current_pipeline_id, id_set,
@@ -104,26 +104,27 @@ fn standard_slices_json() -> JsonValue {
 
 fn coordinator_emits_and_io() -> JsonValue {
     JsonValue::Array(vec![
-        json_str("l1.timer.sleep"),
-        json_str(EFFECT_CAS_SYNC),
-        json_str(EFFECT_CAS_MUTATE),
-        json_str(EFFECT_QUERY),
-        json_str(EFFECT_DB_SEARCH),
-        json_str(EFFECT_VERIFIER_POOL),
-        json_str(EFFECT_BINDING),
-        json_str(EFFECT_TRANSCRIPT),
-        json_str(EFFECT_CONFIG),
-        json_str(EFFECT_CLIP_SPAN),
-        json_str("ms.session.run"),
-        json_str("ms.session.spawn"),
-        json_str("ms.session.control"),
-        json_str("ms.session.send"),
-        json_str("ms.session.watch"),
-        json_str("ms.session.inspect"),
+        json_str("l1.timer.sleep"),        // 0
+        json_str(EFFECT_SCIENCE_STORE),    // 1
+        json_str(EFFECT_SCIENCE_SEARCH),   // 2
+        json_str(EFFECT_SCIENCE_FS),       // 3
+        json_str("ms.session.run"),        // 4
+        json_str("ms.session.spawn"),      // 5
+        json_str("ms.session.control"),    // 6
+        json_str("ms.session.send"),       // 7
+        json_str("ms.session.watch"),      // 8
+        json_str("ms.session.inspect"),    // 9
     ])
 }
 
 pub fn build_registration_for_mode(mode: &str) -> JsonValue {
+    build_registration_for_mode_with_caps(mode, false)
+}
+
+pub fn build_registration_for_mode_with_caps(
+    mode: &str,
+    supports_batch_projection: bool,
+) -> JsonValue {
     let norm = mode.trim().to_ascii_lowercase();
     match norm.as_str() {
         MODE_VERIFIER => {
@@ -162,7 +163,7 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                 ("tags", JsonValue::Array(vec![json_str("l3.buffers.specials")])),
                 (
                     "emits",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_TRANSCRIPT)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 (
                     "on_messages",
@@ -175,7 +176,7 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                 ),
                 (
                     "on_io",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_TRANSCRIPT)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 (
                     "on_queries",
@@ -232,12 +233,12 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                 ("tags", JsonValue::Array(vec![json_str("l3.buffers.specials")])),
                 (
                     "emits",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_CAS_MUTATE)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 ("on_messages", JsonValue::Array(vec![json_str("l1.tools.start")])),
                 (
                     "on_io",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_CAS_MUTATE)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 (
                     "on_queries",
@@ -348,12 +349,12 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                 ("tags", JsonValue::Array(vec![json_str("l3.buffers.specials")])),
                 (
                     "emits",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_CAS_MUTATE)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 ("on_messages", JsonValue::Array(vec![json_str("l1.tools.start")])),
                 (
                     "on_io",
-                    JsonValue::Array(vec![json_str(EFFECT_QUERY), json_str(EFFECT_CAS_MUTATE)]),
+                    JsonValue::Array(vec![json_str(EFFECT_SCIENCE_STORE)]),
                 ),
                 (
                     "on_queries",
@@ -449,7 +450,14 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
                         ]),
                         json_obj([
                             ("kind", json_str("fold")),
-                            ("id", json_str("l3.frontend.transform_projected_item")),
+                            (
+                                "id",
+                                json_str(if supports_batch_projection {
+                                    "l3.frontend.transform_projected_items"
+                                } else {
+                                    "l3.frontend.transform_projected_item"
+                                }),
+                            ),
                         ]),
                     ]),
                 ),
@@ -492,9 +500,9 @@ fn on_science_session_started(payload: &JsonValue) {
 fn submit_science_binding_write(rt: &mut WorkbenchRuntime, corpus_key: &str) {
     if !rt.root_session_id.is_empty()
         && let Ok(op_id) = submit_json(
-            EFFECT_BINDING,
+            EFFECT_SCIENCE_STORE,
             &json_obj([
-                ("action", json_str("write")),
+                ("action", json_str("binding_write")),
                 ("root_session_id", json_str(&rt.root_session_id)),
                 ("corpus_key", json_str(corpus_key)),
                 ("mode", json_str("science")),
@@ -514,12 +522,10 @@ fn submit_science_startup_cas_sync(
     want_panel: bool,
 ) {
     if let Ok(op_id) = submit_json(
-        EFFECT_CAS_SYNC,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
+            ("action", json_str("sync")),
             ("corpus_key", json_str(corpus_key)),
-            ("known_version", json_u64(0)),
-            ("include_manifest", JsonValue::Bool(false)),
-            ("include_blobs", JsonValue::Bool(false)),
             ("include_panel_snapshot", JsonValue::Bool(want_panel)),
         ]),
     ) {
@@ -545,12 +551,18 @@ fn bootstrap_science_coordinator(origin: &str) {
     rt.verifier_drain_timer_op = None;
     rt.parent_transcript_inflight_op = None;
     rt.detail_inflight_by_slot.clear();
+    rt.widget_page_inflight.clear();
 
     let had_explicit_corpus =
         !st.corpus_key.trim().is_empty() && st.corpus_key.trim() != "default";
     let needs_binding_lookup = origin != "forked" && !had_explicit_corpus;
 
-    if let Some(sid) = session_id()
+    let resolved_sid = session_context()
+        .ok()
+        .map(|ctx| ctx.session_id)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(session_id);
+    if let Some(sid) = resolved_sid
         && !sid.trim().is_empty()
     {
         rt.root_session_id = sid.clone();
@@ -563,7 +575,10 @@ fn bootstrap_science_coordinator(origin: &str) {
     st.save();
 
     // Load config.yaml and mirror parent transcript immediately (corpus-key independent).
-    if let Ok(op_id) = submit_json(EFFECT_CONFIG, &json_obj([("action", json_str("load"))])) {
+    if let Ok(op_id) = submit_json(
+        EFFECT_SCIENCE_STORE,
+        &json_obj([("action", json_str("config_load"))]),
+    ) {
         rt.in_flight_ops
             .insert(op_id.to_wire(), json_obj([("kind", json_str("load_config"))]));
     }
@@ -571,18 +586,16 @@ fn bootstrap_science_coordinator(origin: &str) {
 
     // When entering science mode without a saved durable corpus_key (e.g. a migrated
     // legacy session switching from `default` to `science`), check for a pre-existing
-    // binding file on disk before defaulting to `root_session_id` so named corpora
+    // binding on disk/SQLite before defaulting to `root_session_id` so named corpora
     // (e.g. `ai-crypto-feasibility`) are preserved rather than overwritten.
     let mut deferred_sync = false;
     if needs_binding_lookup
         && !rt.root_session_id.is_empty()
         && let Ok(op_id) = submit_json(
-            EFFECT_BINDING,
+            EFFECT_SCIENCE_STORE,
             &json_obj([
-                ("action", json_str("resolve")),
+                ("action", json_str("binding_resolve")),
                 ("root_session_id", json_str(&rt.root_session_id)),
-                ("include_manifest", JsonValue::Bool(false)),
-                ("include_blobs", JsonValue::Bool(false)),
             ]),
         )
     {
@@ -650,12 +663,10 @@ fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
 
     rt.root_session_id = root_sid.clone();
     match submit_json(
-        EFFECT_BINDING,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
-            ("action", json_str("resolve")),
+            ("action", json_str("binding_resolve")),
             ("root_session_id", json_str(&root_sid)),
-            ("include_manifest", JsonValue::Bool(false)),
-            ("include_blobs", JsonValue::Bool(false)),
         ]),
     ) {
         Ok(op_id) => {
@@ -746,17 +757,12 @@ fn on_reader_session_started() {
 
     rt.reader_hydrating = true;
     match submit_json(
-        EFFECT_QUERY,
+        EFFECT_SCIENCE_STORE,
         &json_obj([
             ("action", json_str("get_source_for_reader")),
             ("corpus_key", json_str(ckey)),
-            (
-                "args",
-                json_obj([
-                    ("source_id", json_str(source_id)),
-                    ("allow_abstract_only", JsonValue::Bool(allow_abs)),
-                ]),
-            ),
+            ("source_id", json_str(source_id)),
+            ("allow_abstract_only", JsonValue::Bool(allow_abs)),
         ]),
     ) {
         Ok(op_id) => {
@@ -810,35 +816,8 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
             }
             CONTROL_CONTINUE
         }
-        // 1: science.corpus.cas_sync
+        // 1: science.store
         1 => {
-            if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-                return CONTROL_CONTINUE;
-            }
-            rt.in_flight_ops.remove(&op_wire);
-            if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
-                let mut st = WorkbenchState::load();
-                if let Some(summary) = res.get("summary") {
-                    citations::sync_summary_and_reproject(&mut st, summary);
-                }
-                if let Some(panel_snapshot) = res.get("panel_snapshot")
-                    && panel_snapshot.as_object().is_some()
-                {
-                    panels::publish_panel_snapshot_result(
-                        panel_snapshot,
-                        &mut st,
-                        &rt.last_selected_by_slot,
-                        true,
-                        false,
-                        false,
-                    );
-                }
-            }
-            rt.save();
-            CONTROL_CONTINUE
-        }
-        // 2: science.corpus.cas_mutate
-        2 => {
             if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
                 return CONTROL_CONTINUE;
             }
@@ -850,14 +829,64 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 .unwrap_or("")
                 .to_string();
             match kind.as_str() {
-                "tool_cas_mutate" => {
+                "startup_cas_sync" => {
+                    rt.in_flight_ops.remove(&op_wire);
+                    if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                        let mut st = WorkbenchState::load();
+                        if let Some(summary) = res.get("summary") {
+                            citations::sync_summary_and_reproject(&mut st, summary);
+                        }
+                        if let Some(panel_snapshot) = res.get("panel_snapshot")
+                            && panel_snapshot.as_object().is_some()
+                        {
+                            panels::publish_panel_snapshot_result(
+                                panel_snapshot,
+                                &mut st,
+                                &mut rt,
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                    rt.save();
+                }
+                "load_config" | "save_config" => {
+                    let _ = settings::handle_config_io(&op_wire, frame, &mut rt);
+                }
+                "parent_transcript_write" => {
+                    let _ = transcript::handle_transcript_write_io(&op_wire, frame, &mut rt);
+                }
+                "verify_pool_acquire"
+                | "verify_pool_release"
+                | "verify_pool_claim"
+                | "verify_pool_reconcile"
+                | "verifier_pool_set_limit" => {
+                    let _ = workers::handle_verifier_pool_io(&op_wire, frame, &mut rt);
+                }
+                "tool_cas_mutate" | "tool_query" | "tool_list_artifacts" => {
                     let _ = tools::handle_tool_io_complete(&op_wire, frame, &mut rt);
                 }
-                "scan_save_fields" => {
-                    let _ = scanner::handle_scan_save_fields_io(&op_wire, frame, &mut rt);
+                "scan_plan" => {
+                    let _ = scanner::handle_scan_plan_io(&op_wire, frame, &mut rt);
+                }
+                "scan_fetch_batch" => {
+                    let _ = scanner::handle_scan_fetch_batch_io(&op_wire, frame, &mut rt);
+                }
+                "scan_record_result" => {
+                    let _ = scanner::handle_scan_record_result_io(&op_wire, frame, &mut rt);
+                }
+                "scan_finalize" => {
+                    let _ = scanner::handle_scan_finalize_io(&op_wire, frame, &mut rt);
+                }
+                "verify_fetch_source" => {
+                    let _ = workers::handle_verify_fetch_source_io(&op_wire, frame, &mut rt);
                 }
                 "verify_ingest_cas" => {
                     let _ = workers::handle_verify_ingest_cas_io(&op_wire, frame, &mut rt);
+                }
+                "ask_prepare" | "interactive_reader_prepare" => {
+                    let _ = workers::handle_ask_prepare_io(&op_wire, frame, &mut rt);
                 }
                 "panel_mutation" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
@@ -884,7 +913,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             panels::publish_panel_snapshot_result(
                                 panel_snapshot,
                                 &mut st,
-                                &rt.last_selected_by_slot,
+                                &mut rt,
                                 false,
                                 false,
                                 false,
@@ -934,7 +963,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             panels::publish_panel_snapshot_result(
                                 panel_snapshot,
                                 &mut st,
-                                &rt.last_selected_by_slot,
+                                &mut rt,
                                 false,
                                 false,
                                 false,
@@ -979,44 +1008,6 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                     }
                     rt.save();
                 }
-                _ => {
-                    rt.in_flight_ops.remove(&op_wire);
-                    rt.save();
-                }
-            }
-            CONTROL_CONTINUE
-        }
-        // 3: science.corpus.query
-        3 => {
-            if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-                return CONTROL_CONTINUE;
-            }
-            let kind = rt
-                .in_flight_ops
-                .get(&op_wire)
-                .and_then(|m| m.get("kind"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            match kind.as_str() {
-                "tool_query" => {
-                    let _ = tools::handle_tool_io_complete(&op_wire, frame, &mut rt);
-                }
-                "scan_plan" => {
-                    let _ = scanner::handle_scan_plan_io(&op_wire, frame, &mut rt);
-                }
-                "scan_validate" => {
-                    let _ = scanner::handle_scan_validate_io(&op_wire, frame, &mut rt);
-                }
-                "scan_format" => {
-                    let _ = scanner::handle_scan_format_io(&op_wire, frame, &mut rt);
-                }
-                "verify_fetch_source" => {
-                    let _ = workers::handle_verify_fetch_source_io(&op_wire, frame, &mut rt);
-                }
-                "ask_prepare" | "interactive_reader_prepare" => {
-                    let _ = workers::handle_ask_prepare_io(&op_wire, frame, &mut rt);
-                }
                 "render_panels" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
                     let reopen = meta.get("reopen").and_then(JsonValue::as_bool).unwrap_or(false);
@@ -1029,11 +1020,15 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                         .and_then(JsonValue::as_bool)
                         .unwrap_or(true);
                     if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                        let snap_raw = res
+                            .get("panel_snapshot")
+                            .filter(|v| v.as_object().is_some())
+                            .unwrap_or(res);
                         let mut st = WorkbenchState::load();
                         panels::publish_panel_snapshot_result(
-                            res,
+                            snap_raw,
                             &mut st,
-                            &rt.last_selected_by_slot,
+                            &mut rt,
                             reopen,
                             focus_sources,
                             focus_catalog,
@@ -1047,7 +1042,7 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                                 let nav_tab = nav.get("tab_id").and_then(JsonValue::as_str);
                                 let raw_item = nav.get("item_id").and_then(JsonValue::as_str);
                                 let resolved_item =
-                                    panels::resolve_pending_nav_item(res, nav_panel, raw_item);
+                                    panels::resolve_pending_nav_item(snap_raw, nav_panel, raw_item);
                                 panels::emit_panel_navigate(
                                     nav_panel,
                                     nav_tab,
@@ -1056,6 +1051,11 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             }
                         }
                     }
+                    rt.save();
+                }
+                "panel_page" => {
+                    let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
+                    panels::handle_panel_page_io(&op_wire, &meta, frame, &mut rt);
                     rt.save();
                 }
                 "panel_detail_patch" => {
@@ -1097,9 +1097,15 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 "panel_export_bib" | "cmd_export_bib" => {
                     let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
                     let panel_id = meta.get("panel_id").and_then(JsonValue::as_str).unwrap_or("");
-                    let path = meta.get("export_path").and_then(JsonValue::as_str).unwrap_or("sources.bib");
+                    let path = meta
+                        .get("export_path")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("sources.bib");
                     let outcome = frame.get("outcome");
-                    let ok = outcome.and_then(|o| o.get("status")).and_then(JsonValue::as_str) == Some("completed");
+                    let ok = outcome
+                        .and_then(|o| o.get("status"))
+                        .and_then(JsonValue::as_str)
+                        == Some("completed");
                     let msg = if ok {
                         let cnt = outcome
                             .and_then(|o| o.get("res"))
@@ -1108,7 +1114,10 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             .unwrap_or(0);
                         format!("Exported {cnt} BibTeX source(s) to {path}")
                     } else {
-                        let err = outcome.and_then(|o| o.get("error")).and_then(JsonValue::as_str).unwrap_or("export failed");
+                        let err = outcome
+                            .and_then(|o| o.get("error"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("export failed");
                         format!("Failed to export BibTeX to {path}: {err}")
                     };
                     if !panel_id.is_empty() {
@@ -1125,6 +1134,11 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                 "cmd_corpus_inspector" => {
                     rt.in_flight_ops.remove(&op_wire);
                     if let Some(res) = frame.get("outcome").and_then(|o| o.get("res")) {
+                        let body = res
+                            .get("markdown")
+                            .or_else(|| res.get("body"))
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("");
                         let doc = json_obj([
                             (
                                 "title",
@@ -1136,17 +1150,113 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             ),
                             (
                                 "subtitle",
-                                json_str(res.get("subtitle").and_then(JsonValue::as_str).unwrap_or("")),
+                                json_str(
+                                    res.get("subtitle")
+                                        .and_then(JsonValue::as_str)
+                                        .unwrap_or(""),
+                                ),
                             ),
-                            (
-                                "body",
-                                json_str(res.get("body").and_then(JsonValue::as_str).unwrap_or("")),
-                            ),
+                            ("body", json_str(body)),
                             ("format", json_str("markdown")),
                         ]);
                         let _ = emit_json("l3.frontend.set_inspector", &doc);
                     }
                     rt.save();
+                }
+                "science_startup_resolve_binding" => {
+                    let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
+                    let want_panel = meta
+                        .get("want_panel")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(true);
+                    let reconcile_workers = meta
+                        .get("reconcile_workers")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let mut st = WorkbenchState::load();
+                    let res = frame.get("outcome").and_then(|o| o.get("res"));
+                    let bound_ckey = res
+                        .filter(|r| r.get("bound").and_then(JsonValue::as_bool).unwrap_or(false))
+                        .and_then(|r| r.get("corpus_key").and_then(JsonValue::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    if let Some(ck) = bound_ckey {
+                        st.corpus_key = ck.to_string();
+                        if let Some(r) = res {
+                            if !rt.config_loaded
+                                && let Some(cfg) = r.get("config")
+                            {
+                                rt.config = ScienceConfig::from_json(cfg);
+                                rt.config_loaded = true;
+                            }
+                            if rt.config_path.is_empty()
+                                && let Some(p) = r.get("config_path").and_then(JsonValue::as_str)
+                            {
+                                rt.config_path = p.to_string();
+                            }
+                            if let Some(summary) = r.get("summary") {
+                                citations::sync_summary_and_reproject(&mut st, summary);
+                            }
+                        }
+                        st.save();
+                    } else {
+                        let fallback_ckey = st.effective_corpus_key();
+                        submit_science_binding_write(&mut rt, &fallback_ckey);
+                    }
+
+                    let resolved_ckey = st.effective_corpus_key();
+                    submit_science_startup_cas_sync(&mut rt, &resolved_ckey, want_panel);
+                    if reconcile_workers {
+                        workers::reconcile_workers_on_restore(&mut rt);
+                    }
+                    rt.save();
+                }
+                "bridge_resolve_binding" => {
+                    let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
+                    rt.rlm_binding_checked = true;
+                    let res = frame.get("outcome").and_then(|o| o.get("res"));
+                    if res
+                        .and_then(|r| r.get("bound"))
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let r = res.unwrap();
+                        rt.rlm_science_bound = true;
+                        if let Some(rs) = r.get("root_session_id").and_then(JsonValue::as_str)
+                            && !rs.is_empty()
+                        {
+                            rt.root_session_id = rs.to_string();
+                        }
+                        if let Some(cfg) = r.get("config") {
+                            rt.config = ScienceConfig::from_json(cfg);
+                            rt.config_loaded = true;
+                        }
+                        if let Some(p) = r.get("config_path").and_then(JsonValue::as_str) {
+                            rt.config_path = p.to_string();
+                        }
+                        let mut st = WorkbenchState::load();
+                        if let Some(ck) = r.get("corpus_key").and_then(JsonValue::as_str)
+                            && !ck.trim().is_empty()
+                        {
+                            st.corpus_key = ck.trim().to_string();
+                        }
+                        if let Some(summary) = r.get("summary") {
+                            st.apply_summary(summary);
+                        }
+                        st.save();
+                        if meta
+                            .get("restored")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false)
+                        {
+                            workers::reconcile_workers_on_restore(&mut rt);
+                        }
+                    } else {
+                        rt.rlm_science_bound = false;
+                    }
+                    rt.save();
+                    let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
                 }
                 _ => {
                     rt.in_flight_ops.remove(&op_wire);
@@ -1155,152 +1265,36 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
             }
             CONTROL_CONTINUE
         }
-        // 4: science.corpus.db_search
-        4 => {
+        // 2: science.search
+        2 => {
             let _ = tools::handle_tool_io_complete(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
-        // 5: science.corpus.verifier_pool
-        5 => {
-            let _ = workers::handle_verifier_pool_io(&op_wire, frame, &mut rt);
-            CONTROL_CONTINUE
-        }
-        // 6: science.corpus.binding
-        6 => {
-            if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-                return CONTROL_CONTINUE;
-            }
-            let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
-            let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
-            if kind == "science_startup_resolve_binding" {
-                let want_panel = meta
-                    .get("want_panel")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(true);
-                let reconcile_workers = meta
-                    .get("reconcile_workers")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false);
-                let mut st = WorkbenchState::load();
-                let res = frame.get("outcome").and_then(|o| o.get("res"));
-                let bound_ckey = res
-                    .filter(|r| r.get("bound").and_then(JsonValue::as_bool).unwrap_or(false))
-                    .and_then(|r| r.get("corpus_key").and_then(JsonValue::as_str))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-
-                if let Some(ck) = bound_ckey {
-                    st.corpus_key = ck.to_string();
-                    if let Some(r) = res {
-                        if !rt.config_loaded
-                            && let Some(cfg) = r.get("config")
-                        {
-                            rt.config = ScienceConfig::from_json(cfg);
-                            rt.config_loaded = true;
-                        }
-                        if rt.config_path.is_empty()
-                            && let Some(p) = r.get("config_path").and_then(JsonValue::as_str)
-                        {
-                            rt.config_path = p.to_string();
-                        }
-                        if let Some(summary) = r.get("summary") {
-                            citations::sync_summary_and_reproject(&mut st, summary);
-                        }
-                    }
-                    st.save();
-                } else {
-                    let fallback_ckey = st.effective_corpus_key();
-                    submit_science_binding_write(&mut rt, &fallback_ckey);
-                }
-
-                let resolved_ckey = st.effective_corpus_key();
-                submit_science_startup_cas_sync(&mut rt, &resolved_ckey, want_panel);
-                if reconcile_workers {
-                    workers::reconcile_workers_on_restore(&mut rt);
-                }
-                rt.save();
-            } else if kind == "bridge_resolve_binding" {
-                rt.rlm_binding_checked = true;
-                let res = frame.get("outcome").and_then(|o| o.get("res"));
-                if res
-                    .and_then(|r| r.get("bound"))
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false)
-                {
-                    let r = res.unwrap();
-                    rt.rlm_science_bound = true;
-                    if let Some(rs) = r.get("root_session_id").and_then(JsonValue::as_str)
-                        && !rs.is_empty()
-                    {
-                        rt.root_session_id = rs.to_string();
-                    }
-                    if let Some(cfg) = r.get("config") {
-                        rt.config = ScienceConfig::from_json(cfg);
-                        rt.config_loaded = true;
-                    }
-                    if let Some(p) = r.get("config_path").and_then(JsonValue::as_str) {
-                        rt.config_path = p.to_string();
-                    }
-                    let mut st = WorkbenchState::load();
-                    if let Some(ck) = r.get("corpus_key").and_then(JsonValue::as_str)
-                        && !ck.trim().is_empty()
-                    {
-                        st.corpus_key = ck.trim().to_string();
-                    }
-                    if let Some(summary) = r.get("summary") {
-                        st.apply_summary(summary);
-                    }
-                    st.save();
-                    if meta
-                        .get("restored")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false)
-                    {
-                        workers::reconcile_workers_on_restore(&mut rt);
-                    }
-                } else {
-                    rt.rlm_science_bound = false;
-                }
-                rt.save();
-                let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
-            } else {
+        // 3: science.fs
+        3 => {
+            if !tools::handle_tool_io_complete(&op_wire, frame, &mut rt) {
+                rt.in_flight_ops.remove(&op_wire);
                 rt.save();
             }
             CONTROL_CONTINUE
         }
-        // 7: science.corpus.transcript
-        7 => {
-            let _ = transcript::handle_transcript_write_io(&op_wire, frame, &mut rt);
-            CONTROL_CONTINUE
-        }
-        // 8: science.corpus.config
-        8 => {
-            let _ = settings::handle_config_io(&op_wire, frame, &mut rt);
-            CONTROL_CONTINUE
-        }
-        // 9: science.corpus.clip_span
-        9 => {
-            rt.in_flight_ops.remove(&op_wire);
-            rt.save();
-            CONTROL_CONTINUE
-        }
-        // 10: ms.session.run
-        10 => {
+        // 4: ms.session.run
+        4 => {
             let _ = workers::handle_session_run_io(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
-        // 11: ms.session.spawn
-        11 => {
+        // 5: ms.session.spawn
+        5 => {
             let _ = workers::handle_session_spawn_io(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
-        // 14: ms.session.watch
-        14 => {
+        // 8: ms.session.watch
+        8 => {
             let _ = workers::handle_reconcile_watch_io(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
-        // 15: ms.session.inspect
-        15 => {
+        // 9: ms.session.inspect
+        9 => {
             let _ = workers::handle_reconcile_inspect_io(&op_wire, frame, &mut rt);
             CONTROL_CONTINUE
         }
@@ -1311,39 +1305,42 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
 fn dispatch_reader_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> i32 {
     let op_wire = op_id.to_wire();
     let mut rt = WorkbenchRuntime::load();
-    match eff_idx {
-        // 0: science.corpus.query -> reader_hydrate_source
-        0 => {
-            if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
-                return CONTROL_CONTINUE;
-            }
-            rt.in_flight_ops.remove(&op_wire);
-            rt.reader_hydrating = false;
-            rt.reader_hydrated = true;
-            if let Some(res) = frame.get("outcome").and_then(|o| o.get("res"))
-                && !res.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false)
-            {
-                let text = res.get("text").and_then(JsonValue::as_str).unwrap_or("");
-                let buffer_kind = res
-                    .get("buffer_kind")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("fulltext");
-                let src = res.get("source").cloned().unwrap_or(JsonValue::Null);
-                rt.reader_hydrated_header =
-                    workers::build_reader_header(&src, buffer_kind, text.len());
-                rt.reader_hydrated_source_text = text.to_string();
-            }
-            rt.save();
-            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
-            CONTROL_CONTINUE
-        }
-        // 1: science.corpus.transcript -> parent_transcript refresh
-        1 => {
-            let _ = tools::handle_buffer_guard_io(&op_wire, frame, &mut rt);
-            CONTROL_CONTINUE
-        }
-        _ => CONTROL_CONTINUE,
+    if eff_idx != 0 {
+        return CONTROL_CONTINUE;
     }
+    let kind = rt
+        .in_flight_ops
+        .get(&op_wire)
+        .and_then(|m| m.get("kind"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    if kind == "reader_hydrate_source" {
+        if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
+            return CONTROL_CONTINUE;
+        }
+        rt.in_flight_ops.remove(&op_wire);
+        rt.reader_hydrating = false;
+        rt.reader_hydrated = true;
+        if let Some(res) = frame.get("outcome").and_then(|o| o.get("res"))
+            && !res.get("is_error").and_then(JsonValue::as_bool).unwrap_or(false)
+        {
+            let text = res.get("text").and_then(JsonValue::as_str).unwrap_or("");
+            let buffer_kind = res
+                .get("buffer_kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("fulltext");
+            let src = res.get("source").cloned().unwrap_or(JsonValue::Null);
+            rt.reader_hydrated_header =
+                workers::build_reader_header(&src, buffer_kind, text.len());
+            rt.reader_hydrated_source_text = text.to_string();
+        }
+        rt.save();
+        let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+    } else {
+        let _ = tools::handle_buffer_guard_io(&op_wire, frame, &mut rt);
+    }
+    CONTROL_CONTINUE
 }
 
 fn query_active_tool_calls(rt: &WorkbenchRuntime) -> JsonValue {
@@ -1420,11 +1417,15 @@ pub extern "C" fn azo_abi_version() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn azo_register(input_len: i32) -> i32 {
     let raw = read_input(input_len);
-    let mode = parse_json(&raw)
-        .ok()
-        .and_then(|v| v.get("mode").and_then(JsonValue::as_str).map(String::from))
+    let reg_input = parse_json(&raw).unwrap_or(JsonValue::Null);
+    let mode = reg_input
+        .get("mode")
+        .and_then(JsonValue::as_str)
+        .map(String::from)
         .unwrap_or_else(|| String::from(MODE_SCIENCE));
-    let reg = build_registration_for_mode(&mode);
+    let batch_proj =
+        register_input_has_capability(&reg_input, HOST_CAP_TRANSFORM_PROJECTED_ITEMS_BATCH);
+    let reg = build_registration_for_mode_with_caps(&mode, batch_proj);
     let rc = write_output_json(&reg);
     if rc < 0 { rc } else { 0 }
 }
@@ -1798,8 +1799,22 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
                     let src_set = id_set(&st.source_ids);
                     let span_set = id_set(&st.span_ids);
                     let note_set = id_set(&st.note_ids);
-                    let out =
-                        citations::transform_projected_item(&input, &src_set, &span_set, &note_set);
+                    let bounds = citations::CitationBounds::from_state(&st);
+                    let out = if input.get("acc").and_then(JsonValue::as_array).is_some()
+                        || input
+                            .get("input")
+                            .and_then(|i| i.get("items"))
+                            .and_then(JsonValue::as_array)
+                            .is_some()
+                    {
+                        citations::transform_projected_items_batch_bounded(
+                            &input, &src_set, &span_set, &note_set, bounds,
+                        )
+                    } else {
+                        citations::transform_projected_item_bounded(
+                            &input, &src_set, &span_set, &note_set, bounds,
+                        )
+                    };
                     write_output_json(&out);
                     CONTROL_CONTINUE
                 }
@@ -1844,8 +1859,27 @@ mod tests {
         );
         assert_eq!(
             reg_sci.get("custom_effects").unwrap().as_array().unwrap().len(),
-            9
+            3
         );
+        // Capability-gated batch projection registration
+        let reg_batch = build_registration_for_mode_with_caps(MODE_SCIENCE, true);
+        let batch_qids: Vec<&str> = reg_batch
+            .get("features")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get("components")
+            .unwrap()
+            .as_array()
+            .unwrap()[1]
+            .get("on_queries")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|q| q.get("id").and_then(JsonValue::as_str))
+            .collect();
+        assert!(batch_qids.contains(&"l3.frontend.transform_projected_items"));
 
         // 2. science-verifier
         let reg_ver = build_registration_for_mode(MODE_VERIFIER);
@@ -1969,18 +2003,48 @@ mod tests {
             citations::transform_projected_item(&env_sys, &srcs, &spans, &notes).as_str(),
             Some("[src_01]")
         );
+
+        // Large corpus (>2,000 sources): range-fallback bounds keep O(1) auto-linking accurate
+        let mut big_st = WorkbenchState::default();
+        big_st.id_lists_complete = false;
+        big_st.max_source_num = 5000;
+        big_st.max_span_num = 1200;
+        big_st.max_note_num = 300;
+        let bounds = citations::CitationBounds::from_state(&big_st);
+        let env_big = json_obj([
+            (
+                "input",
+                json_obj([
+                    ("role", json_str("assistant")),
+                    ("body", json_str("Valid [src_2500] and [span_1200], out-of-range [src_9999].")),
+                ]),
+            ),
+            ("acc", json_str("Valid [src_2500] and [span_1200], out-of-range [src_9999].")),
+        ]);
+        let empty_set = BTreeSet::new();
+        let linked = citations::transform_projected_item_bounded(
+            &env_big,
+            &empty_set,
+            &empty_set,
+            &empty_set,
+            bounds,
+        );
+        let linked_str = linked.as_str().unwrap();
+        assert!(linked_str.contains("[src_2500](azo://panel/science.sources/tab/sources/item/src_2500)"));
+        assert!(linked_str.contains("[span_1200](azo://panel/science.sources/tab/claims/item/span_1200)"));
+        assert!(linked_str.contains("out-of-range [src_9999]."));
     }
 
     #[test]
-    fn settings_specs_validation_and_ui_meta_cover_all_11_keys() {
+    fn settings_specs_validation_and_ui_meta_cover_all_12_keys() {
         let specs = settings::build_config_specs();
         let spec_arr = specs.as_array().unwrap();
-        assert_eq!(spec_arr.len(), 11);
+        assert_eq!(spec_arr.len(), 12);
 
         let cfg = ScienceConfig::default();
         let ui = settings::build_setting_ui_meta(&cfg, &[String::new(), String::from("fast-model")]);
         let ui_arr = ui.as_array().unwrap();
-        assert_eq!(ui_arr.len(), 11);
+        assert_eq!(ui_arr.len(), 12);
 
         let spec_keys: BTreeSet<&str> = spec_arr
             .iter()
@@ -2025,11 +2089,11 @@ mod tests {
 
     #[test]
     fn tool_catalog_gating_and_rlm_bridge_isolation() {
-        // 1. Science mode: all 18 tools with valid JSON schemas
+        // 1. Science mode: all 20 tools with valid JSON schemas
         let rt_sci = WorkbenchRuntime::default();
         let sci_tools = tools::build_tools_catalog(&rt_sci);
         let arr = sci_tools.as_array().unwrap();
-        assert_eq!(arr.len(), 18);
+        assert_eq!(arr.len(), 20);
         let names: BTreeSet<&str> = arr
             .iter()
             .map(|t| {
@@ -2066,10 +2130,10 @@ mod tests {
         assert_eq!(tools::tool_access_for_name("register_source", &rt_ro), None);
         assert_eq!(prompts::build_prompt_blocks(MODE_SUBAGENT_READONLY, &rt_ro).as_array().unwrap().len(), 1);
 
-        // 4. Bound RW subagent: all 18 tools
+        // 4. Bound RW subagent: all 20 tools
         let mut rt_rw = rt_ro.clone();
         rt_rw.rlm_readonly = false;
-        assert_eq!(tools::build_tools_catalog(&rt_rw).as_array().unwrap().len(), 18);
+        assert_eq!(tools::build_tools_catalog(&rt_rw).as_array().unwrap().len(), 20);
         assert_eq!(tools::tool_access_for_name("scan_abstracts", &rt_rw), Some("exclusive"));
         assert_eq!(tools::tool_access_for_name("verify_source", &rt_rw), Some("exclusive"));
     }
@@ -2255,7 +2319,7 @@ mod tests {
         let arr = cmds.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0].get("name").unwrap().as_str(), Some("sources"));
-        assert_eq!(arr[0].get("choices").unwrap().as_array().unwrap().len(), 6);
+        assert_eq!(arr[0].get("choices").unwrap().as_array().unwrap().len(), 9);
 
         let mut st = WorkbenchState::default();
         st.source_ids = vec![String::from("src_01")];
@@ -2269,13 +2333,8 @@ mod tests {
             .iter()
             .map(|s| s.get("id").unwrap().as_str().unwrap())
             .collect();
-        assert!(ids.contains(&"science_sources"));
-        assert!(ids.contains(&"science_spans"));
-        assert!(ids.contains(&"science_notes"));
-        assert!(ids.contains(&"ref_src_01_fulltext"));
-        assert!(ids.contains(&"ref_src_01_abstract"));
-        assert!(ids.contains(&"scispan_span_01"));
-        assert!(ids.contains(&"scinote_note_01"));
+        // O(1) index buffers only; per-source/span/note buffers resolve lazily on demand!
+        assert_eq!(ids, vec!["science_sources", "science_spans", "science_notes"]);
 
         let reader_specials = tools::collect_special_buffers(MODE_READER, &st, &rt);
         assert_eq!(

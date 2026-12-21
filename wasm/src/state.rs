@@ -14,27 +14,15 @@ pub const SLICE_STATE: &str = "science_workbench.state";
 pub const SLICE_JOBS: &str = "science_workbench.jobs";
 pub const SLICE_RUNTIME: &str = "science_workbench.runtime";
 
-// --- Custom IPC Driver Effect IDs (9 total) ---
-pub const EFFECT_CAS_SYNC: &str = "science.corpus.cas_sync";
-pub const EFFECT_CAS_MUTATE: &str = "science.corpus.cas_mutate";
-pub const EFFECT_QUERY: &str = "science.corpus.query";
-pub const EFFECT_DB_SEARCH: &str = "science.corpus.db_search";
-pub const EFFECT_VERIFIER_POOL: &str = "science.corpus.verifier_pool";
-pub const EFFECT_BINDING: &str = "science.corpus.binding";
-pub const EFFECT_TRANSCRIPT: &str = "science.corpus.transcript";
-pub const EFFECT_CONFIG: &str = "science.corpus.config";
-pub const EFFECT_CLIP_SPAN: &str = "science.corpus.clip_span";
+// --- Custom Native Rust IPC Driver Effect IDs (3 cohesive effects) ---
+pub const EFFECT_SCIENCE_STORE: &str = science_core::protocol::EFFECT_SCIENCE_STORE;
+pub const EFFECT_SCIENCE_SEARCH: &str = science_core::protocol::EFFECT_SCIENCE_SEARCH;
+pub const EFFECT_SCIENCE_FS: &str = science_core::protocol::EFFECT_SCIENCE_FS;
 
 pub const ALL_CUSTOM_EFFECTS: &[&str] = &[
-    EFFECT_CAS_SYNC,
-    EFFECT_CAS_MUTATE,
-    EFFECT_QUERY,
-    EFFECT_DB_SEARCH,
-    EFFECT_VERIFIER_POOL,
-    EFFECT_BINDING,
-    EFFECT_TRANSCRIPT,
-    EFFECT_CONFIG,
-    EFFECT_CLIP_SPAN,
+    EFFECT_SCIENCE_STORE,
+    EFFECT_SCIENCE_SEARCH,
+    EFFECT_SCIENCE_FS,
 ];
 
 // --- Modes & Panels ---
@@ -53,7 +41,7 @@ pub const PARAM_READER_SOURCE: &str = "science.reader_source";
 pub const DIRECT_LAUNCH_INLINE_BYTES: usize = 600_000;
 pub const MAX_TERMINAL_JOBS: usize = 25;
 
-// --- Config Struct (mirrors config.yaml) ---
+// --- Config Struct (mirrors science_core::model::ScienceConfig & config.yaml) ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScienceConfig {
@@ -64,30 +52,49 @@ pub struct ScienceConfig {
     pub contact_email: String,
     pub pdf_text_command: String,
     pub ocr_command: String,
+    pub local_tools_guidance: String,
+    pub default_scope: String,
     pub max_batch_questions: i64,
     pub max_span_chars: i64,
     pub max_concurrent_verifiers: i64,
     pub max_concurrent_scanners: i64,
     pub tool_preview_chars: i64,
     pub max_reader_inline_chars: i64,
+    pub blobs_track_binary_artifacts: bool,
+    pub blobs_remote_backend: String,
+    pub blobs_remote_root: String,
+    pub blobs_push_command: String,
+    pub blobs_pull_command: String,
+    pub blobs_compress_text: bool,
+    pub storage_journal_mode: String,
 }
 
 impl Default for ScienceConfig {
     fn default() -> Self {
+        let core = science_core::model::ScienceConfig::default();
         Self {
-            profile_verifier: String::new(),
-            profile_reader: String::new(),
-            profile_interactive_reader: String::new(),
-            profile_scanner: String::new(),
-            contact_email: String::new(),
-            pdf_text_command: String::from("pdftotext -layout"),
-            ocr_command: String::from("marker_single"),
-            max_batch_questions: 12,
-            max_span_chars: 16_000,
-            max_concurrent_verifiers: 4,
-            max_concurrent_scanners: 8,
-            tool_preview_chars: 1_500,
-            max_reader_inline_chars: 1_200_000,
+            profile_verifier: core.profile_verifier,
+            profile_reader: core.profile_reader,
+            profile_interactive_reader: core.profile_interactive_reader,
+            profile_scanner: core.profile_scanner,
+            contact_email: core.contact_email,
+            pdf_text_command: core.pdf_text_command,
+            ocr_command: core.ocr_command,
+            local_tools_guidance: core.local_tools_guidance,
+            default_scope: core.default_scope,
+            max_batch_questions: core.max_batch_questions,
+            max_span_chars: core.max_span_chars,
+            max_concurrent_verifiers: core.max_concurrent_verifiers,
+            max_concurrent_scanners: core.max_concurrent_scanners,
+            tool_preview_chars: core.tool_preview_chars,
+            max_reader_inline_chars: core.max_reader_inline_chars,
+            blobs_track_binary_artifacts: core.blobs.track_binary_artifacts,
+            blobs_remote_backend: core.blobs.remote_backend,
+            blobs_remote_root: core.blobs.remote_root,
+            blobs_push_command: core.blobs.push_command,
+            blobs_pull_command: core.blobs.pull_command,
+            blobs_compress_text: core.blobs.compress_text,
+            storage_journal_mode: core.storage.journal_mode,
         }
     }
 }
@@ -95,54 +102,110 @@ impl Default for ScienceConfig {
 impl ScienceConfig {
     pub fn to_json(&self) -> JsonValue {
         json_obj([
+            ("profile_verifier", json_str(&self.profile_verifier)),
+            ("profile_reader", json_str(&self.profile_reader)),
             (
-                "profiles",
+                "profile_interactive_reader",
+                json_str(&self.profile_interactive_reader),
+            ),
+            ("profile_scanner", json_str(&self.profile_scanner)),
+            ("contact_email", json_str(&self.contact_email)),
+            ("pdf_text_command", json_str(&self.pdf_text_command)),
+            ("ocr_command", json_str(&self.ocr_command)),
+            ("local_tools_guidance", json_str(&self.local_tools_guidance)),
+            ("default_scope", json_str(&self.default_scope)),
+            ("max_batch_questions", json_i64(self.max_batch_questions)),
+            ("max_span_chars", json_i64(self.max_span_chars)),
+            (
+                "max_concurrent_verifiers",
+                json_i64(self.max_concurrent_verifiers),
+            ),
+            (
+                "max_concurrent_scanners",
+                json_i64(self.max_concurrent_scanners),
+            ),
+            ("tool_preview_chars", json_i64(self.tool_preview_chars)),
+            (
+                "max_reader_inline_chars",
+                json_i64(self.max_reader_inline_chars),
+            ),
+            (
+                "blobs",
                 json_obj([
-                    ("verifier", json_str(&self.profile_verifier)),
-                    ("reader", json_str(&self.profile_reader)),
                     (
-                        "interactive_reader",
-                        json_str(&self.profile_interactive_reader),
+                        "track_binary_artifacts",
+                        JsonValue::Bool(self.blobs_track_binary_artifacts),
                     ),
-                    ("scanner", json_str(&self.profile_scanner)),
+                    ("remote_backend", json_str(&self.blobs_remote_backend)),
+                    ("remote_root", json_str(&self.blobs_remote_root)),
+                    ("push_command", json_str(&self.blobs_push_command)),
+                    ("pull_command", json_str(&self.blobs_pull_command)),
+                    (
+                        "compress_text",
+                        JsonValue::Bool(self.blobs_compress_text),
+                    ),
                 ]),
             ),
             (
-                "databases",
-                json_obj([("contact_email", json_str(&self.contact_email))]),
-            ),
-            (
-                "local_tools",
-                json_obj([
-                    ("pdf_text_command", json_str(&self.pdf_text_command)),
-                    ("ocr_command", json_str(&self.ocr_command)),
-                ]),
-            ),
-            (
-                "limits",
-                json_obj([
-                    ("max_batch_questions", json_i64(self.max_batch_questions)),
-                    ("max_span_chars", json_i64(self.max_span_chars)),
-                    (
-                        "max_concurrent_verifiers",
-                        json_i64(self.max_concurrent_verifiers),
-                    ),
-                    (
-                        "max_concurrent_scanners",
-                        json_i64(self.max_concurrent_scanners),
-                    ),
-                    ("tool_preview_chars", json_i64(self.tool_preview_chars)),
-                    (
-                        "max_reader_inline_chars",
-                        json_i64(self.max_reader_inline_chars),
-                    ),
-                ]),
+                "storage",
+                json_obj([("journal_mode", json_str(&self.storage_journal_mode))]),
             ),
         ])
     }
 
     pub fn from_json(v: &JsonValue) -> Self {
         let mut cfg = Self::default();
+        // Flat fields (`science_core::model::ScienceConfig` wire shape)
+        if let Some(s) = v.get("profile_verifier").and_then(JsonValue::as_str) {
+            cfg.profile_verifier = s.trim().to_string();
+        }
+        if let Some(s) = v.get("profile_reader").and_then(JsonValue::as_str) {
+            cfg.profile_reader = s.trim().to_string();
+        }
+        if let Some(s) = v.get("profile_interactive_reader").and_then(JsonValue::as_str) {
+            cfg.profile_interactive_reader = s.trim().to_string();
+        }
+        if let Some(s) = v.get("profile_scanner").and_then(JsonValue::as_str) {
+            cfg.profile_scanner = s.trim().to_string();
+        }
+        if let Some(s) = v.get("contact_email").and_then(JsonValue::as_str) {
+            cfg.contact_email = s.trim().to_string();
+        }
+        if let Some(s) = v.get("pdf_text_command").and_then(JsonValue::as_str) {
+            cfg.pdf_text_command = s.trim().to_string();
+        }
+        if let Some(s) = v.get("ocr_command").and_then(JsonValue::as_str) {
+            cfg.ocr_command = s.trim().to_string();
+        }
+        if let Some(s) = v.get("local_tools_guidance").and_then(JsonValue::as_str) {
+            cfg.local_tools_guidance = s.trim().to_string();
+        }
+        if let Some(s) = v.get("default_scope").and_then(JsonValue::as_str) {
+            cfg.default_scope = s.trim().to_string();
+        }
+        if let Some(n) = v.get("max_batch_questions").and_then(JsonValue::as_i64) {
+            cfg.max_batch_questions = n.clamp(1, 64);
+        }
+        if let Some(n) = v.get("max_span_chars").and_then(JsonValue::as_i64) {
+            cfg.max_span_chars = n.clamp(256, 100_000);
+        }
+        if let Some(n) = v.get("max_concurrent_verifiers").and_then(JsonValue::as_i64) {
+            cfg.max_concurrent_verifiers = n.clamp(0, 64);
+        }
+        if let Some(n) = v.get("max_concurrent_scanners").and_then(JsonValue::as_i64) {
+            cfg.max_concurrent_scanners = n.clamp(1, 64);
+        }
+        if let Some(n) = v.get("tool_preview_chars").and_then(JsonValue::as_i64)
+            && n > 0
+        {
+            cfg.tool_preview_chars = n;
+        }
+        if let Some(n) = v.get("max_reader_inline_chars").and_then(JsonValue::as_i64)
+            && n > 0
+        {
+            cfg.max_reader_inline_chars = n;
+        }
+        // Nested compatibility (`profiles`, `databases`, `local_tools`, `limits`, `blobs`, `storage`)
         if let Some(p) = v.get("profiles") {
             if let Some(s) = p.get("verifier").and_then(JsonValue::as_str) {
                 cfg.profile_verifier = s.trim().to_string();
@@ -168,6 +231,9 @@ impl ScienceConfig {
             }
             if let Some(s) = lt.get("ocr_command").and_then(JsonValue::as_str) {
                 cfg.ocr_command = s.trim().to_string();
+            }
+            if let Some(s) = lt.get("guidance").and_then(JsonValue::as_str) {
+                cfg.local_tools_guidance = s.trim().to_string();
             }
         }
         if let Some(lim) = v.get("limits") {
@@ -201,6 +267,31 @@ impl ScienceConfig {
             {
                 cfg.max_reader_inline_chars = n;
             }
+        }
+        if let Some(bl) = v.get("blobs") {
+            if let Some(b) = bl.get("track_binary_artifacts").and_then(JsonValue::as_bool) {
+                cfg.blobs_track_binary_artifacts = b;
+            }
+            if let Some(s) = bl.get("remote_backend").and_then(JsonValue::as_str) {
+                cfg.blobs_remote_backend = s.trim().to_string();
+            }
+            if let Some(s) = bl.get("remote_root").and_then(JsonValue::as_str) {
+                cfg.blobs_remote_root = s.trim().to_string();
+            }
+            if let Some(s) = bl.get("push_command").and_then(JsonValue::as_str) {
+                cfg.blobs_push_command = s.trim().to_string();
+            }
+            if let Some(s) = bl.get("pull_command").and_then(JsonValue::as_str) {
+                cfg.blobs_pull_command = s.trim().to_string();
+            }
+            if let Some(b) = bl.get("compress_text").and_then(JsonValue::as_bool) {
+                cfg.blobs_compress_text = b;
+            }
+        }
+        if let Some(st) = v.get("storage")
+            && let Some(s) = st.get("journal_mode").and_then(JsonValue::as_str)
+        {
+            cfg.storage_journal_mode = s.trim().to_string();
         }
         cfg
     }
@@ -328,6 +419,10 @@ pub struct WorkbenchState {
     pub source_ids: Vec<String>,
     pub span_ids: Vec<String>,
     pub note_ids: Vec<String>,
+    pub id_lists_complete: bool,
+    pub max_source_num: u64,
+    pub max_span_num: u64,
+    pub max_note_num: u64,
     pub stats: CorpusStats,
     pub last_reader_by_source: BTreeMap<String, LastReaderRecord>,
 }
@@ -345,6 +440,10 @@ impl Default for WorkbenchState {
             source_ids: Vec::new(),
             span_ids: Vec::new(),
             note_ids: Vec::new(),
+            id_lists_complete: true,
+            max_source_num: 0,
+            max_span_num: 0,
+            max_note_num: 0,
             stats: CorpusStats::default(),
             last_reader_by_source: BTreeMap::new(),
         }
@@ -391,11 +490,35 @@ impl WorkbenchState {
         let new_src = str_vec_from_field(summary, "source_ids");
         let new_span = str_vec_from_field(summary, "span_ids");
         let new_note = str_vec_from_field(summary, "note_ids");
-        let changed =
-            new_src != self.source_ids || new_span != self.span_ids || new_note != self.note_ids;
+        let max_src = summary
+            .get("max_source_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let max_sp = summary
+            .get("max_span_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let max_nt = summary
+            .get("max_note_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        // When corpus exceeds 2,000 sources, driver omits full ID arrays (`source_ids: []`)
+        // and provides `max_*_num` so citation auto-linking stays O(1) without losing links.
+        let complete = !(new_src.is_empty() && (max_src > 0 || self.stats.sources > 0));
+        let changed = new_src != self.source_ids
+            || new_span != self.span_ids
+            || new_note != self.note_ids
+            || complete != self.id_lists_complete
+            || max_src != self.max_source_num
+            || max_sp != self.max_span_num
+            || max_nt != self.max_note_num;
         self.source_ids = new_src;
         self.span_ids = new_span;
         self.note_ids = new_note;
+        self.id_lists_complete = complete;
+        self.max_source_num = max_src;
+        self.max_span_num = max_sp;
+        self.max_note_num = max_nt;
         changed
     }
 
@@ -424,6 +547,10 @@ impl WorkbenchState {
                 "note_ids",
                 JsonValue::Array(self.note_ids.iter().map(json_str).collect()),
             ),
+            ("id_lists_complete", JsonValue::Bool(self.id_lists_complete)),
+            ("max_source_num", json_u64(self.max_source_num)),
+            ("max_span_num", json_u64(self.max_span_num)),
+            ("max_note_num", json_u64(self.max_note_num)),
             ("stats", self.stats.to_json()),
             ("last_reader_by_source", JsonValue::Object(readers)),
         ])
@@ -454,6 +581,22 @@ impl WorkbenchState {
         st.source_ids = str_vec_from_field(v, "source_ids");
         st.span_ids = str_vec_from_field(v, "span_ids");
         st.note_ids = str_vec_from_field(v, "note_ids");
+        st.id_lists_complete = v
+            .get("id_lists_complete")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        st.max_source_num = v
+            .get("max_source_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        st.max_span_num = v
+            .get("max_span_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        st.max_note_num = v
+            .get("max_note_num")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
         if let Some(stats) = v.get("stats") {
             st.stats = CorpusStats::from_json(stats);
         }
@@ -807,6 +950,13 @@ pub struct WorkbenchRuntime {
     /// On-demand UI detail hydration tracking: `slot_id` -> last selected `item_id` / active `op_id`.
     pub last_selected_by_slot: BTreeMap<String, String>,
     pub detail_inflight_by_slot: BTreeMap<String, String>,
+    /// Server-side list paging/filter/sort state keyed by list `widget_id`.
+    pub widget_query: BTreeMap<String, String>,
+    pub widget_sort_col: BTreeMap<String, String>,
+    pub widget_sort_dir: BTreeMap<String, String>,
+    pub widget_loaded_ids: BTreeMap<String, Vec<String>>,
+    pub widget_has_more: BTreeMap<String, bool>,
+    pub widget_page_inflight: BTreeMap<String, String>,
 }
 
 impl WorkbenchRuntime {
@@ -973,6 +1123,36 @@ impl WorkbenchRuntime {
             det_in.insert(k.clone(), json_str(v));
         }
         m.insert("detail_inflight_by_slot".into(), JsonValue::Object(det_in));
+        let mut wq = BTreeMap::new();
+        for (k, v) in &self.widget_query {
+            wq.insert(k.clone(), json_str(v));
+        }
+        m.insert("widget_query".into(), JsonValue::Object(wq));
+        let mut wsc = BTreeMap::new();
+        for (k, v) in &self.widget_sort_col {
+            wsc.insert(k.clone(), json_str(v));
+        }
+        m.insert("widget_sort_col".into(), JsonValue::Object(wsc));
+        let mut wsd = BTreeMap::new();
+        for (k, v) in &self.widget_sort_dir {
+            wsd.insert(k.clone(), json_str(v));
+        }
+        m.insert("widget_sort_dir".into(), JsonValue::Object(wsd));
+        let mut wli = BTreeMap::new();
+        for (k, v) in &self.widget_loaded_ids {
+            wli.insert(k.clone(), JsonValue::Array(v.iter().map(json_str).collect()));
+        }
+        m.insert("widget_loaded_ids".into(), JsonValue::Object(wli));
+        let mut whm = BTreeMap::new();
+        for (k, v) in &self.widget_has_more {
+            whm.insert(k.clone(), JsonValue::Bool(*v));
+        }
+        m.insert("widget_has_more".into(), JsonValue::Object(whm));
+        let mut wpi = BTreeMap::new();
+        for (k, v) in &self.widget_page_inflight {
+            wpi.insert(k.clone(), json_str(v));
+        }
+        m.insert("widget_page_inflight".into(), JsonValue::Object(wpi));
         JsonValue::Object(m)
     }
 
@@ -1081,6 +1261,54 @@ impl WorkbenchRuntime {
                 }
             }
         }
+        if let Some(obj) = v.get("widget_query").and_then(JsonValue::as_object) {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.widget_query.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v.get("widget_sort_col").and_then(JsonValue::as_object) {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.widget_sort_col.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v.get("widget_sort_dir").and_then(JsonValue::as_object) {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.widget_sort_dir.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(obj) = v.get("widget_loaded_ids").and_then(JsonValue::as_object) {
+            for (k, arr) in obj {
+                if let Some(a) = arr.as_array() {
+                    rt.widget_loaded_ids.insert(
+                        k.clone(),
+                        a.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(String::from)
+                            .collect(),
+                    );
+                }
+            }
+        }
+        if let Some(obj) = v.get("widget_has_more").and_then(JsonValue::as_object) {
+            for (k, bv) in obj {
+                if let Some(b) = bv.as_bool() {
+                    rt.widget_has_more.insert(k.clone(), b);
+                }
+            }
+        }
+        if let Some(obj) = v.get("widget_page_inflight").and_then(JsonValue::as_object) {
+            for (k, sv) in obj {
+                if let Some(s) = sv.as_str() {
+                    rt.widget_page_inflight.insert(k.clone(), s.to_string());
+                }
+            }
+        }
         rt
     }
 }
@@ -1126,112 +1354,13 @@ pub fn str_vec_from_field(v: &JsonValue, key: &str) -> Vec<String> {
 }
 
 pub fn validate_corpus_segment(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 120 {
-        return Err(String::from(
-            "corpus_key must be a non-empty identifier (1-120 chars: letters, digits, '.', '_', '-').",
-        ));
-    }
-    if s == "." || s == ".." || s.contains('/') || s.contains('\\') || s.contains("..") {
-        return Err(format!("Invalid corpus_key '{s}': path separators or '..' are not allowed."));
-    }
-    if !s
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(format!(
-            "Invalid corpus_key '{s}': only ASCII letters, digits, '.', '_', '-' are allowed."
-        ));
-    }
-    Ok(s.to_string())
+    science_core::normalize::validate_corpus_segment(raw, "corpus_key")
 }
 
 pub fn id_set(ids: &[String]) -> BTreeSet<String> {
     ids.iter().cloned().collect()
 }
 
-/// Pure-Rust SHA-256 hex digest (zero dependencies).
 pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let hex = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in h {
-        for b in word.to_be_bytes() {
-            out.push(hex[(b >> 4) as usize] as char);
-            out.push(hex[(b & 0xf) as usize] as char);
-        }
-    }
-    out
+    science_core::normalize::sha256_hex(data)
 }

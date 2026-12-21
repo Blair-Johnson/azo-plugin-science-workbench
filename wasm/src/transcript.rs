@@ -12,7 +12,7 @@ use azo_plugin_sdk::{
 };
 
 use crate::state::{
-    EFFECT_TRANSCRIPT, MODE_READER, MODE_VERIFIER, WorkbenchRuntime, sha256_hex,
+    EFFECT_SCIENCE_STORE, MODE_READER, MODE_VERIFIER, WorkbenchRuntime, sha256_hex,
 };
 
 pub const MAX_PARENT_TRANSCRIPT_CHARS: usize = 500_000;
@@ -249,12 +249,13 @@ pub fn submit_parent_transcript_mirror(rt: &mut WorkbenchRuntime) -> bool {
     rt.parent_transcript_seq = rt.parent_transcript_seq.saturating_add(1);
     let seq = rt.parent_transcript_seq;
     let req = json_obj([
-        ("action", json_str("write")),
+        ("action", json_str("transcript_write")),
         ("session_id", json_str(&sid)),
         ("text", json_str(&text)),
+        ("sha256", json_str(&digest)),
         ("seq", json_u64(seq)),
     ]);
-    match submit_json(EFFECT_TRANSCRIPT, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             let op_wire = op_id.to_wire();
             rt.parent_transcript_inflight_op = Some(op_wire.clone());

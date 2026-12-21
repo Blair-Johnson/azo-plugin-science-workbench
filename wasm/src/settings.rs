@@ -9,7 +9,7 @@ use azo_plugin_sdk::{
 };
 
 use crate::state::{
-    EFFECT_CONFIG, EFFECT_VERIFIER_POOL, ScienceConfig, WorkbenchRuntime, WorkbenchState,
+    EFFECT_SCIENCE_STORE, ScienceConfig, WorkbenchRuntime, WorkbenchState,
 };
 
 pub const GROUP_SCIENCE: &str = "Science Workbench";
@@ -25,6 +25,7 @@ pub const KEY_MAX_BATCH_QUESTIONS: &str = "science_workbench.limits.max_batch_qu
 pub const KEY_MAX_SPAN_CHARS: &str = "science_workbench.limits.max_span_chars";
 pub const KEY_MAX_CONCURRENT_VERIFIERS: &str = "science_workbench.limits.max_concurrent_verifiers";
 pub const KEY_MAX_CONCURRENT_SCANNERS: &str = "science_workbench.limits.max_concurrent_scanners";
+pub const KEY_TRACK_BINARY_ARTIFACTS: &str = "science_workbench.blobs.track_binary_artifacts";
 
 pub const ALL_SETTING_KEYS: &[&str] = &[
     KEY_PROFILE_VERIFIER,
@@ -38,7 +39,12 @@ pub const ALL_SETTING_KEYS: &[&str] = &[
     KEY_MAX_SPAN_CHARS,
     KEY_MAX_CONCURRENT_VERIFIERS,
     KEY_MAX_CONCURRENT_SCANNERS,
+    KEY_TRACK_BINARY_ARTIFACTS,
 ];
+
+fn setting_bool(v: bool) -> JsonValue {
+    json_obj([("type", json_str("bool")), ("v", JsonValue::Bool(v))])
+}
 
 fn setting_str(v: &str) -> JsonValue {
     json_obj([("type", json_str("str")), ("v", json_str(v))])
@@ -116,6 +122,11 @@ pub fn build_config_specs() -> JsonValue {
             "Maximum concurrent single-abstract LLM calls executed in parallel by scan_abstracts.",
             setting_int(def.max_concurrent_scanners),
         ),
+        spec_item(
+            KEY_TRACK_BINARY_ARTIFACTS,
+            "Enable content-addressed tracking of binary PDF/figure artifacts in the BlobStore alongside plain-text extracts.",
+            setting_bool(def.blobs_track_binary_artifacts),
+        ),
     ])
 }
 
@@ -163,6 +174,13 @@ pub fn validate_setting_req(req: &JsonValue) -> Vec<String> {
         KEY_MAX_SPAN_CHARS => validate_int_range(key, ty, obj.get("v"), 256, 100_000),
         KEY_MAX_CONCURRENT_VERIFIERS => validate_int_range(key, ty, obj.get("v"), 0, 64),
         KEY_MAX_CONCURRENT_SCANNERS => validate_int_range(key, ty, obj.get("v"), 1, 64),
+        KEY_TRACK_BINARY_ARTIFACTS => {
+            if ty != "bool" || obj.get("v").and_then(JsonValue::as_bool).is_none() {
+                vec![format!("{key} must be a boolean")]
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -381,6 +399,29 @@ pub fn build_setting_ui_meta(cfg: &ScienceConfig, model_choices: &[String]) -> J
             None,
             110,
         ),
+        json_obj([
+            ("wire_key", json_str(KEY_TRACK_BINARY_ARTIFACTS)),
+            ("setting_key", json_str(KEY_TRACK_BINARY_ARTIFACTS)),
+            ("group", json_str(GROUP_SCIENCE)),
+            ("label", json_str("Track binary PDF / figure blobs")),
+            (
+                "help",
+                json_str("Store and track binary PDFs, figures, and supplements in the pluggable BlobStore alongside plain-text extracts."),
+            ),
+            ("kind", json_str("bool")),
+            ("writable", JsonValue::Bool(true)),
+            ("apply", json_str("live")),
+            ("persist_global", JsonValue::Bool(true)),
+            (
+                "current_override",
+                JsonValue::Bool(cfg.blobs_track_binary_artifacts),
+            ),
+            (
+                "default_wire_fallback",
+                JsonValue::Bool(def.blobs_track_binary_artifacts),
+            ),
+            ("order_hint", json_i64(120)),
+        ]),
     ])
 }
 
@@ -453,6 +494,16 @@ pub fn apply_wire_setting_to_config(
             }
             cfg.max_concurrent_scanners = n;
         }
+        KEY_TRACK_BINARY_ARTIFACTS => {
+            cfg.blobs_track_binary_artifacts = match value {
+                JsonValue::Bool(b) => *b,
+                JsonValue::String(s) => matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                ),
+                _ => return Err(String::from("track_binary_artifacts must be a boolean.")),
+            };
+        }
         _ => return Err(format!("Unknown science_workbench setting '{wire_key}'")),
     }
     Ok(verifiers_cap_changed)
@@ -519,10 +570,10 @@ pub fn handle_setting_write_intercept(payload: &JsonValue) -> bool {
     rt.config_loaded = true;
 
     let req = json_obj([
-        ("action", json_str("save")),
+        ("action", json_str("config_save")),
         ("config", next_cfg.to_json()),
     ]);
-    match submit_json(EFFECT_CONFIG, &req) {
+    match submit_json(EFFECT_SCIENCE_STORE, &req) {
         Ok(op_id) => {
             rt.in_flight_ops.insert(
                 op_id.to_wire(),
@@ -535,30 +586,6 @@ pub fn handle_setting_write_intercept(payload: &JsonValue) -> bool {
                 ]),
             );
             rt.save();
-            // Immediately propagate new verifier pool cap if changed
-            if cap_changed {
-                let st = WorkbenchState::load();
-                let root_sid = if !rt.root_session_id.is_empty() {
-                    rt.root_session_id.clone()
-                } else {
-                    st.effective_corpus_key()
-                };
-                if let Ok(pool_op) = submit_json(
-                    EFFECT_VERIFIER_POOL,
-                    &json_obj([
-                        ("action", json_str("set_limit")),
-                        ("root_session_id", json_str(&root_sid)),
-                        ("corpus_key", json_str(st.effective_corpus_key())),
-                        ("max_concurrent", json_i64(next_cfg.max_concurrent_verifiers)),
-                    ]),
-                ) {
-                    rt.in_flight_ops.insert(
-                        pool_op.to_wire(),
-                        json_obj([("kind", json_str("verifier_pool_set_limit"))]),
-                    );
-                    rt.save();
-                }
-            }
         }
         Err(_) => {
             rt.config = prev_cfg;
@@ -596,7 +623,11 @@ pub fn handle_config_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRu
             if let Some(cfg_v) = r.get("config") {
                 rt.config = ScienceConfig::from_json(cfg_v);
             }
-            if let Some(p) = r.get("path").and_then(JsonValue::as_str) {
+            if let Some(p) = r
+                .get("config_path")
+                .or_else(|| r.get("path"))
+                .and_then(JsonValue::as_str)
+            {
                 rt.config_path = p.to_string();
             }
             if let Some(w) = r.get("warning").and_then(JsonValue::as_str) {
@@ -628,17 +659,45 @@ pub fn handle_config_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRu
             if let Some(cfg_v) = r.get("config") {
                 rt.config = ScienceConfig::from_json(cfg_v);
             }
-            if let Some(p) = r.get("path").and_then(JsonValue::as_str) {
+            if let Some(p) = r
+                .get("config_path")
+                .or_else(|| r.get("path"))
+                .and_then(JsonValue::as_str)
+            {
                 rt.config_path = p.to_string();
             }
             if let Some(g) = r.get("local_tools_guidance").and_then(JsonValue::as_str) {
                 rt.local_tools_guidance = g.to_string();
             }
+            if meta
+                .get("cap_changed")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+            {
+                let st = WorkbenchState::load();
+                let root_sid = if !rt.root_session_id.is_empty() {
+                    rt.root_session_id.clone()
+                } else {
+                    st.effective_corpus_key()
+                };
+                if let Ok(pool_op) = submit_json(
+                    EFFECT_SCIENCE_STORE,
+                    &json_obj([
+                        ("action", json_str("verifier_pool")),
+                        ("pool_action", json_str("set_limit")),
+                        ("root_session_id", json_str(&root_sid)),
+                        ("corpus_key", json_str(st.effective_corpus_key())),
+                        ("limit", json_i64(rt.config.max_concurrent_verifiers)),
+                    ]),
+                ) {
+                    rt.in_flight_ops.insert(
+                        pool_op.to_wire(),
+                        json_obj([("kind", json_str("verifier_pool_set_limit"))]),
+                    );
+                }
+            }
             rt.save();
             emit_intercept_done(req_id, true, None);
-            // Note: verifier pool limit update + queue drain is already triggered strictly after
-            // `set_limit` completes (`verifier_pool_set_limit` in `workers.rs`), avoiding a race
-            // with `save_config` or dropping `verify_pool_claim`'s `op_id` before `rt.save()`.
         } else {
             if let Some(prev) = meta.get("prev_config") {
                 rt.config = ScienceConfig::from_json(prev);

@@ -11,9 +11,8 @@ use crate::citations::sync_summary_and_reproject;
 use crate::panels::request_panel_refresh;
 use crate::scanner;
 use crate::state::{
-    EFFECT_CAS_MUTATE, EFFECT_DB_SEARCH, EFFECT_QUERY, EFFECT_TRANSCRIPT, MODE_READER,
-    PARENT_TRANSCRIPT_BUFFER_ID, PendingToolCall, WorkbenchRuntime, WorkbenchState,
-    current_session_cwd,
+    EFFECT_SCIENCE_SEARCH, EFFECT_SCIENCE_STORE, MODE_READER, PARENT_TRANSCRIPT_BUFFER_ID,
+    PendingToolCall, WorkbenchRuntime, WorkbenchState, current_session_cwd,
 };
 use crate::workers;
 
@@ -44,6 +43,8 @@ pub const ALL_TOOL_NAMES: &[&str] = &[
     "scan_abstracts",
     "verify_source",
     "ask_source",
+    "attach_artifact",
+    "manage_artifacts",
 ];
 
 fn tool_spec(name: &str, desc: &str, params_json: &str, access: &str) -> JsonValue {
@@ -114,8 +115,8 @@ pub fn build_tools_catalog(rt: &WorkbenchRuntime) -> JsonValue {
     ));
     specs.push(tool_spec(
         "set_source_text",
-        "Store or replace tracked fulltext or abstract text for a registered source via exactly one of path, buffer_id, or text. Re-validates spans and downgrades verification_status if changed.",
-        r#"{"type":"object","required":["source_id"],"properties":{"source_id":{"type":"string"},"kind":{"type":"string","enum":["fulltext","abstract"]},"text":{"type":"string"},"path":{"type":"string"},"buffer_id":{"type":"string"},"source_format":{"type":"string"},"reason":{"type":"string"}}}"#,
+        "Store or replace tracked fulltext or abstract text for a registered source via exactly one of path, buffer_id, or text. Optionally pass source_artifact_path (when blobs.track_binary_artifacts=true) to also track the source PDF/binary blob. Re-validates spans and downgrades verification_status if changed.",
+        r#"{"type":"object","required":["source_id"],"properties":{"source_id":{"type":"string"},"kind":{"type":"string","enum":["fulltext","abstract"]},"text":{"type":"string"},"path":{"type":"string"},"buffer_id":{"type":"string"},"source_format":{"type":"string"},"source_artifact_path":{"type":"string"},"reason":{"type":"string"}}}"#,
         "exclusive",
     ));
     specs.push(tool_spec(
@@ -178,6 +179,18 @@ pub fn build_tools_catalog(rt: &WorkbenchRuntime) -> JsonValue {
         r#"{"type":"object","required":["source_id","questions"],"properties":{"source_id":{"type":"string"},"questions":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"allow_abstract_only":{"type":"boolean"},"resume_last":{"type":"boolean"},"profile":{"type":"string"}}}"#,
         "exclusive",
     ));
+    specs.push(tool_spec(
+        "attach_artifact",
+        "Attach a binary or auxiliary artifact (PDF, figure image, supplement, raw HTML/LaTeX) to a source. Stores blob in content-addressed BlobStore when blobs.track_binary_artifacts=true (or store_blob=true), else records a lightweight pointer.",
+        r#"{"type":"object","required":["source_id"],"properties":{"source_id":{"type":"string"},"role":{"type":"string","enum":["pdf","figure","supplement","raw_html","latex_source","extracted_text","other"]},"path":{"type":"string"},"remote_uri":{"type":"string"},"filename":{"type":"string"},"media_type":{"type":"string"},"store_blob":{"type":"boolean"},"extracted_from_artifact_id":{"type":"string"}}}"#,
+        "exclusive",
+    ));
+    specs.push(tool_spec(
+        "manage_artifacts",
+        "List tracked artifacts, sync local blobs to a configured remote backend (e.g. Box via rclone/rsync), hydrate remote blobs locally, or evict local copies after remote confirmation.",
+        r#"{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["list","sync","hydrate","evict"]},"source_id":{"type":"string"},"artifact_id":{"type":"string"},"evict_local":{"type":"boolean"}}}"#,
+        "exclusive",
+    ));
 
     JsonValue::Array(specs)
 }
@@ -202,7 +215,9 @@ pub fn tool_access_for_name(name: &str, rt: &WorkbenchRuntime) -> Option<&'stati
         | "search_databases"
         | "search_doi"
         | "verify_source"
-        | "ask_source" => {
+        | "ask_source"
+        | "attach_artifact"
+        | "manage_artifacts" => {
             if allow_write {
                 Some("exclusive")
             } else {
@@ -334,8 +349,12 @@ pub fn handle_tool_start(payload: &JsonValue) -> i32 {
         | "update_claim_status"
         | "add_research_note"
         | "save_corpus"
-        | "import_corpus" => {
+        | "import_corpus"
+        | "attach_artifact" => {
             dispatch_cas_mutate_tool(name, batch_id, call_id, call_index, &args);
+        }
+        "manage_artifacts" => {
+            dispatch_manage_artifacts_tool(batch_id, call_id, call_index, &args);
         }
         _ => return CONTROL_CONTINUE,
     }
@@ -352,19 +371,93 @@ fn dispatch_query_tool(
 ) {
     let st = WorkbenchState::load();
     let mut rt = WorkbenchRuntime::load();
-    let mut req_args = args.as_object().cloned().unwrap_or_default();
+    let mut req_map = args.as_object().cloned().unwrap_or_default();
     if name == "get_source" {
-        req_args.insert(
+        req_map.insert(
             String::from("tool_preview_chars"),
             json_i64(rt.config.tool_preview_chars),
         );
     }
-    let req = json_obj([
-        ("action", json_str(name)),
-        ("corpus_key", json_str(st.effective_corpus_key())),
-        ("args", JsonValue::Object(req_args)),
-    ]);
-    submit_tool_effect(EFFECT_QUERY, "tool_query", name, batch_id, call_id, call_index, &req, &mut rt);
+    req_map.insert(String::from("action"), json_str(name));
+    req_map.insert(String::from("corpus_key"), json_str(st.effective_corpus_key()));
+    let req = JsonValue::Object(req_map);
+    submit_tool_effect(
+        EFFECT_SCIENCE_STORE,
+        "tool_query",
+        name,
+        batch_id,
+        call_id,
+        call_index,
+        &req,
+        &mut rt,
+    );
+}
+
+fn dispatch_manage_artifacts_tool(
+    batch_id: &str,
+    call_id: &str,
+    call_index: usize,
+    args: &JsonValue,
+) {
+    let action = args
+        .get("action")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("list")
+        .trim()
+        .to_ascii_lowercase();
+    let st = WorkbenchState::load();
+    let mut rt = WorkbenchRuntime::load();
+    let mut payload = args.as_object().cloned().unwrap_or_default();
+    payload.remove("action");
+    match action.as_str() {
+        "list" => {
+            payload.insert(String::from("action"), json_str("list_artifacts"));
+            payload.insert(String::from("corpus_key"), json_str(st.effective_corpus_key()));
+            let req = JsonValue::Object(payload);
+            submit_tool_effect(
+                EFFECT_SCIENCE_STORE,
+                "tool_list_artifacts",
+                "manage_artifacts",
+                batch_id,
+                call_id,
+                call_index,
+                &req,
+                &mut rt,
+            );
+        }
+        "sync" | "hydrate" | "evict" => {
+            let op = match action.as_str() {
+                "sync" => "sync_blobs",
+                "hydrate" => "hydrate_artifact",
+                _ => "evict_artifact",
+            };
+            let req = json_obj([
+                ("action", json_str("mutate")),
+                ("corpus_key", json_str(st.effective_corpus_key())),
+                ("op", json_str(op)),
+                ("payload", JsonValue::Object(payload)),
+            ]);
+            submit_tool_effect(
+                EFFECT_SCIENCE_STORE,
+                "tool_cas_mutate",
+                "manage_artifacts",
+                batch_id,
+                call_id,
+                call_index,
+                &req,
+                &mut rt,
+            );
+        }
+        other => {
+            emit_tool_output(
+                batch_id,
+                call_id,
+                call_index,
+                &format!("ERROR: Unknown manage_artifacts action '{other}' (expected list|sync|hydrate|evict)."),
+                true,
+            );
+        }
+    }
 }
 
 fn dispatch_db_search_tool(
@@ -376,22 +469,20 @@ fn dispatch_db_search_tool(
 ) {
     let st = WorkbenchState::load();
     let mut rt = WorkbenchRuntime::load();
-    let mut payload = args.as_object().cloned().unwrap_or_default();
-    if !rt.config.contact_email.is_empty() && !payload.contains_key("contact_email") {
-        payload.insert(
+    let mut req_map = args.as_object().cloned().unwrap_or_default();
+    if !rt.config.contact_email.is_empty() && !req_map.contains_key("contact_email") {
+        req_map.insert(
             String::from("contact_email"),
             json_str(&rt.config.contact_email),
         );
     }
     let buf_id = format!("db_{}_{}", name, &crate::state::sha256_hex(call_id.as_bytes())[..6]);
-    let req = json_obj([
-        ("corpus_key", json_str(st.effective_corpus_key())),
-        ("op", json_str(name)),
-        ("payload", JsonValue::Object(payload)),
-        ("results_buffer_id", json_str(&buf_id)),
-    ]);
+    req_map.insert(String::from("corpus_key"), json_str(st.effective_corpus_key()));
+    req_map.insert(String::from("op"), json_str(name));
+    req_map.insert(String::from("results_buffer_id"), json_str(&buf_id));
+    let req = JsonValue::Object(req_map);
     submit_tool_effect(
-        EFFECT_DB_SEARCH,
+        EFFECT_SCIENCE_SEARCH,
         "tool_db_search",
         name,
         batch_id,
@@ -449,7 +540,7 @@ fn dispatch_cas_mutate_tool(
             String::from("pdf_text_command"),
             json_str(&rt.config.pdf_text_command),
         );
-    } else if name == "attribute_span" {
+    } else if name == "attribute_span" || name == "attach_artifact" {
         let cwd = current_session_cwd();
         if !cwd.is_empty() {
             payload.insert(String::from("cwd"), json_str(&cwd));
@@ -471,13 +562,14 @@ fn dispatch_cas_mutate_tool(
     }
 
     let req = json_obj([
+        ("action", json_str("mutate")),
         ("corpus_key", json_str(st.effective_corpus_key())),
         ("op", json_str(name)),
         ("payload", JsonValue::Object(payload)),
         ("max_span_chars", json_i64(rt.config.max_span_chars)),
     ]);
     submit_tool_effect(
-        EFFECT_CAS_MUTATE,
+        EFFECT_SCIENCE_STORE,
         "tool_cas_mutate",
         name,
         batch_id,
@@ -605,7 +697,10 @@ pub fn handle_tool_io_complete(
         return false;
     };
     let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
-    if !matches!(kind, "tool_query" | "tool_cas_mutate" | "tool_db_search") {
+    if !matches!(
+        kind,
+        "tool_query" | "tool_cas_mutate" | "tool_db_search" | "tool_list_artifacts"
+    ) {
         rt.in_flight_ops.insert(op_id_str.to_string(), meta);
         return false;
     }
@@ -682,6 +777,7 @@ pub fn handle_tool_io_complete(
     }
 
     if kind == "tool_db_search" {
+        let mut stored_buf_id: Option<String> = None;
         if let Some(md) = res
             .get("results_buffer_markdown")
             .and_then(JsonValue::as_str)
@@ -704,18 +800,24 @@ pub fn handle_tool_io_complete(
                     ("live", JsonValue::Null),
                 ]),
             );
+            stored_buf_id = Some(buf_id.to_string());
         }
         if !is_err && res.get("mutated").and_then(JsonValue::as_bool).unwrap_or(false) {
             request_panel_refresh(&mut st, rt, false, false, false);
         }
-        let text = res
+        let base_text = res
             .get("summary_text")
             .and_then(JsonValue::as_str)
             .filter(|s| !s.is_empty())
             .or_else(|| res.get("result_text").and_then(JsonValue::as_str))
             .unwrap_or("Search complete.");
+        let full_text = if let Some(bid) = stored_buf_id {
+            format!("{base_text}\n\nFull results buffer: `{bid}` (inspect via `view(buffer_id=\"{bid}\")`).")
+        } else {
+            base_text.to_string()
+        };
         rt.save();
-        emit_tool_output(batch_id, call_id, call_index, text, is_err);
+        emit_tool_output(batch_id, call_id, call_index, &full_text, is_err);
         return true;
     }
 
@@ -729,6 +831,41 @@ pub fn handle_tool_io_complete(
             .unwrap_or("OK");
         rt.save();
         emit_tool_output(batch_id, call_id, call_index, text, is_err);
+        return true;
+    }
+
+    if kind == "tool_list_artifacts" {
+        let arts = res
+            .get("artifacts")
+            .and_then(JsonValue::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let text = if arts.is_empty() {
+            String::from("No tracked artifacts found.")
+        } else {
+            let mut lines = vec![format!("Tracked artifacts ({}):", arts.len())];
+            for a in arts {
+                let aid = a.get("id").and_then(JsonValue::as_str).unwrap_or("");
+                let sid = a.get("source_id").and_then(JsonValue::as_str).unwrap_or("");
+                let role = a.get("role").and_then(JsonValue::as_str).unwrap_or("");
+                let fname = a.get("filename").and_then(JsonValue::as_str).unwrap_or("");
+                let state = a.get("storage_state").and_then(JsonValue::as_str).unwrap_or("");
+                let bytes = a.get("byte_len").and_then(JsonValue::as_u64).unwrap_or(0);
+                let uri = a.get("remote_uri").and_then(JsonValue::as_str).unwrap_or("");
+                let rem = if uri.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · remote: `{uri}`")
+                };
+                lines.push(format!(
+                    "- `{aid}` ({sid}) [{role}] `{fname}` ({}, state=`{state}`{rem})",
+                    science_core::normalize::format_bytes_human(bytes)
+                ));
+            }
+            lines.join("\n")
+        };
+        rt.save();
+        emit_tool_output(batch_id, call_id, call_index, &text, is_err);
         return true;
     }
 
@@ -752,7 +889,7 @@ pub fn is_science_virtual_buffer(buf_id: &str) -> bool {
         || buf_id.starts_with("scinote_")
 }
 
-pub fn collect_special_buffers(mode: &str, st: &WorkbenchState, rt: &WorkbenchRuntime) -> JsonValue {
+pub fn collect_special_buffers(mode: &str, _st: &WorkbenchState, rt: &WorkbenchRuntime) -> JsonValue {
     if mode == MODE_READER {
         return JsonValue::Array(vec![json_obj([
             ("id", json_str(PARENT_TRANSCRIPT_BUFFER_ID)),
@@ -767,7 +904,10 @@ pub fn collect_special_buffers(mode: &str, st: &WorkbenchState, rt: &WorkbenchRu
     if !rt.tools_available(false) {
         return JsonValue::Array(Vec::new());
     }
-    let mut items = vec![
+    // Register ONLY the 3 top-level index buffers; per-item buffers (`ref_<sid>_{fulltext,abstract}`,
+    // `scispan_<sp>`, `scinote_<nid>`) resolve lazily on demand via `l3.buffers.specials.resolve`
+    // and `handle_buffer_guard_tool_start`, avoiding O(N) enumeration storms at 10k-50k+ sources.
+    JsonValue::Array(vec![
         json_obj([
             ("id", json_str("science_sources")),
             (
@@ -789,42 +929,7 @@ pub fn collect_special_buffers(mode: &str, st: &WorkbenchState, rt: &WorkbenchRu
                 json_str("Live read-only Science Workbench research notes index."),
             ),
         ]),
-    ];
-    for sid in &st.source_ids {
-        items.push(json_obj([
-            ("id", json_str(format!("ref_{sid}_fulltext"))),
-            (
-                "description",
-                json_str(format!("Tracked full text for source [{sid}].")),
-            ),
-        ]));
-        items.push(json_obj([
-            ("id", json_str(format!("ref_{sid}_abstract"))),
-            (
-                "description",
-                json_str(format!("Tracked abstract for source [{sid}].")),
-            ),
-        ]));
-    }
-    for sp in &st.span_ids {
-        items.push(json_obj([
-            ("id", json_str(format!("scispan_{sp}"))),
-            (
-                "description",
-                json_str(format!("Attributed verbatim span [{sp}].")),
-            ),
-        ]));
-    }
-    for nid in &st.note_ids {
-        items.push(json_obj([
-            ("id", json_str(format!("scinote_{nid}"))),
-            (
-                "description",
-                json_str(format!("Research note [{nid}].")),
-            ),
-        ]));
-    }
-    JsonValue::Array(items)
+    ])
 }
 
 pub fn resolve_special_buffer(
@@ -949,11 +1054,11 @@ pub fn handle_buffer_guard_tool_start(payload: &JsonValue, mode: &str) -> i32 {
             return CONTROL_CONTINUE;
         }
         let req = json_obj([
-            ("action", json_str("read")),
+            ("action", json_str("transcript_read")),
             ("parent_session_id", json_str(&parent_sid)),
             ("root_session_id", json_str(&root_sid)),
         ]);
-        if let Ok(op_id) = submit_json(EFFECT_TRANSCRIPT, &req) {
+        if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
             emit_tool_accepted(batch_id, call_index);
             let op_wire = op_id.to_wire();
             rt.in_flight_ops.insert(
@@ -987,11 +1092,12 @@ pub fn handle_buffer_guard_tool_start(payload: &JsonValue, mode: &str) -> i32 {
         if target.starts_with("scispan_") && rt.tools_available(true) {
             let st = WorkbenchState::load();
             let req = json_obj([
+                ("action", json_str("mutate")),
                 ("corpus_key", json_str(st.effective_corpus_key())),
                 ("op", json_str("delete_span_buffer")),
                 ("payload", json_obj([("buffer_id", json_str(target))])),
             ]);
-            if let Ok(op_id) = submit_json(EFFECT_CAS_MUTATE, &req) {
+            if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
                 let op_wire = op_id.to_wire();
                 rt.in_flight_ops.insert(
                     op_wire.clone(),
@@ -1035,9 +1141,9 @@ pub fn handle_buffer_guard_tool_start(payload: &JsonValue, mode: &str) -> i32 {
     let req = json_obj([
         ("action", json_str("render_virtual_buffer")),
         ("corpus_key", json_str(st.effective_corpus_key())),
-        ("args", json_obj([("buffer_id", json_str(target))])),
+        ("buffer_id", json_str(target)),
     ]);
-    if let Ok(op_id) = submit_json(EFFECT_QUERY, &req) {
+    if let Ok(op_id) = submit_json(EFFECT_SCIENCE_STORE, &req) {
         emit_tool_accepted(batch_id, call_index);
         let op_wire = op_id.to_wire();
         rt.in_flight_ops.insert(
@@ -1090,7 +1196,12 @@ pub fn handle_buffer_guard_io(
     match kind {
         "guard_refresh_vbuf" => {
             let bid = meta.get("buffer_id").and_then(JsonValue::as_str).unwrap_or("");
+            let found = res
+                .and_then(|r| r.get("found"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
             if op_status == "completed"
+                && found
                 && let Some(txt) = res.and_then(|r| r.get("text")).and_then(JsonValue::as_str)
             {
                 rt.put_virtual_buffer(bid, txt);
@@ -1157,6 +1268,36 @@ pub fn handle_buffer_guard_io(
             emit_tool_output(batch_id, call_id, call_index, text, is_err);
             true
         }
+        "render_panels" => {
+            let reopen = meta.get("reopen").and_then(JsonValue::as_bool).unwrap_or(false);
+            let focus_sources = meta
+                .get("focus_sources")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let focus_catalog = meta
+                .get("focus_catalog")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true);
+            if op_status == "completed"
+                && let Some(r) = res
+            {
+                let snap_raw = r
+                    .get("panel_snapshot")
+                    .filter(|v| v.as_object().is_some())
+                    .unwrap_or(r);
+                let mut st = WorkbenchState::load();
+                crate::panels::publish_panel_snapshot_result(
+                    snap_raw,
+                    &mut st,
+                    rt,
+                    reopen,
+                    focus_sources,
+                    focus_catalog,
+                );
+            }
+            rt.save();
+            true
+        }
         _ => {
             rt.in_flight_ops.insert(op_id_str.to_string(), meta);
             false
@@ -1165,10 +1306,21 @@ pub fn handle_buffer_guard_io(
 }
 
 pub fn resolve_reader_parent_and_root_sids() -> (String, String) {
+    // 1. Prefer Track A L3 `SessionContext` (`l3.session.context`)
+    if let Ok(ctx) = azo_plugin_sdk::session_context() {
+        let p = ctx.parent_session_id.unwrap_or_default();
+        let r = ctx.root_session_id;
+        if !p.trim().is_empty() || (!r.trim().is_empty() && r != ctx.session_id) {
+            return (
+                if !p.trim().is_empty() { p.clone() } else { r.clone() },
+                if !r.trim().is_empty() { r } else { p },
+            );
+        }
+    }
     let Ok(meta) = query_json("ms.current_meta", &JsonValue::Null) else {
         return (String::new(), String::new());
     };
-    // 1. Check science.reader_source param
+    // 2. Check science.reader_source param (interactive reader spawned without subagent contract)
     if let Some(b64) = meta
         .get("params")
         .and_then(|p| p.get(crate::state::PARAM_READER_SOURCE))
@@ -1195,7 +1347,7 @@ pub fn resolve_reader_parent_and_root_sids() -> (String, String) {
             );
         }
     }
-    // 2. Check subagent.contract binary param
+    // 3. Check subagent.contract param (JSON or legacy binary)
     if let Some(b64) = meta
         .get("params")
         .and_then(|p| p.get(crate::subagent_wire::PARAM_KEY_SUBAGENT_CONTRACT))
@@ -1210,7 +1362,7 @@ pub fn resolve_reader_parent_and_root_sids() -> (String, String) {
             if !r.is_empty() { r } else { p },
         );
     }
-    // 3. Fallback to created_by
+    // 4. Fallback to created_by
     if let Some(cb) = meta.get("created_by").and_then(JsonValue::as_str)
         && !cb.trim().is_empty()
     {

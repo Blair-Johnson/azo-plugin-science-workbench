@@ -1,0 +1,15 @@
+[package]
+name = "science-core"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+spans = ["dep:regex"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+unicode-normalization = { workspace = true }
+regex = { workspace = true, optional = true }

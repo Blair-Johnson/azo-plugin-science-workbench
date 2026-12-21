@@ -1,52 +1,28 @@
 [plugin]
 slug = "azo-plugin-science-workbench"
 name = "azo-plugin-science-workbench"
-version = "0.2.0"
-description = "Rigorous research workbench with CAS-backed corpus, scholarly database search, structured abstract scanning, self-healing span citations, and visible verifier/reader workers"
+version = "0.3.0"
+description = "Native Rust research workbench with pluggable SQLite/blob corpus store, scholarly database search, structured abstract scanning, self-healing span citations, and visible verifier/reader workers"
 default_policy = "enabled"
 default_modes = ["subagent", "subagent_readonly"]
 wasm = "science_workbench.wasm"
 
-[plugin.drivers.corpus]
-command = ["./scripts/run-driver.sh"]
+[plugin.drivers.science]
+command = ["./bin/science-driver"]
 effects = [
-  "science.corpus.cas_sync",
-  "science.corpus.cas_mutate",
-  "science.corpus.query",
-  "science.corpus.db_search",
-  "science.corpus.verifier_pool",
-  "science.corpus.binding",
-  "science.corpus.transcript",
-  "science.corpus.config",
-  "science.corpus.clip_span",
+  "science.store",
+  "science.search",
+  "science.fs",
 ]
 posts = []
 
-[plugin.custom_effects."science.corpus.cas_sync"]
+[plugin.custom_effects."science.store"]
 survivable = false
 
-[plugin.custom_effects."science.corpus.cas_mutate"]
+[plugin.custom_effects."science.search"]
 survivable = false
 
-[plugin.custom_effects."science.corpus.query"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.db_search"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.verifier_pool"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.binding"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.transcript"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.config"]
-survivable = false
-
-[plugin.custom_effects."science.corpus.clip_span"]
+[plugin.custom_effects."science.fs"]
 survivable = false
 
 [modes.science]
@@ -72,6 +48,6 @@ visible = true
 wasm_package = "science_workbench_wasm"
 wasm_target = "wasm32-unknown-unknown"
 wasm_artifact = "science_workbench_wasm.wasm"
-
-[setup]
-pixi_task = "install"
+drivers = [
+  { package = "science-driver", bin = "science-driver", output = "bin/science-driver" },
+]
