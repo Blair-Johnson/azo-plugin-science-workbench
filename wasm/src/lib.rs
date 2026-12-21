@@ -482,7 +482,55 @@ pub fn build_registration_for_mode(mode: &str) -> JsonValue {
 // =========================================================================
 
 fn on_science_session_started(payload: &JsonValue) {
-    let origin = payload.get("kind").and_then(JsonValue::as_str).unwrap_or("fresh");
+    let origin = payload
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("fresh");
+    bootstrap_science_coordinator(origin);
+}
+
+fn submit_science_binding_write(rt: &mut WorkbenchRuntime, corpus_key: &str) {
+    if !rt.root_session_id.is_empty()
+        && let Ok(op_id) = submit_json(
+            EFFECT_BINDING,
+            &json_obj([
+                ("action", json_str("write")),
+                ("root_session_id", json_str(&rt.root_session_id)),
+                ("corpus_key", json_str(corpus_key)),
+                ("mode", json_str("science")),
+            ]),
+        )
+    {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([("kind", json_str("binding_write"))]),
+        );
+    }
+}
+
+fn submit_science_startup_cas_sync(
+    rt: &mut WorkbenchRuntime,
+    corpus_key: &str,
+    want_panel: bool,
+) {
+    if let Ok(op_id) = submit_json(
+        EFFECT_CAS_SYNC,
+        &json_obj([
+            ("corpus_key", json_str(corpus_key)),
+            ("known_version", json_u64(0)),
+            ("include_manifest", JsonValue::Bool(false)),
+            ("include_blobs", JsonValue::Bool(false)),
+            ("include_panel_snapshot", JsonValue::Bool(want_panel)),
+        ]),
+    ) {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([("kind", json_str("startup_cas_sync"))]),
+        );
+    }
+}
+
+fn bootstrap_science_coordinator(origin: &str) {
     let mut st = WorkbenchState::load();
     let mut rt = WorkbenchRuntime::load();
 
@@ -497,63 +545,74 @@ fn on_science_session_started(payload: &JsonValue) {
     rt.verifier_drain_timer_op = None;
     rt.parent_transcript_inflight_op = None;
 
+    let had_explicit_corpus =
+        !st.corpus_key.trim().is_empty() && st.corpus_key.trim() != "default";
+    let needs_binding_lookup = origin != "forked" && !had_explicit_corpus;
+
     if let Some(sid) = session_id()
         && !sid.trim().is_empty()
     {
         rt.root_session_id = sid.clone();
-        if st.corpus_key.trim().is_empty() || st.corpus_key == "default" || origin == "forked" {
+        if !had_explicit_corpus || origin == "forked" {
             st.corpus_key = sid;
         }
     }
     let ckey = st.effective_corpus_key();
+    let want_panel = st.active_view != "none";
     st.save();
 
-    // 1. Write root binding so child subagents inherit science corpus access
-    if !rt.root_session_id.is_empty()
-        && let Ok(op_id) = submit_json(
-            EFFECT_BINDING,
-            &json_obj([
-                ("action", json_str("write")),
-                ("root_session_id", json_str(&rt.root_session_id)),
-                ("corpus_key", json_str(&ckey)),
-                ("mode", json_str("science")),
-            ]),
-        )
-    {
-        rt.in_flight_ops
-            .insert(op_id.to_wire(), json_obj([("kind", json_str("binding_write"))]));
-    }
-
-    // 2. Load config.yaml
+    // Load config.yaml and mirror parent transcript immediately (corpus-key independent).
     if let Ok(op_id) = submit_json(EFFECT_CONFIG, &json_obj([("action", json_str("load"))])) {
         rt.in_flight_ops
             .insert(op_id.to_wire(), json_obj([("kind", json_str("load_config"))]));
     }
-
-    // 3. Initial CAS sync (+ UI-agnostic corpus snapshot if panel visible)
-    let want_panel = st.active_view != "none";
-    if let Ok(op_id) = submit_json(
-        EFFECT_CAS_SYNC,
-        &json_obj([
-            ("corpus_key", json_str(&ckey)),
-            ("known_version", json_u64(0)),
-            ("include_manifest", JsonValue::Bool(false)),
-            ("include_blobs", JsonValue::Bool(false)),
-            ("include_panel_snapshot", JsonValue::Bool(want_panel)),
-        ]),
-    ) {
-        rt.in_flight_ops.insert(
-            op_id.to_wire(),
-            json_obj([("kind", json_str("startup_cas_sync"))]),
-        );
-    }
-
-    // 4. Mirror parent transcript
     transcript::submit_parent_transcript_mirror(&mut rt);
 
-    // 5. Reconcile workers on restore
-    if origin == "restored" {
-        workers::reconcile_workers_on_restore(&mut rt);
+    // When entering science mode without a saved durable corpus_key (e.g. a migrated
+    // legacy session switching from `default` to `science`), check for a pre-existing
+    // binding file on disk before defaulting to `root_session_id` so named corpora
+    // (e.g. `ai-crypto-feasibility`) are preserved rather than overwritten.
+    let mut deferred_sync = false;
+    if needs_binding_lookup
+        && !rt.root_session_id.is_empty()
+        && let Ok(op_id) = submit_json(
+            EFFECT_BINDING,
+            &json_obj([
+                ("action", json_str("resolve")),
+                ("root_session_id", json_str(&rt.root_session_id)),
+                ("include_manifest", JsonValue::Bool(false)),
+                ("include_blobs", JsonValue::Bool(false)),
+            ]),
+        )
+    {
+        rt.in_flight_ops.insert(
+            op_id.to_wire(),
+            json_obj([
+                ("kind", json_str("science_startup_resolve_binding")),
+                ("want_panel", JsonValue::Bool(want_panel)),
+                ("reconcile_workers", JsonValue::Bool(origin == "restored")),
+            ]),
+        );
+        deferred_sync = true;
+    }
+
+    if !deferred_sync {
+        submit_science_binding_write(&mut rt, &ckey);
+        submit_science_startup_cas_sync(&mut rt, &ckey, want_panel);
+        if origin == "restored" {
+            workers::reconcile_workers_on_restore(&mut rt);
+        }
+    }
+
+    if origin == "reloaded" {
+        let jobs = WorkbenchJobsState::load();
+        if jobs
+            .active_jobs
+            .values()
+            .any(|j| j.job_type == "verify" && j.status == "queued")
+        {
+            workers::arm_verifier_drain_timer(&mut rt, true);
+        }
     }
 
     rt.save();
@@ -1097,7 +1156,54 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
             }
             let meta = rt.in_flight_ops.remove(&op_wire).unwrap_or(JsonValue::Null);
             let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
-            if kind == "bridge_resolve_binding" {
+            if kind == "science_startup_resolve_binding" {
+                let want_panel = meta
+                    .get("want_panel")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true);
+                let reconcile_workers = meta
+                    .get("reconcile_workers")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let mut st = WorkbenchState::load();
+                let res = frame.get("outcome").and_then(|o| o.get("res"));
+                let bound_ckey = res
+                    .filter(|r| r.get("bound").and_then(JsonValue::as_bool).unwrap_or(false))
+                    .and_then(|r| r.get("corpus_key").and_then(JsonValue::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if let Some(ck) = bound_ckey {
+                    st.corpus_key = ck.to_string();
+                    if let Some(r) = res {
+                        if !rt.config_loaded
+                            && let Some(cfg) = r.get("config")
+                        {
+                            rt.config = ScienceConfig::from_json(cfg);
+                            rt.config_loaded = true;
+                        }
+                        if rt.config_path.is_empty()
+                            && let Some(p) = r.get("config_path").and_then(JsonValue::as_str)
+                        {
+                            rt.config_path = p.to_string();
+                        }
+                        if let Some(summary) = r.get("summary") {
+                            citations::sync_summary_and_reproject(&mut st, summary);
+                        }
+                    }
+                    st.save();
+                } else {
+                    let fallback_ckey = st.effective_corpus_key();
+                    submit_science_binding_write(&mut rt, &fallback_ckey);
+                }
+
+                let resolved_ckey = st.effective_corpus_key();
+                submit_science_startup_cas_sync(&mut rt, &resolved_ckey, want_panel);
+                if reconcile_workers {
+                    workers::reconcile_workers_on_restore(&mut rt);
+                }
+                rt.save();
+            } else if kind == "bridge_resolve_binding" {
                 rt.rlm_binding_checked = true;
                 let res = frame.get("outcome").and_then(|o| o.get("res"));
                 if res
@@ -1433,22 +1539,7 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                 }
             }
             (1, 10) => {
-                let mut st = WorkbenchState::load();
-                let mut rt = WorkbenchRuntime::load();
-                rt.stopping = false;
-                rt.verifier_drain_timer_op = None;
-                if st.active_view != "none" {
-                    panels::request_panel_refresh(&mut st, &mut rt, false, false, false);
-                }
-                let jobs = WorkbenchJobsState::load();
-                if jobs
-                    .active_jobs
-                    .values()
-                    .any(|j| j.job_type == "verify" && j.status == "queued")
-                {
-                    workers::arm_verifier_drain_timer(&mut rt, true);
-                }
-                rt.save();
+                bootstrap_science_coordinator("reloaded");
                 CONTROL_CONTINUE
             }
             _ => CONTROL_CONTINUE,
