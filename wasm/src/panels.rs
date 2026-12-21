@@ -2074,6 +2074,11 @@ pub fn build_sources_panel_with_selection(
             .into_json(),
         Action::new("full_view", "full view", ActionSpec::emit("open_full", json_obj([])))
             .key("f")
+            .global(true)
+            .into_json(),
+        Action::new("full_view_shift", "full view", ActionSpec::emit("open_full", json_obj([])))
+            .key("F")
+            .global(true)
             .into_json(),
         Action::new("pin", "pin", ActionSpec::emit("toggle_pin", json_obj([])))
             .key("p")
@@ -3741,14 +3746,21 @@ mod tests {
         assert_eq!(chrome.get("closable").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(chrome.get("close_on_esc").and_then(JsonValue::as_bool), Some(false));
 
-        // `insert_cite` on docked bottom panel must NOT bind shadowed `i` key
+        // `insert_cite` on docked bottom panel must NOT bind shadowed `i` key;
+        // `full_view` (`f`/`F`) is marked `global: true` so it works from NORMAL mode without Tab.
         let actions = panel.get("actions").unwrap().as_array().unwrap();
-        assert_eq!(actions.len(), 7);
+        assert_eq!(actions.len(), 8);
         let ins_act = actions
             .iter()
             .find(|a| a.get("id").and_then(JsonValue::as_str) == Some("insert_cite"))
             .unwrap();
         assert!(ins_act.get("key").is_none());
+        let full_act = actions
+            .iter()
+            .find(|a| a.get("id").and_then(JsonValue::as_str) == Some("full_view"))
+            .unwrap();
+        assert_eq!(full_act.get("key").and_then(JsonValue::as_str), Some("f"));
+        assert_eq!(full_act.get("global").and_then(JsonValue::as_bool), Some(true));
 
         // Tabs carry leading title, trailing flash+collapse+close, separator "│", flat active_bg
         let root_children = panel.get("root").unwrap().get("children").unwrap().as_array().unwrap();
