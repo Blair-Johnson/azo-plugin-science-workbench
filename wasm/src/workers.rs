@@ -8,11 +8,11 @@
 //! - `l2.session_control` (`collect_sessions` / `cancel_session`), `l1.interrupts.active_sources`,
 //!   `l1.context.working_set`, `ms.resolve_owned_child`, and restore reconciliation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use azo_plugin_sdk::{
     JsonValue, UniqueId, cancel, decode_base64, emit_json, encode_base64, json_i64, json_obj,
-    json_str, json_u64, parse_json_str, session_id, stringify_json, submit_json,
+    json_str, json_u64, ops_json, parse_json_str, session_id, stringify_json, submit_json,
 };
 
 use crate::citations::sync_summary_and_reproject;
@@ -1115,6 +1115,48 @@ pub fn launch_interactive_reader(source_id: &str, panel_id: &str) {
     }
 }
 
+/// Builds the `params` map for an `ask_source` `ms.session.run` init (`fresh` or `restore`).
+///
+/// Always includes `PARAM_READER_SOURCE` whenever `!inline_in_prompt` (i.e. the paper exceeds
+/// `DIRECT_LAUNCH_INLINE_BYTES` and is hydrated into the reader's system prompt), regardless of
+/// `is_resume`, so follow-up `ask_source(..., resume_last=true)` calls never wipe the hydrated
+/// paper param on restore.
+pub fn build_ask_session_params(
+    contract_b64: &str,
+    corpus_key: &str,
+    source_id: &str,
+    buffer_kind: &str,
+    text_len: usize,
+    own_sid: &str,
+    root_sid: &str,
+) -> (bool, BTreeMap<String, JsonValue>) {
+    let inline_in_prompt = text_len <= DIRECT_LAUNCH_INLINE_BYTES;
+    let mut params = BTreeMap::new();
+    params.insert(
+        String::from(PARAM_KEY_SUBAGENT_CONTRACT),
+        json_str(contract_b64),
+    );
+    if !inline_in_prompt {
+        let reader_param = stringify_json(&json_obj([
+            ("corpus_key", json_str(corpus_key)),
+            ("source_id", json_str(source_id)),
+            ("buffer_kind", json_str(buffer_kind)),
+            (
+                "allow_abstract_only",
+                JsonValue::Bool(buffer_kind == "abstract"),
+            ),
+            ("interactive", JsonValue::Bool(false)),
+            ("parent_session_id", json_str(own_sid)),
+            ("root_session_id", json_str(root_sid)),
+        ]));
+        params.insert(
+            String::from(PARAM_READER_SOURCE),
+            json_str(encode_base64(reader_param.as_bytes())),
+        );
+    }
+    (inline_in_prompt, params)
+}
+
 pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut WorkbenchRuntime) -> bool {
     if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
         return true;
@@ -1302,16 +1344,6 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
     };
     st.save();
 
-    let inline_in_prompt = !is_resume && text.len() <= DIRECT_LAUNCH_INLINE_BYTES;
-    let prompt = build_ask_prompt(
-        &src,
-        &questions,
-        buffer_kind,
-        text,
-        inline_in_prompt,
-        is_resume,
-    );
-
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     let cwd = current_session_cwd();
@@ -1335,31 +1367,24 @@ pub fn handle_ask_prepare_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbe
     };
 
     let contract_b64 = encode_base64(&encode_child_contract(&contract));
-    let start_b64 = encode_base64(&encode_start_payload(contract_seq, &prompt));
-
-    let mut params = BTreeMap::new();
-    params.insert(
-        String::from(PARAM_KEY_SUBAGENT_CONTRACT),
-        json_str(contract_b64),
+    let (inline_in_prompt, params) = build_ask_session_params(
+        &contract_b64,
+        &st.effective_corpus_key(),
+        source_id,
+        buffer_kind,
+        text.len(),
+        &own_sid,
+        &root_sid,
     );
-    if !inline_in_prompt && !is_resume {
-        let reader_param = stringify_json(&json_obj([
-            ("corpus_key", json_str(st.effective_corpus_key())),
-            ("source_id", json_str(source_id)),
-            ("buffer_kind", json_str(buffer_kind)),
-            (
-                "allow_abstract_only",
-                JsonValue::Bool(buffer_kind == "abstract"),
-            ),
-            ("interactive", JsonValue::Bool(false)),
-            ("parent_session_id", json_str(&own_sid)),
-            ("root_session_id", json_str(&root_sid)),
-        ]));
-        params.insert(
-            String::from(PARAM_READER_SOURCE),
-            json_str(encode_base64(reader_param.as_bytes())),
-        );
-    }
+    let prompt = build_ask_prompt(
+        &src,
+        &questions,
+        buffer_kind,
+        text,
+        inline_in_prompt,
+        is_resume,
+    );
+    let start_b64 = encode_base64(&encode_start_payload(contract_seq, &prompt));
 
     let labels = json_obj([
         ("session_kind", json_str("subagent")),
@@ -1510,6 +1535,53 @@ pub fn handle_session_spawn_io(
     true
 }
 
+/// Reconstructs `ms.session.run` completion metadata from a durable `WorkerJobRecord`.
+pub fn session_run_meta_from_job(job: &WorkerJobRecord) -> Option<JsonValue> {
+    match job.job_type.as_str() {
+        "verify" => Some(json_obj([
+            ("kind", json_str("verify_session_run")),
+            ("job_id", json_str(&job.job_id)),
+            ("source_id", json_str(&job.source_id)),
+            ("child_session_id", json_str(&job.child_session_id)),
+        ])),
+        "ask" => Some(json_obj([
+            ("kind", json_str("ask_session_run")),
+            ("job_id", json_str(&job.job_id)),
+            ("source_id", json_str(&job.source_id)),
+            ("child_session_id", json_str(&job.child_session_id)),
+            (
+                "buffer_kind",
+                json_str(if job.buffer_kind.is_empty() {
+                    "fulltext"
+                } else {
+                    &job.buffer_kind
+                }),
+            ),
+            ("text_sha256", json_str(&job.text_sha256)),
+            ("question_count", json_u64(job.question_count.max(1))),
+            ("contract_seq", json_u64(job.contract_seq.max(1))),
+        ])),
+        _ => None,
+    }
+}
+
+/// Resolves `ms.session.run` completion metadata first from ephemeral `rt.in_flight_ops`,
+/// falling back to durable `WorkbenchJobsState.active_jobs` by `job.active_op_id` so reconciled
+/// terminal frames arriving after parent `/reload` or `/suspend` -> `--resume` are never dropped.
+pub fn resolve_session_run_meta(
+    op_id_str: &str,
+    rt: &mut WorkbenchRuntime,
+    jobs: &WorkbenchJobsState,
+) -> Option<JsonValue> {
+    if let Some(meta) = rt.in_flight_ops.remove(op_id_str) {
+        return Some(meta);
+    }
+    jobs.active_jobs
+        .values()
+        .find(|job| job.active_op_id.as_deref() == Some(op_id_str))
+        .and_then(session_run_meta_from_job)
+}
+
 pub fn handle_session_run_io(
     op_id_str: &str,
     frame: &JsonValue,
@@ -1518,8 +1590,15 @@ pub fn handle_session_run_io(
     if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
         return true;
     }
-    let Some(meta) = rt.in_flight_ops.remove(op_id_str) else {
-        return false;
+    let meta = match rt.in_flight_ops.remove(op_id_str) {
+        Some(m) => m,
+        None => {
+            let jobs = WorkbenchJobsState::load();
+            match resolve_session_run_meta(op_id_str, rt, &jobs) {
+                Some(m) => m,
+                None => return false,
+            }
+        }
     };
     let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
     let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
@@ -2210,9 +2289,156 @@ pub fn handle_verifier_drain_timer(op_id_str: &str, rt: &mut WorkbenchRuntime) -
 
 // --- Restore Reconciliation ---
 
+/// Extracts currently live `ms.session.run` wire `op_id`s from host `ops_json()` output.
+pub fn live_run_op_ids_from_ops_json(ops: &JsonValue) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if let Some(arr) = ops.as_array() {
+        for entry in arr {
+            if entry.get("effect_id").and_then(JsonValue::as_str) == Some("ms.session.run")
+                && let Some(op_id) = entry.get("op_id").and_then(JsonValue::as_str)
+                && !op_id.is_empty()
+            {
+                out.insert(op_id.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn current_live_run_op_ids() -> Option<BTreeSet<String>> {
+    ops_json().ok().map(|v| live_run_op_ids_from_ops_json(&v))
+}
+
+/// Mirrors live reconciled `ms.session.run` ops from durable `WorkbenchJobsState.active_jobs`
+/// back into ephemeral `rt.in_flight_ops` without modifying `job.active_op_id`.
+pub fn rehydrate_live_run_ops_with(
+    rt: &mut WorkbenchRuntime,
+    jobs: &WorkbenchJobsState,
+    live_run_ops: &BTreeSet<String>,
+) -> usize {
+    let mut count = 0;
+    for job in jobs.active_jobs.values() {
+        if !job.is_active() {
+            continue;
+        }
+        if let Some(op_wire) = job.active_op_id.as_deref()
+            && live_run_ops.contains(op_wire)
+            && !rt.in_flight_ops.contains_key(op_wire)
+            && let Some(meta) = session_run_meta_from_job(job)
+        {
+            rt.in_flight_ops.insert(op_wire.to_string(), meta);
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn rehydrate_live_run_ops(rt: &mut WorkbenchRuntime) {
+    let Some(live_run_ops) = current_live_run_op_ids() else {
+        return;
+    };
+    if live_run_ops.is_empty() {
+        return;
+    }
+    let jobs = WorkbenchJobsState::load();
+    let _ = rehydrate_live_run_ops_with(rt, &jobs, &live_run_ops);
+}
+
+/// Selects active jobs that need a fallback `ms.session.inspect` probe on restore.
+///
+/// Jobs whose `active_op_id` is already live in `live_run_ops` are owned by
+/// `SessionDriver::reconcile` (`attach_or_resume_run`) and MUST NOT be probed/orphaned
+/// or have their `active_op_id` overwritten with a watch op.
+pub fn jobs_needing_restore_inspect(
+    jobs: &WorkbenchJobsState,
+    live_run_ops: &BTreeSet<String>,
+) -> Vec<WorkerJobRecord> {
+    let mut out = Vec::new();
+    for job in jobs.active_jobs.values() {
+        if !job.is_active() || job.status == "queued" || job.child_session_id.is_empty() {
+            continue;
+        }
+        if job
+            .active_op_id
+            .as_deref()
+            .is_some_and(|op| live_run_ops.contains(op))
+        {
+            continue;
+        }
+        out.push(job.clone());
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileInspectDecision {
+    /// Leave the durable job active and preserve `job.active_op_id` untouched.
+    Preserve,
+    /// Child is running or stopping without a live reconciled `ms.session.run` op; attach a
+    /// fallback `ms.session.watch` tracked only in `rt.in_flight_ops` (never overwriting
+    /// `job.active_op_id`).
+    WatchRunning,
+    /// Child is definitively closed with an outcome and no live `ms.session.run` op; finalize now.
+    FinalizeClosed,
+    /// Child is absent, persisted without a live `ms.session.run` op, or closed without an
+    /// outcome; mark `"orphaned"` and release any verifier pool slot.
+    MarkOrphaned,
+}
+
+pub fn classify_reconcile_inspect_frame(
+    frame: &JsonValue,
+    job: &WorkerJobRecord,
+    live_run_ops: Option<&BTreeSet<String>>,
+) -> ReconcileInspectDecision {
+    let Some(live_ops) = live_run_ops else {
+        // `ops_json()` errored: fail safe to Preserve so we never orphan or double-finalize
+        // a job that may still be owned by a live reconciled `ms.session.run` op.
+        return ReconcileInspectDecision::Preserve;
+    };
+
+    let has_live_run_op = job
+        .active_op_id
+        .as_deref()
+        .is_some_and(|op| live_ops.contains(op));
+    if has_live_run_op {
+        return ReconcileInspectDecision::Preserve;
+    }
+
+    let session = frame
+        .get("outcome")
+        .and_then(|o| o.get("res"))
+        .and_then(|r| r.get("ok"))
+        .and_then(|ok| ok.get("session"))
+        .filter(|s| !matches!(s, JsonValue::Null));
+
+    let status_obj = session.and_then(|s| s.get("status"));
+    let sess_status = status_obj
+        .and_then(|st| st.get("kind"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let has_outcome = status_obj
+        .and_then(|st| st.get("outcome"))
+        .is_some_and(|v| !matches!(v, JsonValue::Null));
+
+    match sess_status {
+        "running" | "stopping" => ReconcileInspectDecision::WatchRunning,
+        "closed" if has_outcome => ReconcileInspectDecision::FinalizeClosed,
+        // Without a live `ms.session.run` op in `State.ops`, `SessionDriver::reconcile` cannot
+        // respawn a persisted or outcome-less closed child, so mark it orphaned to release
+        // verifier pool slots cleanly instead of stranding the job.
+        "persisted" | "closed" => ReconcileInspectDecision::MarkOrphaned,
+        _ => ReconcileInspectDecision::MarkOrphaned,
+    }
+}
+
 pub fn reconcile_workers_on_restore(rt: &mut WorkbenchRuntime) {
     let st = WorkbenchState::load();
     let jobs = WorkbenchJobsState::load();
+    let live_run_ops = current_live_run_op_ids();
+    if let Some(ref ops) = live_run_ops {
+        let _ = rehydrate_live_run_ops_with(rt, &jobs, ops);
+    }
+
     let mut live_verify_ids = Vec::new();
     for job in jobs.active_jobs.values() {
         if !job.is_active() {
@@ -2221,7 +2447,10 @@ pub fn reconcile_workers_on_restore(rt: &mut WorkbenchRuntime) {
         if job.job_type == "verify" {
             live_verify_ids.push(json_str(&job.job_id));
         }
-        if !job.child_session_id.is_empty() && job.status != "queued" {
+    }
+
+    if let Some(ref ops) = live_run_ops {
+        for job in jobs_needing_restore_inspect(&jobs, ops) {
             if let Ok(insp_op) = submit_json(
                 "ms.session.inspect",
                 &json_obj([
@@ -2240,6 +2469,7 @@ pub fn reconcile_workers_on_restore(rt: &mut WorkbenchRuntime) {
             }
         }
     }
+
     let root_sid = effective_root_sid(rt, &st);
     let own_sid = session_id().unwrap_or_else(|| root_sid.clone());
     if let Ok(rec_op) = submit_json(
@@ -2276,63 +2506,72 @@ pub fn handle_reconcile_inspect_io(
         .get("child_session_id")
         .and_then(JsonValue::as_str)
         .unwrap_or("");
-    let sess_status = frame
-        .get("outcome")
-        .and_then(|o| o.get("res"))
-        .and_then(|r| r.get("ok"))
-        .and_then(|ok| ok.get("session"))
-        .and_then(|s| s.get("status"))
-        .and_then(|st| st.get("kind"))
-        .and_then(JsonValue::as_str)
-        .unwrap_or("");
 
     let mut jobs = WorkbenchJobsState::load();
-    if sess_status == "running" {
-        if let Ok(watch_op) = submit_json(
-            "ms.session.watch",
-            &json_obj([
-                (
-                    "scope",
-                    json_obj([
-                        ("kind", json_str("session")),
-                        ("session_id", json_str(child_sid)),
-                    ]),
-                ),
-                ("after_seq", json_u64(0)),
-            ]),
-        ) {
-            let watch_wire = watch_op.to_wire();
-            if let Some(j) = jobs.active_jobs.get_mut(job_id) {
-                j.active_op_id = Some(watch_wire.clone());
-                jobs.save();
-            }
-            rt.in_flight_ops.insert(
-                watch_wire,
-                json_obj([
-                    ("kind", json_str("reconcile_watch")),
-                    ("job_id", json_str(job_id)),
-                    ("child_session_id", json_str(child_sid)),
+    let Some(job_snapshot) = jobs.active_jobs.get(job_id).cloned() else {
+        rt.save();
+        return true;
+    };
+    if !job_snapshot.is_active() {
+        rt.save();
+        return true;
+    }
+
+    let live_run_ops = current_live_run_op_ids();
+    match classify_reconcile_inspect_frame(frame, &job_snapshot, live_run_ops.as_ref()) {
+        ReconcileInspectDecision::Preserve => {
+            // Reconciled `ms.session.run` owns this job (or `ops_json()` errored, failing safe);
+            // keep `job.status` and `job.active_op_id` intact.
+        }
+        ReconcileInspectDecision::WatchRunning => {
+            if let Ok(watch_op) = submit_json(
+                "ms.session.watch",
+                &json_obj([
+                    (
+                        "scope",
+                        json_obj([
+                            ("kind", json_str("session")),
+                            ("session_id", json_str(child_sid)),
+                        ]),
+                    ),
+                    ("after_seq", json_u64(0)),
                 ]),
-            );
+            ) {
+                // Track watch_wire strictly in ephemeral `rt.in_flight_ops`; NEVER overwrite
+                // `job.active_op_id` (which must preserve the `ms.session.run` op for
+                // `ms.resolve_owned_child`, `handle_session_run_io`, and `cancel_session`).
+                rt.in_flight_ops.insert(
+                    watch_op.to_wire(),
+                    json_obj([
+                        ("kind", json_str("reconcile_watch")),
+                        ("job_id", json_str(job_id)),
+                        ("child_session_id", json_str(child_sid)),
+                    ]),
+                );
+            }
         }
-    } else if sess_status == "closed" {
-        let outcome = frame
-            .get("outcome")
-            .and_then(|o| o.get("res"))
-            .and_then(|r| r.get("ok"))
-            .and_then(|ok| ok.get("session"))
-            .and_then(|s| s.get("status"))
-            .and_then(|st| st.get("outcome"));
-        finalize_reconciled_job(job_id, "completed", outcome, rt);
-    } else if let Some(j) = jobs.active_jobs.get_mut(job_id) {
-        j.status = String::from("orphaned");
-        j.active_op_id = None;
-        if j.job_type == "verify" {
-            release_verifier_slot(job_id, rt);
+        ReconcileInspectDecision::FinalizeClosed => {
+            let outcome = frame
+                .get("outcome")
+                .and_then(|o| o.get("res"))
+                .and_then(|r| r.get("ok"))
+                .and_then(|ok| ok.get("session"))
+                .and_then(|s| s.get("status"))
+                .and_then(|st| st.get("outcome"));
+            finalize_reconciled_job(job_id, "completed", outcome, rt);
         }
-        jobs.save();
-        let mut st = WorkbenchState::load();
-        request_panel_refresh(&mut st, rt, false, false, false);
+        ReconcileInspectDecision::MarkOrphaned => {
+            if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+                j.status = String::from("orphaned");
+                j.active_op_id = None;
+                if j.job_type == "verify" {
+                    release_verifier_slot(job_id, rt);
+                }
+                jobs.save();
+                let mut st = WorkbenchState::load();
+                request_panel_refresh(&mut st, rt, false, false, false);
+            }
+        }
     }
     rt.save();
     true
@@ -2783,4 +3022,163 @@ pub fn resolve_owned_child(fold_env: &JsonValue, jobs: &WorkbenchJobsState) -> J
         }
     }
     JsonValue::Null
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_job(active_op_id: Option<&str>) -> WorkerJobRecord {
+        WorkerJobRecord {
+            job_id: String::from("sciver_001"),
+            job_type: String::from("verify"),
+            source_id: String::from("src_01"),
+            source_label: String::from("src_01"),
+            child_session_id: String::from("verif_01"),
+            status: String::from("running"),
+            notes: String::new(),
+            profile: String::new(),
+            buffer_kind: String::new(),
+            text_sha256: String::new(),
+            question_count: 0,
+            is_resume: false,
+            contract_seq: 1,
+            active_op_id: active_op_id.map(String::from),
+            summary: String::new(),
+            error: String::new(),
+            created_seq: 1,
+            finished_seq: None,
+        }
+    }
+
+    fn status_frame(session_json: &str) -> JsonValue {
+        parse_json_str(&format!(
+            r#"{{"kind":"terminal","outcome":{{"status":"completed","res":{{"ok":{{"kind":"status","session":{session_json}}}}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn classify_reconcile_inspect_ops_json_error_fails_safe_to_preserve() {
+        let job = sample_job(Some("1:50"));
+        let frames = [
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"running"}}"#),
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"stopping"}}"#),
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"persisted"}}"#),
+            status_frame(
+                r#"{"session_id":"verif_01","persisted":true,"status":{"kind":"closed","persisted":true}}"#,
+            ),
+            status_frame(
+                r#"{"session_id":"verif_01","status":{"kind":"closed","outcome":{"output_base64":"AA=="}}}"#,
+            ),
+            status_frame("null"),
+        ];
+        for frame in &frames {
+            assert_eq!(
+                classify_reconcile_inspect_frame(frame, &job, None),
+                ReconcileInspectDecision::Preserve
+            );
+        }
+    }
+
+    #[test]
+    fn classify_reconcile_inspect_live_run_op_always_preserves() {
+        let job = sample_job(Some("1:50"));
+        let live_ops = BTreeSet::from([String::from("1:50")]);
+        let frames = [
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"running"}}"#),
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"stopping"}}"#),
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"persisted"}}"#),
+            status_frame(
+                r#"{"session_id":"verif_01","persisted":true,"active_owner":{"parent_id":"p","op_id":"1:50"},"status":{"kind":"closed","persisted":true}}"#,
+            ),
+            status_frame(
+                r#"{"session_id":"verif_01","status":{"kind":"closed","outcome":{"output_base64":"AA=="}}}"#,
+            ),
+            status_frame("null"),
+        ];
+        for frame in &frames {
+            assert_eq!(
+                classify_reconcile_inspect_frame(frame, &job, Some(&live_ops)),
+                ReconcileInspectDecision::Preserve
+            );
+        }
+    }
+
+    #[test]
+    fn classify_reconcile_inspect_without_live_run_op_handles_all_child_states() {
+        let job = sample_job(Some("1:52"));
+        let empty_ops = BTreeSet::new();
+        let other_live_ops = BTreeSet::from([String::from("1:99")]);
+
+        for live_ops in [&empty_ops, &other_live_ops] {
+            // Running or stopping without a live run op -> WatchRunning to observe subsequent Closed
+            let f_running =
+                status_frame(r#"{"session_id":"verif_01","status":{"kind":"running"}}"#);
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_running, &job, Some(live_ops)),
+                ReconcileInspectDecision::WatchRunning
+            );
+
+            let f_stopping =
+                status_frame(r#"{"session_id":"verif_01","status":{"kind":"stopping"}}"#);
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_stopping, &job, Some(live_ops)),
+                ReconcileInspectDecision::WatchRunning
+            );
+
+            // Persisted without a live run op -> MarkOrphaned (reconcile cannot respawn it)
+            let f_persisted =
+                status_frame(r#"{"session_id":"verif_01","status":{"kind":"persisted"}}"#);
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_persisted, &job, Some(live_ops)),
+                ReconcileInspectDecision::MarkOrphaned
+            );
+
+            // Outcome-less closed (even with persisted:true / active_owner) -> MarkOrphaned
+            let f_closed_persisted_no_outcome = status_frame(
+                r#"{"session_id":"verif_01","persisted":true,"active_owner":{"parent_id":"p","op_id":"1:52"},"status":{"kind":"closed","persisted":true}}"#,
+            );
+            assert_eq!(
+                classify_reconcile_inspect_frame(
+                    &f_closed_persisted_no_outcome,
+                    &job,
+                    Some(live_ops)
+                ),
+                ReconcileInspectDecision::MarkOrphaned
+            );
+
+            let f_closed_no_outcome =
+                status_frame(r#"{"session_id":"verif_01","status":{"kind":"closed"}}"#);
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_closed_no_outcome, &job, Some(live_ops)),
+                ReconcileInspectDecision::MarkOrphaned
+            );
+
+            // Closed with an outcome -> FinalizeClosed
+            let f_closed_with_outcome = status_frame(
+                r#"{"session_id":"verif_01","status":{"kind":"closed","persisted":true,"outcome":{"output_base64":"AA=="}}}"#,
+            );
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_closed_with_outcome, &job, Some(live_ops)),
+                ReconcileInspectDecision::FinalizeClosed
+            );
+
+            // Absent / null session -> MarkOrphaned
+            let f_null = status_frame("null");
+            assert_eq!(
+                classify_reconcile_inspect_frame(&f_null, &job, Some(live_ops)),
+                ReconcileInspectDecision::MarkOrphaned
+            );
+        }
+
+        // Job with no active_op_id also classifies as has_live_run_op == false
+        let no_op_job = sample_job(None);
+        let f_persisted =
+            status_frame(r#"{"session_id":"verif_01","status":{"kind":"persisted"}}"#);
+        assert_eq!(
+            classify_reconcile_inspect_frame(&f_persisted, &no_op_job, Some(&other_live_ops)),
+            ReconcileInspectDecision::MarkOrphaned
+        );
+    }
 }

@@ -27,7 +27,7 @@ pub mod workers;
 use azo_plugin_sdk::{
     ABI_VERSION, CONTROL_CONTINUE, CONTROL_STOP, HOST_CAP_TRANSFORM_PROJECTED_ITEMS_BATCH,
     JsonValue, UniqueId, cancel, decode_base64, emit_json, json_obj, json_str, json_u64,
-    parse_json, query_json, read_input, register_input_has_capability, session_context,
+    ops_json, parse_json, query_json, read_input, register_input_has_capability, session_context,
     session_id, submit_json, write_error, write_output_json,
 };
 
@@ -172,6 +172,7 @@ pub fn build_registration_for_mode_with_caps(
                         json_str("kernel.session_stopping"),
                         json_str("l1.tools.start"),
                         json_str("l1.tools.cancel"),
+                        json_str("kernel.pipeline_reloaded"),
                     ]),
                 ),
                 (
@@ -275,6 +276,7 @@ pub fn build_registration_for_mode_with_caps(
                         json_str("l1.llm.finished"),
                         json_str("l1.transcript.updated"),
                         json_str("l2.session_control.cancel_session"),
+                        json_str("kernel.pipeline_reloaded"),
                     ]),
                 ),
                 ("on_io", coordinator_emits_and_io()),
@@ -536,6 +538,134 @@ fn submit_science_startup_cas_sync(
     }
 }
 
+/// Returns `true` for `rt.in_flight_ops` kinds backed by survivable `ms.session.run` effects.
+pub fn is_survivable_in_flight_kind(kind: &str) -> bool {
+    matches!(kind, "verify_session_run" | "ask_session_run")
+}
+
+/// Extracts the `kernel.session_stopping` shutdown mode (`"leave"` vs `"terminate"`) from the
+/// WASM message payload (which `azo-core` serializes as a JSON string `"leave"` / `"terminate"`,
+/// with defensive fallback for `{"mode": "..."}` objects).
+pub fn stopping_mode_from_payload(payload: &JsonValue) -> &str {
+    payload
+        .as_str()
+        .or_else(|| payload.get("mode").and_then(JsonValue::as_str))
+        .unwrap_or("terminate")
+}
+
+/// Determines which ops to cancel during `kernel.session_stopping` and updates `rt.in_flight_ops`.
+///
+/// Under `mode == "leave"` (parent `/suspend` or binary `/reload`), survivable `ms.session.run`
+/// ops (`verify_session_run`, `ask_session_run`) are NOT cancelled so running `science-verifier`
+/// and `science-reader` children detach and re-attach cleanly. Volatile ops are still cancelled.
+/// Under `mode == "terminate"` (or unknown), all in-flight ops and any active durable job
+/// `active_op_id`s are returned for cancellation.
+pub fn collect_ops_to_cancel_on_stopping(
+    rt: &mut WorkbenchRuntime,
+    jobs: Option<&WorkbenchJobsState>,
+    mode: &str,
+) -> Vec<UniqueId> {
+    let is_leave = mode == "leave";
+    let mut to_cancel = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    let all_ops: Vec<(String, JsonValue)> = rt
+        .in_flight_ops
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    if is_leave {
+        rt.in_flight_ops.retain(|_, meta| {
+            let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+            is_survivable_in_flight_kind(kind)
+        });
+    } else {
+        rt.in_flight_ops.clear();
+    }
+
+    for (op_wire, meta) in all_ops {
+        let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+        if is_leave && is_survivable_in_flight_kind(kind) {
+            continue;
+        }
+        if let Some(uid) = UniqueId::from_wire(&op_wire)
+            && seen.insert(uid)
+        {
+            to_cancel.push(uid);
+        }
+    }
+
+    if !is_leave
+        && let Some(jobs) = jobs
+    {
+        for job in jobs.active_jobs.values() {
+            if job.is_active()
+                && let Some(op_wire) = job.active_op_id.as_deref()
+                && let Some(uid) = UniqueId::from_wire(op_wire)
+                && seen.insert(uid)
+            {
+                to_cancel.push(uid);
+            }
+        }
+    }
+
+    to_cancel
+}
+
+/// Retains only `rt.in_flight_ops` entries that are still genuinely live in the host kernel
+/// (e.g., `verify_ingest_cas` / `verify_pool_release` / `record_reader_run` submitted during
+/// reconciled `ms.session.run` terminal pumping right before `SessionStarted(Restored)` or
+/// `PipelineReloaded`).
+pub fn prune_stale_in_flight_ops_with(
+    rt: &mut WorkbenchRuntime,
+    live_ops: Option<&std::collections::BTreeSet<String>>,
+) {
+    if let Some(live) = live_ops {
+        rt.in_flight_ops.retain(|op_wire, _| live.contains(op_wire));
+    } else {
+        rt.in_flight_ops.retain(|_, meta| {
+            let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
+            matches!(
+                kind,
+                "verify_session_run"
+                    | "ask_session_run"
+                    | "verify_ingest_cas"
+                    | "verify_pool_release"
+                    | "record_reader_run"
+            )
+        });
+    }
+}
+
+fn prune_stale_in_flight_ops(rt: &mut WorkbenchRuntime) {
+    let live_ops = ops_json().ok().map(|v| {
+        let mut set = std::collections::BTreeSet::new();
+        if let Some(arr) = v.as_array() {
+            for entry in arr {
+                if let Some(op_id) = entry.get("op_id").and_then(JsonValue::as_str)
+                    && !op_id.is_empty()
+                {
+                    set.insert(op_id.to_string());
+                }
+            }
+        }
+        set
+    });
+    prune_stale_in_flight_ops_with(rt, live_ops.as_ref());
+}
+
+/// Refreshes RLM bridge mode flags (`mode`, `is_rlm_bridge`, `rlm_readonly`) on start or live
+/// `/mode` switch (`subagent` <-> `subagent_readonly`) via `kernel.pipeline_reloaded`.
+pub fn apply_rlm_bridge_mode_refresh(rt: &mut WorkbenchRuntime, mode: &str) {
+    rt.stopping = false;
+    rt.mode = mode.to_string();
+    rt.is_rlm_bridge = true;
+    rt.rlm_readonly = mode == MODE_SUBAGENT_READONLY;
+    rt.rlm_binding_checked = false;
+    rt.rlm_science_bound = false;
+}
+
 fn bootstrap_science_coordinator(origin: &str) {
     let mut st = WorkbenchState::load();
     let mut rt = WorkbenchRuntime::load();
@@ -544,7 +674,7 @@ fn bootstrap_science_coordinator(origin: &str) {
     rt.mode = String::from(MODE_SCIENCE);
     rt.is_rlm_bridge = false;
     rt.rlm_readonly = false;
-    rt.in_flight_ops.clear();
+    prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
     rt.active_scans.clear();
     rt.llm_call_to_scan.clear();
@@ -619,6 +749,7 @@ fn bootstrap_science_coordinator(origin: &str) {
     }
 
     if origin == "reloaded" {
+        workers::rehydrate_live_run_ops(&mut rt);
         let jobs = WorkbenchJobsState::load();
         if jobs
             .active_jobs
@@ -643,21 +774,30 @@ fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
                 .and_then(JsonValue::as_str)
         })
         .unwrap_or("fresh");
+    bootstrap_rlm_bridge(mode, origin);
+}
+
+fn bootstrap_rlm_bridge(mode: &str, origin: &str) {
     let mut rt = WorkbenchRuntime::load();
-    rt.stopping = false;
-    rt.mode = mode.to_string();
-    rt.is_rlm_bridge = true;
-    rt.rlm_readonly = mode == MODE_SUBAGENT_READONLY;
-    rt.rlm_binding_checked = false;
-    rt.rlm_science_bound = false;
-    rt.in_flight_ops.clear();
+    apply_rlm_bridge_mode_refresh(&mut rt, mode);
+    prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
+    rt.active_scans.clear();
+    rt.llm_call_to_scan.clear();
+    rt.verifier_drain_timer_op = None;
+    rt.parent_transcript_inflight_op = None;
+    if origin == "reloaded" {
+        workers::rehydrate_live_run_ops(&mut rt);
+    }
 
     let (_parent_sid, root_sid) = tools::resolve_reader_parent_and_root_sids();
     if root_sid.is_empty() {
         rt.rlm_binding_checked = true;
         rt.rlm_science_bound = false;
         rt.save();
+        if origin == "reloaded" {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     }
 
@@ -675,6 +815,7 @@ fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
                 json_obj([
                     ("kind", json_str("bridge_resolve_binding")),
                     ("restored", JsonValue::Bool(origin == "restored")),
+                    ("reloaded", JsonValue::Bool(origin == "reloaded")),
                 ]),
             );
             rt.save();
@@ -683,19 +824,30 @@ fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
             rt.rlm_binding_checked = true;
             rt.rlm_science_bound = false;
             rt.save();
+            if origin == "reloaded" {
+                let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+            }
         }
     }
 }
 
-fn on_reader_session_started() {
+fn on_reader_session_started(is_reload: bool) {
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = false;
     rt.mode = String::from(MODE_READER);
-    rt.in_flight_ops.clear();
+    prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
+    rt.reader_hydrating = false;
+    rt.reader_hydrated = false;
+    rt.reader_hydrated_header.clear();
+    rt.reader_hydrated_source_text.clear();
+    rt.reader_interactive = false;
 
     let Ok(meta) = query_json("ms.current_meta", &JsonValue::Null) else {
         rt.save();
+        if is_reload {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     };
     let Some(b64) = meta
@@ -704,14 +856,23 @@ fn on_reader_session_started() {
         .and_then(JsonValue::as_str)
     else {
         rt.save();
+        if is_reload {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     };
     let Ok(bytes) = decode_base64(b64) else {
         rt.save();
+        if is_reload {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     };
     let Ok(spec) = parse_json(&bytes) else {
         rt.save();
+        if is_reload {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     };
 
@@ -731,11 +892,12 @@ fn on_reader_session_started() {
         .get("interactive")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
-    if let Some(profile) = spec
-        .get("profile")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !is_reload
+        && let Some(profile) = spec
+            .get("profile")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         let _ = emit_json(
             "l1.config.set",
@@ -752,6 +914,9 @@ fn on_reader_session_started() {
 
     if source_id.is_empty() {
         rt.save();
+        if is_reload {
+            let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+        }
         return;
     }
 
@@ -775,23 +940,34 @@ fn on_reader_session_started() {
         Err(_) => {
             rt.reader_hydrating = false;
             rt.save();
+            if is_reload {
+                let _ = emit_json("l1.turn.pacing_check", &JsonValue::Null);
+            }
         }
     }
 }
 
-fn on_session_stopping() {
+fn on_session_stopping(payload: &JsonValue) {
+    let mode = stopping_mode_from_payload(payload);
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = true;
-    for op_wire in rt.in_flight_ops.keys().cloned().collect::<Vec<_>>() {
-        if let Some(uid) = UniqueId::from_wire(&op_wire) {
-            let _ = cancel(uid);
-        }
+    let jobs = if mode == "leave" {
+        None
+    } else {
+        Some(WorkbenchJobsState::load())
+    };
+    let ops_to_cancel = collect_ops_to_cancel_on_stopping(&mut rt, jobs.as_ref(), mode);
+    for uid in ops_to_cancel {
+        let _ = cancel(uid);
     }
     let scan_keys: Vec<String> = rt.active_scans.keys().cloned().collect();
     for rk in scan_keys {
         let _ = scanner::cancel_scan_jobs(&mut rt, &rk);
     }
-    rt.in_flight_ops.clear();
+    rt.verifier_drain_timer_op = None;
+    rt.parent_transcript_inflight_op = None;
+    rt.detail_inflight_by_slot.clear();
+    rt.widget_page_inflight.clear();
     rt.save();
 }
 
@@ -1251,6 +1427,20 @@ fn dispatch_coordinator_io(eff_idx: i32, op_id: UniqueId, frame: &JsonValue) -> 
                             .unwrap_or(false)
                         {
                             workers::reconcile_workers_on_restore(&mut rt);
+                        } else if meta
+                            .get("reloaded")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false)
+                        {
+                            workers::rehydrate_live_run_ops(&mut rt);
+                            let jobs = WorkbenchJobsState::load();
+                            if jobs
+                                .active_jobs
+                                .values()
+                                .any(|j| j.job_type == "verify" && j.status == "queued")
+                            {
+                                workers::arm_verifier_drain_timer(&mut rt, true);
+                            }
                         }
                     } else {
                         rt.rlm_science_bound = false;
@@ -1448,17 +1638,21 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
         MODE_VERIFIER => CONTROL_CONTINUE,
         MODE_READER => match (comp_idx, msg_idx) {
             (0, 0) => {
-                on_reader_session_started();
+                on_reader_session_started(false);
                 CONTROL_CONTINUE
             }
             (0, 1) => {
-                on_session_stopping();
+                on_session_stopping(&payload);
                 CONTROL_CONTINUE
             }
             (0, 2) => tools::handle_buffer_guard_tool_start(&payload, MODE_READER),
             (0, 3) => {
                 let mut rt = WorkbenchRuntime::load();
                 tools::handle_tool_cancel(&payload, &mut rt);
+                CONTROL_CONTINUE
+            }
+            (0, 4) => {
+                on_reader_session_started(true);
                 CONTROL_CONTINUE
             }
             _ => CONTROL_CONTINUE,
@@ -1470,7 +1664,7 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                 CONTROL_CONTINUE
             }
             (1, 1) => {
-                on_session_stopping();
+                on_session_stopping(&payload);
                 CONTROL_CONTINUE
             }
             (1, 2) => tools::handle_tool_start(&payload),
@@ -1497,6 +1691,10 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                     CONTROL_CONTINUE
                 }
             }
+            (1, 7) => {
+                bootstrap_rlm_bridge(&mode, "reloaded");
+                CONTROL_CONTINUE
+            }
             _ => CONTROL_CONTINUE,
         },
         // science / default
@@ -1507,7 +1705,7 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
                 CONTROL_CONTINUE
             }
             (1, 1) => {
-                on_session_stopping();
+                on_session_stopping(&payload);
                 CONTROL_CONTINUE
             }
             (1, 2) => tools::handle_tool_start(&payload),
@@ -1896,7 +2094,16 @@ mod tests {
         assert_eq!(r_feats[0].get("id").unwrap().as_str(), Some("science_reader"));
         let r_comp = &r_feats[0].get("components").unwrap().as_array().unwrap()[0];
         assert_eq!(r_comp.get("on_queries").unwrap().as_array().unwrap().len(), 5);
-        assert_eq!(r_comp.get("on_messages").unwrap().as_array().unwrap().len(), 4);
+        let r_msgs: Vec<&str> = r_comp
+            .get("on_messages")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert_eq!(r_msgs.len(), 5);
+        assert!(r_msgs.contains(&"kernel.pipeline_reloaded"));
 
         // 4 & 5. subagent & subagent_readonly
         for sub_mode in [MODE_SUBAGENT, MODE_SUBAGENT_READONLY] {
@@ -1908,6 +2115,15 @@ mod tests {
             );
             let s_comps = s_feats[0].get("components").unwrap().as_array().unwrap();
             assert_eq!(s_comps.len(), 2);
+            let s_msgs: Vec<&str> = s_comps[1]
+                .get("on_messages")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .collect();
+            assert!(s_msgs.contains(&"kernel.pipeline_reloaded"));
             // Must include l1.turn.blockers for cache-safe turn-1 binding resolution
             let qids: Vec<&str> = s_comps[1]
                 .get("on_queries")
@@ -2586,5 +2802,433 @@ mod tests {
                 .and_then(JsonValue::as_i64),
             Some(0)
         );
+    }
+
+    #[test]
+    fn session_stopping_leave_preserves_survivable_runs_and_terminate_cancels_all() {
+        assert_eq!(stopping_mode_from_payload(&json_str("leave")), "leave");
+        assert_eq!(
+            stopping_mode_from_payload(&json_str("terminate")),
+            "terminate"
+        );
+        assert_eq!(
+            stopping_mode_from_payload(&json_obj([("mode", json_str("leave"))])),
+            "leave"
+        );
+        assert_eq!(
+            stopping_mode_from_payload(&JsonValue::Null),
+            "terminate"
+        );
+
+        let mut rt = WorkbenchRuntime::default();
+        rt.in_flight_ops.insert(
+            String::from("1:10"),
+            json_obj([("kind", json_str("verify_session_run")), ("job_id", json_str("sciver_001"))]),
+        );
+        rt.in_flight_ops.insert(
+            String::from("1:11"),
+            json_obj([("kind", json_str("ask_session_run")), ("job_id", json_str("sciask_002"))]),
+        );
+        rt.in_flight_ops.insert(
+            String::from("1:12"),
+            json_obj([("kind", json_str("startup_cas_sync"))]),
+        );
+        rt.in_flight_ops.insert(
+            String::from("1:13"),
+            json_obj([("kind", json_str("verifier_drain_timer"))]),
+        );
+
+        let mut jobs = WorkbenchJobsState::default();
+        jobs.active_jobs.insert(
+            String::from("sciver_001"),
+            state::WorkerJobRecord {
+                job_id: String::from("sciver_001"),
+                job_type: String::from("verify"),
+                source_id: String::from("src_01"),
+                source_label: String::from("src_01"),
+                child_session_id: String::from("verif_001"),
+                status: String::from("running"),
+                notes: String::new(),
+                profile: String::new(),
+                buffer_kind: String::new(),
+                text_sha256: String::new(),
+                question_count: 0,
+                is_resume: false,
+                contract_seq: 1,
+                active_op_id: Some(String::from("1:10")),
+                summary: String::new(),
+                error: String::new(),
+                created_seq: 1,
+                finished_seq: None,
+            },
+        );
+        // Reconciled job present only in durable state (not in ephemeral rt.in_flight_ops)
+        jobs.active_jobs.insert(
+            String::from("sciask_003"),
+            state::WorkerJobRecord {
+                job_id: String::from("sciask_003"),
+                job_type: String::from("ask"),
+                source_id: String::from("src_03"),
+                source_label: String::from("src_03"),
+                child_session_id: String::from("read_003"),
+                status: String::from("running"),
+                notes: String::new(),
+                profile: String::new(),
+                buffer_kind: String::from("fulltext"),
+                text_sha256: String::from("deadbeef"),
+                question_count: 2,
+                is_resume: false,
+                contract_seq: 1,
+                active_op_id: Some(String::from("2:99")),
+                summary: String::new(),
+                error: String::new(),
+                created_seq: 2,
+                finished_seq: None,
+            },
+        );
+
+        // 1. Leave: cancel ONLY volatile ops; preserve survivable ms.session.run ops!
+        let mut rt_leave = rt.clone();
+        let cancelled_leave =
+            collect_ops_to_cancel_on_stopping(&mut rt_leave, Some(&jobs), "leave");
+        let leave_wires: BTreeSet<String> = cancelled_leave.iter().map(UniqueId::to_wire).collect();
+        assert_eq!(
+            leave_wires,
+            BTreeSet::from([String::from("1:12"), String::from("1:13")])
+        );
+        assert!(rt_leave.in_flight_ops.contains_key("1:10"));
+        assert!(rt_leave.in_flight_ops.contains_key("1:11"));
+        assert!(!rt_leave.in_flight_ops.contains_key("1:12"));
+        assert!(!rt_leave.in_flight_ops.contains_key("1:13"));
+
+        // 2. Terminate: cancel EVERY in-flight op PLUS durable reconciled job active_op_ids!
+        let mut rt_term = rt.clone();
+        let cancelled_term =
+            collect_ops_to_cancel_on_stopping(&mut rt_term, Some(&jobs), "terminate");
+        let term_wires: BTreeSet<String> = cancelled_term.iter().map(UniqueId::to_wire).collect();
+        assert_eq!(
+            term_wires,
+            BTreeSet::from([
+                String::from("1:10"),
+                String::from("1:11"),
+                String::from("1:12"),
+                String::from("1:13"),
+                String::from("2:99"),
+            ])
+        );
+        assert!(rt_term.in_flight_ops.is_empty());
+
+        // 3. Post-reconcile bootstrap keeps live post-reconcile ops while pruning stale ops
+        let mut rt_prune = WorkbenchRuntime::default();
+        rt_prune.in_flight_ops.insert(
+            String::from("3:1"),
+            json_obj([("kind", json_str("verify_ingest_cas"))]),
+        );
+        rt_prune.in_flight_ops.insert(
+            String::from("3:2"),
+            json_obj([("kind", json_str("render_panels"))]),
+        );
+        let live = BTreeSet::from([String::from("3:1")]);
+        prune_stale_in_flight_ops_with(&mut rt_prune, Some(&live));
+        assert!(rt_prune.in_flight_ops.contains_key("3:1"));
+        assert!(!rt_prune.in_flight_ops.contains_key("3:2"));
+    }
+
+    #[test]
+    fn session_run_io_falls_back_to_durable_jobs_state_after_reload_or_restore() {
+        let mut jobs = WorkbenchJobsState::default();
+        jobs.active_jobs.insert(
+            String::from("sciver_001"),
+            state::WorkerJobRecord {
+                job_id: String::from("sciver_001"),
+                job_type: String::from("verify"),
+                source_id: String::from("src_01"),
+                source_label: String::from("src_01"),
+                child_session_id: String::from("verif_aaa"),
+                status: String::from("running"),
+                notes: String::new(),
+                profile: String::new(),
+                buffer_kind: String::new(),
+                text_sha256: String::new(),
+                question_count: 0,
+                is_resume: false,
+                contract_seq: 1,
+                active_op_id: Some(String::from("4:10")),
+                summary: String::new(),
+                error: String::new(),
+                created_seq: 1,
+                finished_seq: None,
+            },
+        );
+        jobs.active_jobs.insert(
+            String::from("sciask_002"),
+            state::WorkerJobRecord {
+                job_id: String::from("sciask_002"),
+                job_type: String::from("ask"),
+                source_id: String::from("src_02"),
+                source_label: String::from("src_02"),
+                child_session_id: String::from("read_bbb"),
+                status: String::from("running"),
+                notes: String::new(),
+                profile: String::new(),
+                buffer_kind: String::from("fulltext"),
+                text_sha256: String::from("sha256_abc"),
+                question_count: 3,
+                is_resume: true,
+                contract_seq: 2,
+                active_op_id: Some(String::from("4:11")),
+                summary: String::new(),
+                error: String::new(),
+                created_seq: 2,
+                finished_seq: None,
+            },
+        );
+
+        // Ephemeral rt.in_flight_ops is empty after /reload or /suspend -> --resume
+        let mut rt = WorkbenchRuntime::default();
+
+        let ver_meta = workers::resolve_session_run_meta("4:10", &mut rt, &jobs)
+            .expect("verify job must resolve from durable WorkbenchJobsState");
+        assert_eq!(ver_meta.get("kind").and_then(JsonValue::as_str), Some("verify_session_run"));
+        assert_eq!(ver_meta.get("job_id").and_then(JsonValue::as_str), Some("sciver_001"));
+        assert_eq!(ver_meta.get("source_id").and_then(JsonValue::as_str), Some("src_01"));
+        assert_eq!(ver_meta.get("child_session_id").and_then(JsonValue::as_str), Some("verif_aaa"));
+
+        let ask_meta = workers::resolve_session_run_meta("4:11", &mut rt, &jobs)
+            .expect("ask job must resolve from durable WorkbenchJobsState");
+        assert_eq!(ask_meta.get("kind").and_then(JsonValue::as_str), Some("ask_session_run"));
+        assert_eq!(ask_meta.get("job_id").and_then(JsonValue::as_str), Some("sciask_002"));
+        assert_eq!(ask_meta.get("source_id").and_then(JsonValue::as_str), Some("src_02"));
+        assert_eq!(ask_meta.get("child_session_id").and_then(JsonValue::as_str), Some("read_bbb"));
+        assert_eq!(ask_meta.get("buffer_kind").and_then(JsonValue::as_str), Some("fulltext"));
+        assert_eq!(ask_meta.get("text_sha256").and_then(JsonValue::as_str), Some("sha256_abc"));
+        assert_eq!(ask_meta.get("question_count").and_then(JsonValue::as_u64), Some(3));
+        assert_eq!(ask_meta.get("contract_seq").and_then(JsonValue::as_u64), Some(2));
+
+        // Unknown op still returns None
+        assert!(workers::resolve_session_run_meta("9:99", &mut rt, &jobs).is_none());
+    }
+
+    #[test]
+    fn reconcile_workers_preserves_reconciled_runs_and_persisted_children() {
+        let ops_val = parse_json_str(
+            r#"[
+                {"op_id": "1:50", "owner": "science_workbench.coordinator", "effect_id": "ms.session.run", "cancelling": false},
+                {"op_id": "1:51", "owner": "science_workbench.coordinator", "effect_id": "science.store", "cancelling": false}
+            ]"#,
+        )
+        .unwrap();
+        let live_run_ops = workers::live_run_op_ids_from_ops_json(&ops_val);
+        assert_eq!(live_run_ops, BTreeSet::from([String::from("1:50")]));
+
+        let reconciled_job = state::WorkerJobRecord {
+            job_id: String::from("sciver_050"),
+            job_type: String::from("verify"),
+            source_id: String::from("src_50"),
+            source_label: String::from("src_50"),
+            child_session_id: String::from("verif_50"),
+            status: String::from("running"),
+            notes: String::new(),
+            profile: String::new(),
+            buffer_kind: String::new(),
+            text_sha256: String::new(),
+            question_count: 0,
+            is_resume: false,
+            contract_seq: 1,
+            active_op_id: Some(String::from("1:50")),
+            summary: String::new(),
+            error: String::new(),
+            created_seq: 1,
+            finished_seq: None,
+        };
+        let legacy_job = state::WorkerJobRecord {
+            job_id: String::from("sciask_052"),
+            job_type: String::from("ask"),
+            source_id: String::from("src_52"),
+            source_label: String::from("src_52"),
+            child_session_id: String::from("read_52"),
+            status: String::from("running"),
+            notes: String::new(),
+            profile: String::new(),
+            buffer_kind: String::from("fulltext"),
+            text_sha256: String::from("abc"),
+            question_count: 1,
+            is_resume: false,
+            contract_seq: 1,
+            active_op_id: Some(String::from("1:52")),
+            summary: String::new(),
+            error: String::new(),
+            created_seq: 2,
+            finished_seq: None,
+        };
+
+        let mut jobs = WorkbenchJobsState::default();
+        jobs.active_jobs
+            .insert(reconciled_job.job_id.clone(), reconciled_job.clone());
+        jobs.active_jobs
+            .insert(legacy_job.job_id.clone(), legacy_job.clone());
+
+        // Reconciled job is rehydrated into rt.in_flight_ops and skipped from ms.session.inspect
+        let mut rt = WorkbenchRuntime::default();
+        assert_eq!(workers::rehydrate_live_run_ops_with(&mut rt, &jobs, &live_run_ops), 1);
+        assert_eq!(
+            rt.in_flight_ops
+                .get("1:50")
+                .and_then(|m| m.get("kind"))
+                .and_then(JsonValue::as_str),
+            Some("verify_session_run")
+        );
+        let to_inspect = workers::jobs_needing_restore_inspect(&jobs, &live_run_ops);
+        assert_eq!(to_inspect.len(), 1);
+        assert_eq!(to_inspect[0].job_id, "sciask_052");
+
+        // Inspect decision matrix:
+        let empty_ops = BTreeSet::new();
+        let make_status = |session_json: &str| {
+            parse_json_str(&format!(
+                r#"{{"kind":"terminal","outcome":{{"status":"completed","res":{{"ok":{{"kind":"status","session":{session_json}}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+
+        // 1. `"persisted"` and outcome-less `"closed"` without a live run op MUST orphan (releasing slots)
+        let f_persisted = make_status(r#"{"session_id":"read_52","status":{"kind":"persisted"}}"#);
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_persisted, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::MarkOrphaned
+        );
+        let f_respawning = make_status(
+            r#"{"session_id":"read_52","persisted":true,"active_owner":{"parent_id":"p","op_id":"1:52"},"status":{"kind":"closed","persisted":true}}"#,
+        );
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_respawning, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::MarkOrphaned
+        );
+
+        // 2. `ops_json()` error (`None`) fails safe to Preserve
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_persisted, &legacy_job, None),
+            workers::ReconcileInspectDecision::Preserve
+        );
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_respawning, &legacy_job, None),
+            workers::ReconcileInspectDecision::Preserve
+        );
+
+        // 3. Live reconciled ms.session.run op MUST ALWAYS be preserved (even if inspect sees running/persisted/closed/null)
+        let f_running = make_status(r#"{"session_id":"verif_50","status":{"kind":"running"}}"#);
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(
+                &f_running,
+                &reconciled_job,
+                Some(&live_run_ops)
+            ),
+            workers::ReconcileInspectDecision::Preserve
+        );
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(
+                &f_persisted,
+                &reconciled_job,
+                Some(&live_run_ops)
+            ),
+            workers::ReconcileInspectDecision::Preserve
+        );
+        let f_null = make_status("null");
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_null, &reconciled_job, Some(&live_run_ops)),
+            workers::ReconcileInspectDecision::Preserve
+        );
+
+        // 4. Legacy running/stopping child (not in live_run_ops) watches without overwriting active_op_id
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_running, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::WatchRunning
+        );
+        let f_stopping = make_status(r#"{"session_id":"read_52","status":{"kind":"stopping"}}"#);
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_stopping, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::WatchRunning
+        );
+        assert_eq!(
+            workers::resolve_owned_child(
+                &json_obj([("input", json_str("1:50")), ("acc", JsonValue::Null)]),
+                &jobs
+            )
+            .get("session_id")
+            .and_then(JsonValue::as_str),
+            Some("verif_50")
+        );
+
+        // 5. Truly closed child with outcome (no live run op) finalizes; truly absent child orphans
+        let f_done = make_status(
+            r#"{"session_id":"read_52","status":{"kind":"closed","persisted":true,"outcome":{"output_base64":"AA=="}}}"#,
+        );
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_done, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::FinalizeClosed
+        );
+        assert_eq!(
+            workers::classify_reconcile_inspect_frame(&f_null, &legacy_job, Some(&empty_ops)),
+            workers::ReconcileInspectDecision::MarkOrphaned
+        );
+    }
+
+    #[test]
+    fn ask_source_resume_preserves_reader_param_and_bridge_mode_switch_refreshes_readonly() {
+        // Large paper (> DIRECT_LAUNCH_INLINE_BYTES): !inline_in_prompt -> ALWAYS includes PARAM_READER_SOURCE
+        let (inline_large, params_large) = workers::build_ask_session_params(
+            "Y29udHJhY3Q=",
+            "my-corpus",
+            "src_07",
+            "fulltext",
+            state::DIRECT_LAUNCH_INLINE_BYTES + 1,
+            "sess_parent",
+            "sess_root",
+        );
+        assert!(!inline_large);
+        assert!(params_large.contains_key(subagent_wire::PARAM_KEY_SUBAGENT_CONTRACT));
+        let b64 = params_large
+            .get(PARAM_READER_SOURCE)
+            .and_then(JsonValue::as_str)
+            .expect("PARAM_READER_SOURCE must be present when !inline_in_prompt");
+        let decoded = parse_json(&decode_base64(b64).unwrap()).unwrap();
+        assert_eq!(decoded.get("corpus_key").and_then(JsonValue::as_str), Some("my-corpus"));
+        assert_eq!(decoded.get("source_id").and_then(JsonValue::as_str), Some("src_07"));
+        assert_eq!(decoded.get("buffer_kind").and_then(JsonValue::as_str), Some("fulltext"));
+        assert_eq!(decoded.get("allow_abstract_only").and_then(JsonValue::as_bool), Some(false));
+
+        // Small paper (<= DIRECT_LAUNCH_INLINE_BYTES): inline_in_prompt -> omits PARAM_READER_SOURCE
+        let (inline_small, params_small) = workers::build_ask_session_params(
+            "Y29udHJhY3Q=",
+            "my-corpus",
+            "src_08",
+            "fulltext",
+            1024,
+            "sess_parent",
+            "sess_root",
+        );
+        assert!(inline_small);
+        assert!(params_small.contains_key(subagent_wire::PARAM_KEY_SUBAGENT_CONTRACT));
+        assert!(!params_small.contains_key(PARAM_READER_SOURCE));
+
+        // Live /mode switch on science_rlm_bridge refreshes rlm_readonly and resets binding state
+        let mut rt = WorkbenchRuntime::default();
+        apply_rlm_bridge_mode_refresh(&mut rt, MODE_SUBAGENT_READONLY);
+        assert!(rt.is_rlm_bridge);
+        assert!(rt.rlm_readonly);
+        assert!(!rt.rlm_binding_checked);
+        assert!(!rt.rlm_science_bound);
+        rt.rlm_binding_checked = true;
+        rt.rlm_science_bound = true;
+        assert_eq!(tools::build_tools_catalog(&rt).as_array().unwrap().len(), 5);
+
+        apply_rlm_bridge_mode_refresh(&mut rt, MODE_SUBAGENT);
+        assert!(rt.is_rlm_bridge);
+        assert!(!rt.rlm_readonly);
+        assert!(!rt.rlm_binding_checked);
+        assert!(!rt.rlm_science_bound);
+        rt.rlm_binding_checked = true;
+        rt.rlm_science_bound = true;
+        assert_eq!(tools::build_tools_catalog(&rt).as_array().unwrap().len(), 20);
     }
 }
