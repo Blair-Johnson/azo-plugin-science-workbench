@@ -1582,6 +1582,36 @@ pub fn resolve_session_run_meta(
         .and_then(session_run_meta_from_job)
 }
 
+/// Matches `azo-subagents/src/orchestrator.rs`: preserve durable active job state ONLY across
+/// graceful `ShutdownMode::Leave` when the `ms.session.run` op terminates as `cancelled` or
+/// `interrupted` and the job was NOT explicitly being cancelled (`"cancelling"`).
+pub fn should_preserve_session_run_on_leave(
+    stopping_mode: Option<&str>,
+    op_status: &str,
+    job_status: Option<&str>,
+) -> bool {
+    stopping_mode == Some("leave")
+        && matches!(op_status, "cancelled" | "interrupted")
+        && job_status != Some("cancelling")
+}
+
+/// Computes the effective terminal status for a `ms.session.run` job, ensuring that a
+/// `"cancelling"` job whose child stopped without publishing a result settles as `"cancelled"`
+/// while still allowing a child that won the result-before-stop race to settle as `"completed"`.
+pub fn effective_session_run_status<'a>(
+    op_status: &'a str,
+    was_cancelling: bool,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+) -> &'a str {
+    if op_status == "cancelled"
+        || (was_cancelling && (decoded.is_none() || op_status != "completed"))
+    {
+        "cancelled"
+    } else {
+        op_status
+    }
+}
+
 pub fn handle_session_run_io(
     op_id_str: &str,
     frame: &JsonValue,
@@ -1590,15 +1620,14 @@ pub fn handle_session_run_io(
     if frame.get("kind").and_then(JsonValue::as_str) != Some("terminal") {
         return true;
     }
-    let meta = match rt.in_flight_ops.remove(op_id_str) {
-        Some(m) => m,
-        None => {
-            let jobs = WorkbenchJobsState::load();
-            match resolve_session_run_meta(op_id_str, rt, &jobs) {
-                Some(m) => m,
-                None => return false,
-            }
-        }
+    let jobs = WorkbenchJobsState::load();
+    let Some(meta) = rt.in_flight_ops.get(op_id_str).cloned().or_else(|| {
+        jobs.active_jobs
+            .values()
+            .find(|job| job.active_op_id.as_deref() == Some(op_id_str))
+            .and_then(session_run_meta_from_job)
+    }) else {
+        return false;
     };
     let kind = meta.get("kind").and_then(JsonValue::as_str).unwrap_or("");
     let job_id = meta.get("job_id").and_then(JsonValue::as_str).unwrap_or("");
@@ -1613,6 +1642,14 @@ pub fn handle_session_run_io(
         .and_then(|o| o.get("status"))
         .and_then(JsonValue::as_str)
         .unwrap_or("");
+    let job_status = jobs.active_jobs.get(job_id).map(|j| j.status.as_str());
+
+    if should_preserve_session_run_on_leave(rt.stopping_mode.as_deref(), status, job_status) {
+        return true;
+    }
+
+    rt.in_flight_ops.remove(op_id_str);
+
     let run_ok = outcome
         .and_then(|o| o.get("res"))
         .and_then(|r| r.get("ok"));
@@ -1657,12 +1694,22 @@ pub fn handle_session_run_io(
         }
     }
 
+    let was_cancelling = job_status == Some("cancelling");
+    let effective_status = effective_session_run_status(status, was_cancelling, decoded.as_ref());
+
     if kind == "verify_session_run" {
-        finalize_verifier_run(job_id, source_id, status, run_ok, decoded.as_ref(), rt);
+        finalize_verifier_run(
+            job_id,
+            source_id,
+            effective_status,
+            run_ok,
+            decoded.as_ref(),
+            rt,
+        );
         return true;
     }
     if kind == "ask_session_run" {
-        finalize_reader_run(&meta, status, run_ok, decoded.as_ref(), rt);
+        finalize_reader_run(&meta, effective_status, run_ok, decoded.as_ref(), rt);
         return true;
     }
     false
@@ -1848,66 +1895,49 @@ pub fn format_verification_interrupt(
     lines.join("\n")
 }
 
-fn finalize_verifier_run(
+pub fn verifier_failure_reason(
+    op_status: &str,
+    run_ok: Option<&JsonValue>,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+) -> String {
+    if op_status == "cancelled" {
+        return String::from("Verification cancelled before completion.");
+    }
+    if decoded.is_some_and(|d| d.ok) {
+        return String::from(
+            "Verification worker exited without a valid JSON verification_report.",
+        );
+    }
+    decoded
+        .and_then(|d| d.error.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            run_ok
+                .and_then(|o| o.get("exit_reason"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(String::from)
+        .unwrap_or_else(|| String::from("Verification worker exited without a report."))
+}
+
+pub fn build_verifier_ingest_payload(
     job_id: &str,
     source_id: &str,
     op_status: &str,
     run_ok: Option<&JsonValue>,
     decoded: Option<&crate::subagent_wire::ChildResultWire>,
-    rt: &mut WorkbenchRuntime,
-) {
-    let st = WorkbenchState::load();
-    let parsed_report = if op_status != "cancelled"
-        && let Some(cr) = decoded
-        && cr.ok
-    {
-        cr.outputs
-            .get("verification_report")
-            .and_then(|raw| extract_verification_report_json(raw))
-    } else {
-        None
-    };
-
-    let mut jobs = WorkbenchJobsState::load();
-    if let Some(j) = jobs.active_jobs.get_mut(job_id) {
-        j.active_op_id = None;
-        j.finished_seq = Some(st.job_seq);
-        if op_status == "cancelled" {
-            j.status = String::from("cancelled");
-        } else if parsed_report.is_some() {
-            j.status = String::from("completed");
-            j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
-        } else {
-            j.status = String::from("failed");
-            j.error = if decoded.is_some_and(|d| d.ok) {
-                String::from(
-                    "Verifier worker finished without a valid JSON verification_report output.",
-                )
-            } else {
-                decoded
-                    .and_then(|d| d.error.clone())
-                    .or_else(|| {
-                        run_ok
-                            .and_then(|o| o.get("exit_reason"))
-                            .and_then(JsonValue::as_str)
-                            .map(String::from)
-                    })
-                    .unwrap_or_else(|| format!("Verifier worker {op_status}."))
-            };
-        }
-    }
-    jobs.prune_terminal_jobs();
-    jobs.save();
-
-    release_verifier_slot(job_id, rt);
-
-    // Build `ingest_verification` CAS mutation payload
+    parsed_report: Option<&JsonValue>,
+    cwd: &str,
+    rt: &WorkbenchRuntime,
+) -> BTreeMap<String, JsonValue> {
     let mut payload = BTreeMap::new();
     payload.insert("source_id".into(), json_str(source_id));
     payload.insert("job_id".into(), json_str(job_id));
-    let cwd = current_session_cwd();
     if !cwd.is_empty() {
-        payload.insert("cwd".into(), json_str(&cwd));
+        payload.insert("cwd".into(), json_str(cwd));
     }
     payload.insert("ocr_command".into(), json_str(&rt.config.ocr_command));
     payload.insert(
@@ -1951,15 +1981,7 @@ fn finalize_verifier_run(
         }
     } else {
         payload.insert("outcome".into(), json_str("failed"));
-        let err = if op_status == "cancelled" {
-            "Verification cancelled before completion."
-        } else if decoded.is_some_and(|d| d.ok) {
-            "Verification worker exited without a valid JSON verification_report."
-        } else {
-            decoded
-                .and_then(|d| d.error.as_deref())
-                .unwrap_or("Verification worker exited without a report.")
-        };
+        let err = verifier_failure_reason(op_status, run_ok, decoded);
         payload.insert("reason".into(), json_str(err));
         payload.insert(
             "fallback_status".into(),
@@ -1970,6 +1992,60 @@ fn finalize_verifier_run(
             }),
         );
     }
+    payload
+}
+
+fn finalize_verifier_run(
+    job_id: &str,
+    source_id: &str,
+    op_status: &str,
+    run_ok: Option<&JsonValue>,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+    rt: &mut WorkbenchRuntime,
+) {
+    let st = WorkbenchState::load();
+    let parsed_report = if op_status != "cancelled"
+        && let Some(cr) = decoded
+        && cr.ok
+    {
+        cr.outputs
+            .get("verification_report")
+            .and_then(|raw| extract_verification_report_json(raw))
+    } else {
+        None
+    };
+
+    let mut jobs = WorkbenchJobsState::load();
+    if let Some(j) = jobs.active_jobs.get_mut(job_id) {
+        j.active_op_id = None;
+        j.finished_seq = Some(st.job_seq);
+        if op_status == "cancelled" {
+            j.status = String::from("cancelled");
+        } else if parsed_report.is_some() {
+            j.status = String::from("completed");
+            j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
+        } else {
+            j.status = String::from("failed");
+            j.error = verifier_failure_reason(op_status, run_ok, decoded);
+        }
+    }
+    jobs.prune_terminal_jobs();
+    jobs.save();
+
+    release_verifier_slot(job_id, rt);
+
+    // Build `ingest_verification` CAS mutation payload
+    let cwd = current_session_cwd();
+    let payload = build_verifier_ingest_payload(
+        job_id,
+        source_id,
+        op_status,
+        run_ok,
+        decoded,
+        parsed_report.as_ref(),
+        &cwd,
+        rt,
+    );
 
     if let Ok(mut_op) = submit_json(
         EFFECT_SCIENCE_STORE,
@@ -2034,6 +2110,37 @@ pub fn handle_verify_ingest_cas_io(
         ]),
     );
     true
+}
+
+pub fn format_reader_non_ok_report(
+    source_id: &str,
+    job_id: &str,
+    op_status: &str,
+    run_ok: Option<&JsonValue>,
+    decoded: Option<&crate::subagent_wire::ChildResultWire>,
+) -> String {
+    if op_status == "cancelled" {
+        let reason = run_ok
+            .and_then(|o| o.get("exit_reason"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Reader worker cancelled before completion.");
+        return format!("[Science reader cancelled | {source_id} | job_id={job_id}]\n{reason}");
+    }
+    let err = decoded
+        .and_then(|d| d.error.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            run_ok
+                .and_then(|o| o.get("exit_reason"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("Reader worker failed.");
+    format!("[Science reader failed | {source_id} | job_id={job_id}]\nERROR: {err}")
 }
 
 fn finalize_reader_run(
@@ -2109,27 +2216,21 @@ fn finalize_reader_run(
             "[Science reader report | {source_id} | job_id={job_id} | buffer={buf_id}]\n\n{answers}"
         )
     } else {
-        let err = decoded
-            .and_then(|d| d.error.as_deref())
-            .or_else(|| {
-                run_ok
-                    .and_then(|o| o.get("exit_reason"))
-                    .and_then(JsonValue::as_str)
-            })
-            .unwrap_or("Reader worker failed.");
-        format!("[Science reader failed | {source_id} | job_id={job_id}]\nERROR: {err}")
+        format_reader_non_ok_report(source_id, job_id, op_status, run_ok, decoded)
+    };
+
+    let run_status = if op_status == "cancelled" {
+        "cancelled"
+    } else if ok {
+        "completed"
+    } else {
+        "failed"
     };
 
     if let Some(j) = jobs.active_jobs.get_mut(job_id) {
         j.active_op_id = None;
         j.finished_seq = Some(st.job_seq);
-        j.status = if op_status == "cancelled" {
-            String::from("cancelled")
-        } else if ok {
-            String::from("completed")
-        } else {
-            String::from("failed")
-        };
+        j.status = String::from(run_status);
         j.summary = decoded.map(|d| d.summary.clone()).unwrap_or_default();
         if !ok {
             j.error = report_body.clone();
@@ -2158,7 +2259,7 @@ fn finalize_reader_run(
                 json_obj([
                     ("source_id", json_str(source_id)),
                     ("job_id", json_str(job_id)),
-                    ("status", json_str(if ok { "completed" } else { "failed" })),
+                    ("status", json_str(run_status)),
                     ("buffer_kind", json_str(buffer_kind)),
                     ("question_count", json_u64(q_count)),
                     ("buffer_id", json_str(&report_buf_id)),
@@ -2639,7 +2740,7 @@ fn finalize_reconciled_job(
             job_id,
             &job.source_id,
             op_status,
-            None,
+            outcome_opt,
             decoded.as_ref(),
             rt,
         );
@@ -2653,7 +2754,7 @@ fn finalize_reconciled_job(
             ("question_count", json_u64(job.question_count)),
             ("contract_seq", json_u64(job.contract_seq.max(1))),
         ]);
-        finalize_reader_run(&meta, op_status, None, decoded.as_ref(), rt);
+        finalize_reader_run(&meta, op_status, outcome_opt, decoded.as_ref(), rt);
     }
 }
 
@@ -2788,6 +2889,85 @@ pub fn collect_controllable_sessions(
     JsonValue::Array(items)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CancelWorkerPlan {
+    AlreadyTerminal {
+        message: String,
+    },
+    AlreadyCancelling {
+        message: String,
+    },
+    /// Active job with a live `ms.session.run` op in `ops_json()`: transition to `"cancelling"`
+    /// while preserving `job.active_op_id` until `IoFrame::Terminal` arrives (so
+    /// `ms.resolve_owned_child` keeps working across parent reload/restart and pool release +
+    /// cancel interrupt happen once on terminal).
+    CancelLiveOp {
+        op_wire: String,
+        message: String,
+    },
+    /// Queued job or job whose `active_op_id` is absent / not live in `ops_json()`: settle
+    /// directly to `"cancelled"`.
+    SettleDirect {
+        was_queued: bool,
+        child_sid: String,
+        source_id: String,
+        job_type: String,
+        message: String,
+    },
+}
+
+pub fn plan_cancel_worker_job(
+    handle: &str,
+    jobs: &mut WorkbenchJobsState,
+    finished_seq: u64,
+    live_run_ops: Option<&BTreeSet<String>>,
+) -> Option<CancelWorkerPlan> {
+    let job = jobs.active_jobs.get_mut(handle)?;
+    if job.is_terminal() {
+        return Some(CancelWorkerPlan::AlreadyTerminal {
+            message: format!("Science worker '{handle}' is already {}.", job.status),
+        });
+    }
+
+    let live_op = job
+        .active_op_id
+        .as_deref()
+        .filter(|op| live_run_ops.is_some_and(|ops| ops.contains(*op)))
+        .map(String::from);
+
+    if job.status == "cancelling" && live_op.is_some() {
+        return Some(CancelWorkerPlan::AlreadyCancelling {
+            message: format!("Cancellation already in progress for science worker '{handle}'."),
+        });
+    }
+
+    if job.status != "queued"
+        && let Some(op_wire) = live_op
+    {
+        job.status = String::from("cancelling");
+        return Some(CancelWorkerPlan::CancelLiveOp {
+            op_wire,
+            message: format!("Cancellation requested for science worker '{handle}'."),
+        });
+    }
+
+    let was_queued = job.active_op_id.is_none() && job.status == "queued";
+    let child_sid = job.child_session_id.clone();
+    let source_id = job.source_id.clone();
+    let job_type = job.job_type.clone();
+    job.status = String::from("cancelled");
+    job.active_op_id = None;
+    job.finished_seq = Some(finished_seq);
+    jobs.prune_terminal_jobs();
+    Some(CancelWorkerPlan::SettleDirect {
+        was_queued,
+        child_sid,
+        source_id,
+        job_type,
+        message: format!("Cancelled science worker '{handle}'."),
+    })
+}
+
 pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
     let owner_kind = payload
         .get("owner_kind")
@@ -2824,78 +3004,133 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
         return true;
     }
 
+    let mut st = WorkbenchState::load();
     let mut jobs = WorkbenchJobsState::load();
-    if let Some(job) = jobs.active_jobs.get_mut(handle) {
-        let child_sid = job.child_session_id.clone();
-        let source_id = job.source_id.clone();
-        let is_verify = job.job_type == "verify";
-        let was_queued = job.active_op_id.is_none() && job.status == "queued";
-        job.status = String::from("cancelled");
-        if let Some(op_w) = job.active_op_id.take()
-            && let Some(uid) = UniqueId::from_wire(&op_w)
-        {
-            let _ = cancel(uid);
-        }
-        jobs.save();
-        if !child_sid.is_empty() && !was_queued {
-            let _ = submit_json(
-                "ms.session.control",
+    let live_run_ops = current_live_run_op_ids();
+    match plan_cancel_worker_job(handle, &mut jobs, st.job_seq, live_run_ops.as_ref()) {
+        Some(CancelWorkerPlan::AlreadyTerminal { message })
+        | Some(CancelWorkerPlan::AlreadyCancelling { message }) => {
+            let _ = emit_json(
+                "l2.session_control.cancel_outcome",
                 &json_obj([
-                    (
-                        "target",
-                        json_obj([
-                            ("kind", json_str("session")),
-                            ("session_id", json_str(&child_sid)),
-                        ]),
-                    ),
-                    (
-                        "command",
-                        json_obj([
-                            ("kind", json_str("stop")),
-                            ("mode", json_str("terminate")),
-                        ]),
-                    ),
+                    ("request_id", json_u64(request_id)),
+                    ("handle", json_str(handle)),
+                    ("ok", JsonValue::Bool(true)),
+                    ("message", json_str(message)),
                 ]),
             );
+            return true;
         }
-        let mut st = WorkbenchState::load();
-        if is_verify {
-            release_verifier_slot(handle, &mut rt);
-            if was_queued && !source_id.is_empty() {
+        Some(CancelWorkerPlan::CancelLiveOp { op_wire, message }) => {
+            jobs.save();
+            if let Some(uid) = UniqueId::from_wire(&op_wire) {
+                let _ = cancel(uid);
+            }
+            request_panel_refresh(&mut st, &mut rt, false, false, false);
+            rt.save();
+            let _ = emit_json(
+                "l2.session_control.cancel_outcome",
+                &json_obj([
+                    ("request_id", json_u64(request_id)),
+                    ("handle", json_str(handle)),
+                    ("ok", JsonValue::Bool(true)),
+                    ("message", json_str(message)),
+                ]),
+            );
+            return true;
+        }
+        Some(CancelWorkerPlan::SettleDirect {
+            was_queued,
+            child_sid,
+            source_id,
+            job_type,
+            message,
+        }) => {
+            jobs.save();
+            if !child_sid.is_empty() && !was_queued {
                 let _ = submit_json(
-                    EFFECT_SCIENCE_STORE,
+                    "ms.session.control",
                     &json_obj([
-                        ("action", json_str("mutate")),
-                        ("corpus_key", json_str(st.effective_corpus_key())),
-                        ("op", json_str("ingest_verification")),
                         (
-                            "payload",
+                            "target",
                             json_obj([
-                                ("source_id", json_str(&source_id)),
-                                ("outcome", json_str("failed")),
-                                ("fallback_status", json_str("unverified")),
-                                ("reason", json_str("Verification cancelled while queued.")),
+                                ("kind", json_str("session")),
+                                ("session_id", json_str(&child_sid)),
+                            ]),
+                        ),
+                        (
+                            "command",
+                            json_obj([
+                                ("kind", json_str("stop")),
+                                ("mode", json_str("terminate")),
                             ]),
                         ),
                     ]),
                 );
             }
+            if job_type == "verify" {
+                release_verifier_slot(handle, &mut rt);
+                if !source_id.is_empty() {
+                    let reason = if was_queued {
+                        "Verification cancelled while queued."
+                    } else {
+                        "Verification cancelled before completion."
+                    };
+                    if let Ok(mut_op) = submit_json(
+                        EFFECT_SCIENCE_STORE,
+                        &json_obj([
+                            ("action", json_str("mutate")),
+                            ("corpus_key", json_str(st.effective_corpus_key())),
+                            ("op", json_str("ingest_verification")),
+                            (
+                                "payload",
+                                json_obj([
+                                    ("source_id", json_str(&source_id)),
+                                    ("job_id", json_str(handle)),
+                                    ("outcome", json_str("failed")),
+                                    ("fallback_status", json_str("unverified")),
+                                    ("reason", json_str(reason)),
+                                ]),
+                            ),
+                        ]),
+                    ) && !was_queued
+                    {
+                        rt.in_flight_ops.insert(
+                            mut_op.to_wire(),
+                            json_obj([
+                                ("kind", json_str("verify_ingest_cas")),
+                                ("job_id", json_str(handle)),
+                                ("source_id", json_str(&source_id)),
+                            ]),
+                        );
+                    }
+                }
+            } else if job_type == "ask" && !was_queued {
+                let body = format_reader_non_ok_report(&source_id, handle, "cancelled", None, None);
+                let _ = emit_json(
+                    "l1.interrupts.enqueue",
+                    &json_obj([
+                        ("channel", json_str(CHANNEL_READER_REPORT)),
+                        ("source", json_str(handle)),
+                        ("body", json_str(body)),
+                        ("metadata", json_obj([])),
+                    ]),
+                );
+            }
+            request_panel_refresh(&mut st, &mut rt, false, false, false);
+            rt.save();
+            let _ = emit_json(
+                "l2.session_control.cancel_outcome",
+                &json_obj([
+                    ("request_id", json_u64(request_id)),
+                    ("handle", json_str(handle)),
+                    ("ok", JsonValue::Bool(true)),
+                    ("message", json_str(message)),
+                ]),
+            );
+            return true;
         }
-        request_panel_refresh(&mut st, &mut rt, false, false, false);
-        rt.save();
-        let _ = emit_json(
-            "l2.session_control.cancel_outcome",
-            &json_obj([
-                ("request_id", json_u64(request_id)),
-                ("handle", json_str(handle)),
-                ("ok", JsonValue::Bool(true)),
-                (
-                    "message",
-                    json_str(format!("Cancelled science worker '{handle}'.")),
-                ),
-            ]),
-        );
-        return true;
+        None => {}
     }
 
     let _ = emit_json(
@@ -2911,6 +3146,27 @@ pub fn handle_cancel_controllable_session(payload: &JsonValue) -> bool {
         ]),
     );
     true
+}
+
+/// Implements `l1.session.required_reload_tags` (`CollectRequiredReloadTags`), matching
+/// `azo-subagents/src/orchestrator.rs`: while any worker job in `WorkbenchJobsState` is
+/// non-terminal (`is_active()`), contribute the coordinator's unique tag so `/mode default`
+/// is cleanly refused instead of silently dropping the coordinator and leaking active ops/slots.
+pub fn collect_required_reload_tags(tag: &str, jobs: &WorkbenchJobsState) -> JsonValue {
+    let active_count = jobs.active_jobs.values().filter(|j| j.is_active()).count();
+    if active_count > 0 {
+        JsonValue::Array(vec![json_obj([
+            ("tag", json_str(tag)),
+            (
+                "reason",
+                json_str(format!(
+                    "{active_count} active science worker job(s) in flight"
+                )),
+            ),
+        ])])
+    } else {
+        JsonValue::Array(Vec::new())
+    }
 }
 
 pub fn active_interrupt_sources(jobs: &WorkbenchJobsState, rt: &WorkbenchRuntime) -> JsonValue {
@@ -3027,6 +3283,7 @@ pub fn resolve_owned_child(fold_env: &JsonValue, jobs: &WorkbenchJobsState) -> J
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::TAG_SCIENCE_WORKBENCH_COORDINATOR;
 
     fn sample_job(active_op_id: Option<&str>) -> WorkerJobRecord {
         WorkerJobRecord {
@@ -3179,6 +3436,315 @@ mod tests {
         assert_eq!(
             classify_reconcile_inspect_frame(&f_persisted, &no_op_job, Some(&other_live_ops)),
             ReconcileInspectDecision::MarkOrphaned
+        );
+    }
+
+    #[test]
+    fn collect_required_reload_tags_tracks_non_terminal_jobs() {
+        let mut jobs = WorkbenchJobsState::default();
+        assert!(
+            collect_required_reload_tags(TAG_SCIENCE_WORKBENCH_COORDINATOR, &jobs)
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Terminal jobs do not require reload tags
+        for (idx, term_status) in ["completed", "failed", "cancelled", "orphaned"]
+            .iter()
+            .enumerate()
+        {
+            let mut j = sample_job(None);
+            j.job_id = format!("term_{idx}");
+            j.status = String::from(*term_status);
+            jobs.active_jobs.insert(j.job_id.clone(), j);
+        }
+        assert!(
+            collect_required_reload_tags(TAG_SCIENCE_WORKBENCH_COORDINATOR, &jobs)
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Any active (non-terminal) job contributes the coordinator's unique tag
+        for active_status in ["queued", "launching", "running", "cancelling"] {
+            let mut active_jobs = jobs.clone();
+            let mut j = sample_job(Some("1:50"));
+            j.job_id = format!("act_{active_status}");
+            j.status = String::from(active_status);
+            active_jobs.active_jobs.insert(j.job_id.clone(), j);
+
+            let out = collect_required_reload_tags(TAG_SCIENCE_WORKBENCH_COORDINATOR, &active_jobs);
+            let arr = out.as_array().unwrap();
+            assert_eq!(arr.len(), 1, "status={active_status}");
+            assert_eq!(
+                arr[0].get("tag").and_then(JsonValue::as_str),
+                Some(TAG_SCIENCE_WORKBENCH_COORDINATOR)
+            );
+            assert_eq!(
+                arr[0].get("reason").and_then(JsonValue::as_str),
+                Some("1 active science worker job(s) in flight")
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_worker_preserves_active_op_id_in_cancelling_and_settles_direct_when_op_absent() {
+        let mut jobs = WorkbenchJobsState::default();
+        jobs.active_jobs
+            .insert(String::from("sciver_001"), sample_job(Some("1:50")));
+        let live_ops = BTreeSet::from([String::from("1:50")]);
+
+        // 1. Live active_op_id transitions to "cancelling" while keeping active_op_id intact
+        let plan = plan_cancel_worker_job("sciver_001", &mut jobs, 7, Some(&live_ops)).unwrap();
+        assert_eq!(
+            plan,
+            CancelWorkerPlan::CancelLiveOp {
+                op_wire: String::from("1:50"),
+                message: String::from("Cancellation requested for science worker 'sciver_001'."),
+            }
+        );
+        let rec = jobs.active_jobs.get("sciver_001").unwrap();
+        assert_eq!(rec.status, "cancelling");
+        assert_eq!(rec.active_op_id.as_deref(), Some("1:50"));
+        assert!(rec.is_active());
+
+        // ms.resolve_owned_child continues resolving while cancel is in flight
+        let owned = resolve_owned_child(
+            &json_obj([("input", json_str("1:50")), ("acc", JsonValue::Null)]),
+            &jobs,
+        );
+        assert_eq!(
+            owned.get("session_id").and_then(JsonValue::as_str),
+            Some("verif_01")
+        );
+
+        // Repeat cancel while still live reports AlreadyCancelling without clearing active_op_id
+        let repeat = plan_cancel_worker_job("sciver_001", &mut jobs, 8, Some(&live_ops)).unwrap();
+        assert!(matches!(repeat, CancelWorkerPlan::AlreadyCancelling { .. }));
+        assert_eq!(
+            jobs.active_jobs
+                .get("sciver_001")
+                .unwrap()
+                .active_op_id
+                .as_deref(),
+            Some("1:50")
+        );
+
+        // 2. If active_op_id is NOT in ops_json(), settle directly to "cancelled"
+        let empty_ops = BTreeSet::new();
+        let direct = plan_cancel_worker_job("sciver_001", &mut jobs, 9, Some(&empty_ops)).unwrap();
+        assert_eq!(
+            direct,
+            CancelWorkerPlan::SettleDirect {
+                was_queued: false,
+                child_sid: String::from("verif_01"),
+                source_id: String::from("src_01"),
+                job_type: String::from("verify"),
+                message: String::from("Cancelled science worker 'sciver_001'."),
+            }
+        );
+        let settled = jobs.active_jobs.get("sciver_001").unwrap();
+        assert_eq!(settled.status, "cancelled");
+        assert_eq!(settled.active_op_id, None);
+        assert_eq!(settled.finished_seq, Some(9));
+
+        // Already terminal reports AlreadyTerminal
+        let term = plan_cancel_worker_job("sciver_001", &mut jobs, 10, Some(&empty_ops)).unwrap();
+        assert!(matches!(term, CancelWorkerPlan::AlreadyTerminal { .. }));
+
+        // 3. Queued job (no active_op_id) settles directly with was_queued = true
+        let mut qjob = sample_job(None);
+        qjob.job_id = String::from("sciver_002");
+        qjob.status = String::from("queued");
+        qjob.child_session_id.clear();
+        jobs.active_jobs.insert(qjob.job_id.clone(), qjob);
+        let qplan = plan_cancel_worker_job("sciver_002", &mut jobs, 11, Some(&live_ops)).unwrap();
+        assert_eq!(
+            qplan,
+            CancelWorkerPlan::SettleDirect {
+                was_queued: true,
+                child_sid: String::new(),
+                source_id: String::from("src_01"),
+                job_type: String::from("verify"),
+                message: String::from("Cancelled science worker 'sciver_002'."),
+            }
+        );
+        assert_eq!(jobs.active_jobs.get("sciver_002").unwrap().status, "cancelled");
+
+        // 4. effective_session_run_status settles cancelling without output as "cancelled",
+        //    while preserving "completed" when a child won the result-before-stop race.
+        assert_eq!(effective_session_run_status("completed", true, None), "cancelled");
+        assert_eq!(effective_session_run_status("interrupted", true, None), "cancelled");
+        assert_eq!(effective_session_run_status("cancelled", false, None), "cancelled");
+        let ok_res = crate::subagent_wire::ChildResultWire {
+            contract_seq: 1,
+            ok: true,
+            is_yield: false,
+            summary: String::from("done"),
+            outputs: BTreeMap::new(),
+            error: None,
+            usage_entries: Vec::new(),
+        };
+        assert_eq!(
+            effective_session_run_status("completed", true, Some(&ok_res)),
+            "completed"
+        );
+    }
+
+    #[test]
+    fn handle_session_run_io_preserves_state_on_shutdown_leave() {
+        // Decision matrix
+        assert!(should_preserve_session_run_on_leave(
+            Some("leave"),
+            "interrupted",
+            Some("running")
+        ));
+        assert!(should_preserve_session_run_on_leave(
+            Some("leave"),
+            "cancelled",
+            Some("launching")
+        ));
+        assert!(should_preserve_session_run_on_leave(
+            Some("leave"),
+            "interrupted",
+            None
+        ));
+        assert!(!should_preserve_session_run_on_leave(
+            Some("leave"),
+            "cancelled",
+            Some("cancelling")
+        ));
+        assert!(!should_preserve_session_run_on_leave(
+            Some("leave"),
+            "interrupted",
+            Some("cancelling")
+        ));
+        assert!(!should_preserve_session_run_on_leave(
+            Some("leave"),
+            "completed",
+            Some("running")
+        ));
+        assert!(!should_preserve_session_run_on_leave(
+            Some("terminate"),
+            "cancelled",
+            Some("running")
+        ));
+        assert!(!should_preserve_session_run_on_leave(
+            None,
+            "interrupted",
+            Some("running")
+        ));
+
+        // Direct call to handle_session_run_io under ShutdownMode::Leave returns early
+        // without removing the op from rt.in_flight_ops or finalizing the job.
+        for outcome_status in ["interrupted", "cancelled"] {
+            let mut rt = WorkbenchRuntime::default();
+            rt.stopping = true;
+            rt.stopping_mode = Some(String::from("leave"));
+            rt.in_flight_ops.insert(
+                String::from("1:50"),
+                json_obj([
+                    ("kind", json_str("verify_session_run")),
+                    ("job_id", json_str("sciver_001")),
+                    ("source_id", json_str("src_01")),
+                    ("child_session_id", json_str("verif_01")),
+                ]),
+            );
+            let frame = json_obj([
+                ("kind", json_str("terminal")),
+                ("outcome", json_obj([("status", json_str(outcome_status))])),
+            ]);
+            assert!(handle_session_run_io("1:50", &frame, &mut rt));
+            assert!(
+                rt.in_flight_ops.contains_key("1:50"),
+                "op must remain intact on leave ({outcome_status})"
+            );
+        }
+    }
+
+    #[test]
+    fn verifier_ingest_propagates_exit_reason_and_reader_formats_cancelled_cleanly() {
+        let rt = WorkbenchRuntime::default();
+        let run_ok_suspended = json_obj([("exit_reason", json_str("suspended by user (/suspend)"))]);
+
+        // Verifier failure propagates run_ok.exit_reason into CAS ingest_verification `reason`
+        assert_eq!(
+            verifier_failure_reason("completed", Some(&run_ok_suspended), None),
+            "suspended by user (/suspend)"
+        );
+        let payload = build_verifier_ingest_payload(
+            "sciver_001",
+            "src_01",
+            "completed",
+            Some(&run_ok_suspended),
+            None,
+            None,
+            "/tmp/work",
+            &rt,
+        );
+        assert_eq!(payload.get("outcome").and_then(JsonValue::as_str), Some("failed"));
+        assert_eq!(
+            payload.get("fallback_status").and_then(JsonValue::as_str),
+            Some("failed")
+        );
+        assert_eq!(
+            payload.get("reason").and_then(JsonValue::as_str),
+            Some("suspended by user (/suspend)")
+        );
+
+        // Cancelled verifier uses unverified fallback_status and clean cancellation reason
+        let cancelled_payload = build_verifier_ingest_payload(
+            "sciver_001",
+            "src_01",
+            "cancelled",
+            Some(&run_ok_suspended),
+            None,
+            None,
+            "/tmp/work",
+            &rt,
+        );
+        assert_eq!(
+            cancelled_payload.get("fallback_status").and_then(JsonValue::as_str),
+            Some("unverified")
+        );
+        assert_eq!(
+            cancelled_payload.get("reason").and_then(JsonValue::as_str),
+            Some("Verification cancelled before completion.")
+        );
+
+        // Reader worker formats `op_status == "cancelled"` cleanly as cancelled (NOT "failed")
+        let reader_cancelled =
+            format_reader_non_ok_report("src_01", "sciask_001", "cancelled", None, None);
+        assert!(reader_cancelled.starts_with("[Science reader cancelled | src_01 | job_id=sciask_001]"));
+        assert!(!reader_cancelled.contains("failed"));
+        assert!(!reader_cancelled.contains("ERROR:"));
+        assert!(reader_cancelled.contains("Reader worker cancelled before completion."));
+
+        let reader_cancelled_reason = format_reader_non_ok_report(
+            "src_01",
+            "sciask_001",
+            "cancelled",
+            Some(&json_obj([("exit_reason", json_str("cancelled by user"))])),
+            None,
+        );
+        assert!(
+            reader_cancelled_reason
+                .starts_with("[Science reader cancelled | src_01 | job_id=sciask_001]")
+        );
+        assert!(reader_cancelled_reason.contains("cancelled by user"));
+
+        // Non-cancelled reader failure still formats as failed and propagates exit_reason
+        let reader_suspended = format_reader_non_ok_report(
+            "src_01",
+            "sciask_001",
+            "completed",
+            Some(&run_ok_suspended),
+            None,
+        );
+        assert_eq!(
+            reader_suspended,
+            "[Science reader failed | src_01 | job_id=sciask_001]\nERROR: suspended by user (/suspend)"
         );
     }
 }

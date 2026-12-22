@@ -38,6 +38,9 @@ pub const PARENT_TRANSCRIPT_BUFFER_ID: &str = "parent_transcript";
 pub const CHANNEL_READER_REPORT: &str = "science_reader_report";
 pub const CHANNEL_SCIENCE: &str = "science_workbench";
 pub const PARAM_READER_SOURCE: &str = "science.reader_source";
+pub const QUERY_ID_REQUIRED_RELOAD_TAGS: &str = "l1.session.required_reload_tags";
+pub const TAG_SCIENCE_WORKBENCH_COORDINATOR: &str = "science_workbench.coordinator";
+pub const TAG_SCIENCE_RLM_BRIDGE_COORDINATOR: &str = "science_rlm_bridge.coordinator";
 pub const DIRECT_LAUNCH_INLINE_BYTES: usize = 600_000;
 pub const MAX_TERMINAL_JOBS: usize = 25;
 
@@ -909,6 +912,7 @@ impl PendingToolCall {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchRuntime {
     pub stopping: bool,
+    pub stopping_mode: Option<String>,
     pub mode: String,
     pub root_session_id: String,
     pub is_rlm_bridge: bool,
@@ -1017,6 +1021,9 @@ impl WorkbenchRuntime {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("stopping".into(), JsonValue::Bool(self.stopping));
+        if let Some(ref mode) = self.stopping_mode {
+            m.insert("stopping_mode".into(), json_str(mode));
+        }
         m.insert("mode".into(), json_str(&self.mode));
         m.insert("root_session_id".into(), json_str(&self.root_session_id));
         m.insert("is_rlm_bridge".into(), JsonValue::Bool(self.is_rlm_bridge));
@@ -1159,6 +1166,10 @@ impl WorkbenchRuntime {
     pub fn from_json(v: &JsonValue) -> Self {
         let mut rt = Self::default();
         rt.stopping = v.get("stopping").and_then(JsonValue::as_bool).unwrap_or(false);
+        rt.stopping_mode = v
+            .get("stopping_mode")
+            .and_then(JsonValue::as_str)
+            .map(String::from);
         rt.mode = str_field(v, "mode");
         rt.root_session_id = str_field(v, "root_session_id");
         rt.is_rlm_bridge = v

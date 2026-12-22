@@ -34,8 +34,9 @@ use azo_plugin_sdk::{
 use state::{
     ALL_CUSTOM_EFFECTS, EFFECT_SCIENCE_FS, EFFECT_SCIENCE_SEARCH, EFFECT_SCIENCE_STORE,
     MODE_READER, MODE_SCIENCE, MODE_SUBAGENT, MODE_SUBAGENT_READONLY, MODE_VERIFIER,
-    PARAM_READER_SOURCE, SLICE_JOBS, SLICE_RUNTIME, SLICE_STATE, ScienceConfig, WorkbenchJobsState,
-    WorkbenchRuntime, WorkbenchState, current_pipeline_id, id_set,
+    PARAM_READER_SOURCE, QUERY_ID_REQUIRED_RELOAD_TAGS, SLICE_JOBS, SLICE_RUNTIME, SLICE_STATE,
+    ScienceConfig, TAG_SCIENCE_RLM_BRIDGE_COORDINATOR, TAG_SCIENCE_WORKBENCH_COORDINATOR,
+    WorkbenchJobsState, WorkbenchRuntime, WorkbenchState, current_pipeline_id, id_set,
 };
 
 // =========================================================================
@@ -263,6 +264,7 @@ pub fn build_registration_for_mode_with_caps(
                     JsonValue::Array(vec![
                         json_str("l1.tools"),
                         json_str("l2.session_control.cancel_hooks"),
+                        json_str(TAG_SCIENCE_RLM_BRIDGE_COORDINATOR),
                     ]),
                 ),
                 ("emits", coordinator_emits_and_io()),
@@ -321,6 +323,10 @@ pub fn build_registration_for_mode_with_caps(
                             ("kind", json_str("fold")),
                             ("id", json_str("l3.frontend.status_extras")),
                         ]),
+                        json_obj([
+                            ("kind", json_str("collect")),
+                            ("id", json_str(QUERY_ID_REQUIRED_RELOAD_TAGS)),
+                        ]),
                     ]),
                 ),
             ]);
@@ -328,7 +334,10 @@ pub fn build_registration_for_mode_with_caps(
             let feature = json_obj([
                 ("id", json_str("science_rlm_bridge")),
                 ("requires", JsonValue::Array(Vec::new())),
-                ("unique_tags", JsonValue::Array(Vec::new())),
+                (
+                    "unique_tags",
+                    JsonValue::Array(vec![json_str(TAG_SCIENCE_RLM_BRIDGE_COORDINATOR)]),
+                ),
                 ("slices", standard_slices_json()),
                 (
                     "ordering",
@@ -380,6 +389,7 @@ pub fn build_registration_for_mode_with_caps(
                     JsonValue::Array(vec![
                         json_str("l1.tools"),
                         json_str("l2.session_control.cancel_hooks"),
+                        json_str(TAG_SCIENCE_WORKBENCH_COORDINATOR),
                     ]),
                 ),
                 ("emits", coordinator_emits_and_io()),
@@ -461,6 +471,10 @@ pub fn build_registration_for_mode_with_caps(
                                 }),
                             ),
                         ]),
+                        json_obj([
+                            ("kind", json_str("collect")),
+                            ("id", json_str(QUERY_ID_REQUIRED_RELOAD_TAGS)),
+                        ]),
                     ]),
                 ),
             ]);
@@ -468,7 +482,10 @@ pub fn build_registration_for_mode_with_caps(
             let feature = json_obj([
                 ("id", json_str("science_workbench")),
                 ("requires", JsonValue::Array(Vec::new())),
-                ("unique_tags", JsonValue::Array(Vec::new())),
+                (
+                    "unique_tags",
+                    JsonValue::Array(vec![json_str(TAG_SCIENCE_WORKBENCH_COORDINATOR)]),
+                ),
                 ("slices", standard_slices_json()),
                 (
                     "ordering",
@@ -659,6 +676,7 @@ fn prune_stale_in_flight_ops(rt: &mut WorkbenchRuntime) {
 /// `/mode` switch (`subagent` <-> `subagent_readonly`) via `kernel.pipeline_reloaded`.
 pub fn apply_rlm_bridge_mode_refresh(rt: &mut WorkbenchRuntime, mode: &str) {
     rt.stopping = false;
+    rt.stopping_mode = None;
     rt.mode = mode.to_string();
     rt.is_rlm_bridge = true;
     rt.rlm_readonly = mode == MODE_SUBAGENT_READONLY;
@@ -671,6 +689,7 @@ fn bootstrap_science_coordinator(origin: &str) {
     let mut rt = WorkbenchRuntime::load();
 
     rt.stopping = false;
+    rt.stopping_mode = None;
     rt.mode = String::from(MODE_SCIENCE);
     rt.is_rlm_bridge = false;
     rt.rlm_readonly = false;
@@ -834,6 +853,7 @@ fn bootstrap_rlm_bridge(mode: &str, origin: &str) {
 fn on_reader_session_started(is_reload: bool) {
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = false;
+    rt.stopping_mode = None;
     rt.mode = String::from(MODE_READER);
     prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
@@ -951,6 +971,7 @@ fn on_session_stopping(payload: &JsonValue) {
     let mode = stopping_mode_from_payload(payload);
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = true;
+    rt.stopping_mode = Some(mode.to_string());
     let jobs = if mode == "leave" {
         None
     } else {
@@ -1910,6 +1931,13 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
                     write_output_json(&scanner::fold_status_extras(&input, &rt));
                     CONTROL_CONTINUE
                 }
+                (1, 11) => {
+                    write_output_json(&workers::collect_required_reload_tags(
+                        TAG_SCIENCE_RLM_BRIDGE_COORDINATOR,
+                        &jobs,
+                    ));
+                    CONTROL_CONTINUE
+                }
                 _ => CONTROL_CONTINUE,
             }
         }
@@ -2016,6 +2044,13 @@ pub extern "C" fn azo_on_query(comp_idx: i32, query_idx: i32, input_len: i32) ->
                     write_output_json(&out);
                     CONTROL_CONTINUE
                 }
+                (1, 15) => {
+                    write_output_json(&workers::collect_required_reload_tags(
+                        TAG_SCIENCE_WORKBENCH_COORDINATOR,
+                        &jobs,
+                    ));
+                    CONTROL_CONTINUE
+                }
                 _ => CONTROL_CONTINUE,
             }
         }
@@ -2055,6 +2090,38 @@ mod tests {
             comps[1].get("id").unwrap().as_str(),
             Some("science_workbench.coordinator")
         );
+        let sci_utags: Vec<&str> = feats[0]
+            .get("unique_tags")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert!(sci_utags.contains(&TAG_SCIENCE_WORKBENCH_COORDINATOR));
+        let sci_ctags: Vec<&str> = comps[1]
+            .get("tags")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert!(sci_ctags.contains(&TAG_SCIENCE_WORKBENCH_COORDINATOR));
+        let sci_qids: Vec<(&str, &str)> = comps[1]
+            .get("on_queries")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|q| {
+                Some((
+                    q.get("kind").and_then(JsonValue::as_str)?,
+                    q.get("id").and_then(JsonValue::as_str)?,
+                ))
+            })
+            .collect();
+        assert!(sci_qids.contains(&("collect", QUERY_ID_REQUIRED_RELOAD_TAGS)));
         assert_eq!(
             reg_sci.get("custom_effects").unwrap().as_array().unwrap().len(),
             3
@@ -2125,6 +2192,25 @@ mod tests {
                 .collect();
             assert!(s_msgs.contains(&"kernel.pipeline_reloaded"));
             // Must include l1.turn.blockers for cache-safe turn-1 binding resolution
+            // and l1.session.required_reload_tags + coordinator unique tag for safe /mode guards
+            let s_utags: Vec<&str> = s_feats[0]
+                .get("unique_tags")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .collect();
+            assert!(s_utags.contains(&TAG_SCIENCE_RLM_BRIDGE_COORDINATOR));
+            let s_ctags: Vec<&str> = s_comps[1]
+                .get("tags")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .collect();
+            assert!(s_ctags.contains(&TAG_SCIENCE_RLM_BRIDGE_COORDINATOR));
             let qids: Vec<&str> = s_comps[1]
                 .get("on_queries")
                 .unwrap()
@@ -2134,6 +2220,7 @@ mod tests {
                 .filter_map(|q| q.get("id").and_then(JsonValue::as_str))
                 .collect();
             assert!(qids.contains(&"l1.turn.blockers"));
+            assert!(qids.contains(&QUERY_ID_REQUIRED_RELOAD_TAGS));
         }
     }
 
@@ -2522,6 +2609,8 @@ mod tests {
         assert_eq!(WorkbenchState::from_json(&st.to_json()), st);
 
         let mut rt = WorkbenchRuntime::default();
+        rt.stopping = true;
+        rt.stopping_mode = Some(String::from("leave"));
         rt.reader_hydrated = true;
         rt.reader_hydrated_source_text = String::from("Full text body");
         rt.reader_interactive = true;
