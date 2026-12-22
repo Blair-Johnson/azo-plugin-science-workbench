@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! All 18 Science Workbench research tools + virtual readonly buffer guard component.
+//! All 20 Science Workbench research tools + virtual readonly buffer guard component.
 
 use azo_plugin_sdk::{
     CONTROL_CONTINUE, CONTROL_STOP, JsonValue, UniqueId, cancel, emit_json, json_i64, json_obj,
@@ -15,14 +15,6 @@ use crate::state::{
     PendingToolCall, WorkbenchRuntime, WorkbenchState, current_session_cwd,
 };
 use crate::workers;
-
-pub const READONLY_TOOL_NAMES: &[&str] = &[
-    "list_sources",
-    "get_source",
-    "search_corpus",
-    "list_corpora",
-    "scan_abstracts",
-];
 
 pub const ALL_TOOL_NAMES: &[&str] = &[
     "register_source",
@@ -62,7 +54,7 @@ pub fn build_tools_catalog(rt: &WorkbenchRuntime) -> JsonValue {
         return JsonValue::Array(Vec::new());
     }
     let allow_write = rt.tools_available(true);
-    let mut specs = Vec::with_capacity(18);
+    let mut specs = Vec::with_capacity(20);
 
     // --- Read-only subset (always available when tools are active) ---
     specs.push(tool_spec(
@@ -270,7 +262,7 @@ fn emit_tool_output(
     );
 }
 
-/// Dispatch `l1.tools.start` for the 18 Science Workbench research tools.
+/// Dispatch `l1.tools.start` for the 20 Science Workbench research tools.
 pub fn handle_tool_start(payload: &JsonValue) -> i32 {
     let name = payload.get("name").and_then(JsonValue::as_str).unwrap_or("");
     let rt = WorkbenchRuntime::load();
@@ -1306,7 +1298,7 @@ pub fn handle_buffer_guard_io(
 }
 
 pub fn resolve_reader_parent_and_root_sids() -> (String, String) {
-    // 1. Prefer Track A L3 `SessionContext` (`l3.session.context`)
+    // 1. Prefer L3 `SessionContext` (`l3.session.context`)
     if let Ok(ctx) = azo_plugin_sdk::session_context() {
         let p = ctx.parent_session_id.unwrap_or_default();
         let r = ctx.root_session_id;

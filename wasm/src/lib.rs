@@ -3,7 +3,7 @@
 //! Agent Zoo WASM Sans-I/O plugin crate for Science Workbench.
 //!
 //! Supports all 5 modes with 100% functional parity to the Python Science Workbench:
-//! - `science`: full research workbench (18 tools, CAS corpus, panels, `/sources`, 11 `/config`
+//! - `science`: full research workbench (20 tools, CAS corpus, panels, `/sources`, 11 `/config`
 //!   settings, citation auto-linking, scanner, verifier/reader workers, transcript mirror, virtual buffers)
 //! - `science-verifier`: verifier worker prompt block (keeps full subagent toolset, no RLM bridge)
 //! - `science-reader`: full-text paper reader prompt block + inline CAS source hydration before
@@ -614,9 +614,8 @@ fn prune_stale_in_flight_ops(rt: &mut WorkbenchRuntime) {
 
 /// Refreshes bridge mode flags (`mode`, `is_rlm_bridge`, `rlm_readonly`) on start or live
 /// `/mode` switch (`subagent` <-> `subagent_readonly`) via `kernel.pipeline_reloaded`.
-pub fn apply_rlm_bridge_mode_refresh(rt: &mut WorkbenchRuntime, mode: &str) {
+pub fn apply_subagent_bridge_mode_refresh(rt: &mut WorkbenchRuntime, mode: &str) {
     rt.stopping = false;
-    rt.stopping_mode = None;
     rt.mode = mode.to_string();
     rt.is_rlm_bridge = true;
     rt.rlm_readonly = mode == MODE_SUBAGENT_READONLY;
@@ -637,7 +636,6 @@ fn bootstrap_science_coordinator(origin_payload: Option<&JsonValue>, is_reload: 
     let mut rt = WorkbenchRuntime::load();
 
     rt.stopping = false;
-    rt.stopping_mode = None;
     rt.mode = String::from(MODE_SCIENCE);
     rt.is_rlm_bridge = false;
     rt.rlm_readonly = false;
@@ -725,12 +723,12 @@ fn bootstrap_science_coordinator(origin_payload: Option<&JsonValue>, is_reload: 
     rt.save();
 }
 
-fn on_rlm_bridge_session_started(mode: &str, payload: &JsonValue) {
+fn on_subagent_bridge_session_started(mode: &str, payload: &JsonValue) {
     let origin_json = payload.get("origin").unwrap_or(payload);
-    bootstrap_rlm_bridge(mode, Some(origin_json), false);
+    bootstrap_subagent_bridge(mode, Some(origin_json), false);
 }
 
-fn bootstrap_rlm_bridge(mode: &str, origin_payload: Option<&JsonValue>, is_reload: bool) {
+fn bootstrap_subagent_bridge(mode: &str, origin_payload: Option<&JsonValue>, is_reload: bool) {
     let origin = if is_reload {
         "reloaded"
     } else {
@@ -739,7 +737,7 @@ fn bootstrap_rlm_bridge(mode: &str, origin_payload: Option<&JsonValue>, is_reloa
             .unwrap_or("fresh")
     };
     let mut rt = WorkbenchRuntime::load();
-    apply_rlm_bridge_mode_refresh(&mut rt, mode);
+    apply_subagent_bridge_mode_refresh(&mut rt, mode);
     prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
     rt.active_scans.clear();
@@ -797,7 +795,6 @@ fn bootstrap_rlm_bridge(mode: &str, origin_payload: Option<&JsonValue>, is_reloa
 fn on_reader_session_started(is_reload: bool) {
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = false;
-    rt.stopping_mode = None;
     rt.mode = String::from(MODE_READER);
     prune_stale_in_flight_ops(&mut rt);
     rt.active_tool_calls.clear();
@@ -915,7 +912,6 @@ fn on_session_stopping(payload: &JsonValue, has_jobs_slice: bool) {
     let mode = stopping_mode_from_payload(payload);
     let mut rt = WorkbenchRuntime::load();
     rt.stopping = true;
-    rt.stopping_mode = Some(mode.to_string());
     if has_jobs_slice {
         let mut jobs = WorkbenchJobsState::load();
         let _ = jobs.ledger.on_stopping(&json_str(mode));
@@ -1618,13 +1614,13 @@ pub extern "C" fn azo_on_message(comp_idx: i32, msg_idx: i32, input_len: i32) ->
             }
             let layout = bridge_coordinator_layout();
             if msg_idx == layout.sessions.msg_session_started {
-                on_rlm_bridge_session_started(&mode, &payload);
+                on_subagent_bridge_session_started(&mode, &payload);
                 CONTROL_CONTINUE
             } else if msg_idx == layout.sessions.msg_session_stopping {
                 on_session_stopping(&payload, true);
                 CONTROL_CONTINUE
             } else if msg_idx == layout.sessions.msg_pipeline_reloaded {
-                bootstrap_rlm_bridge(&mode, None, true);
+                bootstrap_subagent_bridge(&mode, None, true);
                 CONTROL_CONTINUE
             } else if msg_idx == layout.sessions.msg_op_terminal_faulted {
                 let mut rt = WorkbenchRuntime::load();
@@ -2479,7 +2475,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_wire_contract_and_worker_session_control_roundtrip() {
+    fn child_contract_managed_ledger_and_interrupt_channel_roundtrip() {
         let contract = azo_plugin_sdk::subagent::ChildContract {
             job_id: String::from("sciver_001_abcd1234"),
             contract_seq: 1,
@@ -2520,13 +2516,11 @@ mod tests {
                 state::WorkerMeta {
                     job_type: String::from("verify"),
                     source_id: String::from("src_01"),
-                    source_label: String::from("src_01"),
                     notes: String::new(),
                     profile: String::from("fast"),
                     buffer_kind: String::new(),
                     text_sha256: String::new(),
                     question_count: 0,
-                    is_resume: false,
                     contract_seq: 1,
                     summary: String::from("Verifying src_01"),
                     created_seq: 1,
@@ -2592,7 +2586,6 @@ mod tests {
 
         let mut rt = WorkbenchRuntime::default();
         rt.stopping = true;
-        rt.stopping_mode = Some(String::from("leave"));
         rt.reader_hydrated = true;
         rt.reader_hydrated_source_text = String::from("Full text body");
         rt.reader_interactive = true;
@@ -2967,7 +2960,7 @@ mod tests {
 
         // Live /mode switch on science_rlm_bridge refreshes rlm_readonly and resets binding state
         let mut rt = WorkbenchRuntime::default();
-        apply_rlm_bridge_mode_refresh(&mut rt, MODE_SUBAGENT_READONLY);
+        apply_subagent_bridge_mode_refresh(&mut rt, MODE_SUBAGENT_READONLY);
         assert!(rt.is_rlm_bridge);
         assert!(rt.rlm_readonly);
         assert!(!rt.rlm_binding_checked);
@@ -2976,7 +2969,7 @@ mod tests {
         rt.rlm_science_bound = true;
         assert_eq!(tools::build_tools_catalog(&rt).as_array().unwrap().len(), 5);
 
-        apply_rlm_bridge_mode_refresh(&mut rt, MODE_SUBAGENT);
+        apply_subagent_bridge_mode_refresh(&mut rt, MODE_SUBAGENT);
         assert!(rt.is_rlm_bridge);
         assert!(!rt.rlm_readonly);
         assert!(!rt.rlm_binding_checked);

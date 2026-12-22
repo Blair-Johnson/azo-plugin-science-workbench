@@ -13,23 +13,7 @@ pub const VALID_VERIFICATION_STATUSES: &[&str] = &[
     "failed",
 ];
 
-pub const VALID_ACCESS_TIERS: &[&str] = &["none", "abstract_only", "full_text"];
-
 pub const VALID_CLAIM_STATUSES: &[&str] = &["unverified", "supported", "disputed", "stale"];
-
-pub const VALID_TARGET_BUFFERS: &[&str] = &["fulltext", "abstract"];
-
-pub const SUBSTANTIVE_METADATA_FIELDS: &[&str] = &[
-    "title",
-    "authors",
-    "year",
-    "venue",
-    "doi",
-    "url",
-    "local_path",
-];
-
-pub const SUBSTANTIVE_TEXT_FIELDS: &[&str] = &["abstract", "fulltext"];
 
 pub const DOWNGRADE_ELIGIBLE_STATUSES: &[&str] = &[
     "verified",
@@ -38,8 +22,6 @@ pub const DOWNGRADE_ELIGIBLE_STATUSES: &[&str] = &[
     "unverifiable",
     "failed",
 ];
-
-pub const CORE_METADATA_FIELDS: &[&str] = &["authors", "year", "venue", "doi", "abstract"];
 
 pub const RETRIEVAL_ONLY_FIELD_KEYS: &[&str] = &[
     "seed_overlap",
@@ -335,12 +317,6 @@ impl SourceRecord {
             missing.push("abstract");
         }
         missing
-    }
-
-    pub fn is_scanned(&self) -> bool {
-        self.fields
-            .keys()
-            .any(|k| !RETRIEVAL_ONLY_FIELD_KEYS.contains(&k.as_str()))
     }
 }
 
@@ -702,15 +678,6 @@ impl ScienceConfig {
             String::from("wal")
         };
     }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct ActiveVerifierEntry {
-    pub job_id: String,
-    pub source_id: String,
-    pub owner_session_id: String,
-    pub child_session_id: String,
-    pub started_at: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

@@ -8,15 +8,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use science_core::model::{
-    ActiveVerifierEntry, ArtifactRecord, ArtifactRole, BlobStorageState, CorpusMeta, CorpusStats,
-    CorpusSummary, ListCorporaEntry, NoteSummaryRow, QueuedVerifierEntry, ReaderRunRecord,
-    ResearchNoteRecord, SourceRecord, SourceSummaryRow, SpanRecord, SpanSummaryRow,
-    VerificationEvent, compute_access_tier, normalize_claim_status, normalize_verification_status,
+    ArtifactRecord, ArtifactRole, BlobStorageState, CorpusMeta, CorpusStats, CorpusSummary,
+    ListCorporaEntry, NoteSummaryRow, QueuedVerifierEntry, ReaderRunRecord, ResearchNoteRecord,
+    SourceRecord, SourceSummaryRow, SpanRecord, SpanSummaryRow, VerificationEvent,
+    compute_access_tier, normalize_claim_status, normalize_verification_status,
 };
 use science_core::normalize::{
     extract_openalex_id, extract_source_arxiv_id, format_artifact_id, format_note_id,
     format_source_id, format_span_id, id_numeric_suffix, normalize_doi, normalize_tags,
-    normalize_title_key, source_id_sort_key, titles_match_conservatively,
+    normalize_title_key, titles_match_conservatively,
 };
 use science_core::protocol::{PagedListResult, PanelPageQuery};
 use science_core::scanner::ScanItemResultRow;
@@ -121,8 +121,6 @@ pub trait CorpusStore: Send + Sync + 'static {
         corpus_key: &str,
         q: &PanelPageQuery,
     ) -> Result<PagedListResult<NoteSummaryRow>, String>;
-
-    fn fts_search_source_ids(&self, corpus_key: &str, query: &str) -> Result<Vec<String>, String>;
 
     fn list_spans(&self, corpus_key: &str) -> Result<Vec<SpanRecord>, String>;
     fn list_spans_for_source(&self, corpus_key: &str, source_id: &str) -> Result<Vec<SpanRecord>, String>;
@@ -598,13 +596,6 @@ impl SqliteCorpusStore {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
-    }
-
-    pub fn vacuum_into(&self, dest: &Path) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| String::from("db mutex poisoned"))?;
-        let dest_str = dest.to_string_lossy().replace('\'', "''");
-        conn.execute_batch(&format!("VACUUM INTO '{dest_str}';"))
-            .map_err(|e| format!("VACUUM INTO '{}': {e}", dest.display()))
     }
 
     fn owner_has_queued_tx(
@@ -2116,27 +2107,6 @@ impl CorpusStore for SqliteCorpusStore {
             total_matched,
             has_more,
         })
-    }
-
-    fn fts_search_source_ids(&self, corpus_key: &str, query: &str) -> Result<Vec<String>, String> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Quote literal phrase safely for FTS5
-        let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
-        let conn = self.conn.lock().map_err(|_| String::from("db mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare("SELECT source_id FROM sources_fts WHERE corpus_key = ?1 AND sources_fts MATCH ?2")
-            .map_err(|e| format!("prepare fts search: {e}"))?;
-        let mut out = Vec::new();
-        for r in stmt
-            .query_map(params![corpus_key, escaped], |r| r.get::<_, String>(0))
-            .map_err(|e| format!("query fts search: {e}"))?
-        {
-            out.push(r.map_err(|e| format!("read fts row: {e}"))?);
-        }
-        Ok(out)
     }
 
     fn list_spans(&self, corpus_key: &str) -> Result<Vec<SpanRecord>, String> {
@@ -3884,13 +3854,6 @@ pub fn read_source_tracked_text(
         Ok(None)
     }
 }
-
-pub fn sort_sources_by_id(sources: &mut [SourceRecord]) {
-    sources.sort_by(|a, b| source_id_sort_key(&a.id).cmp(&source_id_sort_key(&b.id)));
-}
-
-#[allow(dead_code)]
-fn _unused_active_verifier_marker(_: ActiveVerifierEntry) {}
 
 #[cfg(test)]
 mod tests {

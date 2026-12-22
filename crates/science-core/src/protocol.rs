@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    ArtifactRecord, CorpusStats, CorpusSummary, NoteSummaryRow, ResearchNoteRecord, ScienceConfig,
-    SourceRecord, SourceSummaryRow, SpanRecord, SpanSummaryRow,
+    ArtifactRecord, CorpusStats, CorpusSummary, NoteSummaryRow, ResearchNoteRecord, SourceRecord,
+    SourceSummaryRow, SpanRecord, SpanSummaryRow,
 };
 
 pub const EFFECT_SCIENCE_STORE: &str = "science.store";
@@ -130,13 +130,6 @@ pub struct StoreMutationOutcome {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct ConfigPayload {
-    pub config: ScienceConfig,
-    #[serde(default)]
-    pub config_path: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ReaderSourcePayload {
     pub ok: bool,
     #[serde(default)]
@@ -166,10 +159,4 @@ pub struct ScanItemWork {
     pub source_id: String,
     pub title: String,
     pub user_prompt: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct ArtifactListPayload {
-    pub source_id: String,
-    pub artifacts: Vec<ArtifactRecord>,
 }

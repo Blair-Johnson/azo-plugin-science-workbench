@@ -626,13 +626,11 @@ impl WorkbenchState {
 pub struct WorkerMeta {
     pub job_type: String, // "verify" | "ask"
     pub source_id: String,
-    pub source_label: String,
     pub notes: String,
     pub profile: String,
     pub buffer_kind: String,
     pub text_sha256: String,
     pub question_count: u64,
-    pub is_resume: bool,
     pub contract_seq: u64,
     pub summary: String,
     pub created_seq: u64,
@@ -644,7 +642,6 @@ impl SessionMetaCodec for WorkerMeta {
         let mut m = BTreeMap::new();
         m.insert("job_type".into(), json_str(&self.job_type));
         m.insert("source_id".into(), json_str(&self.source_id));
-        m.insert("source_label".into(), json_str(&self.source_label));
         if !self.notes.is_empty() {
             m.insert("notes".into(), json_str(&self.notes));
         }
@@ -659,9 +656,6 @@ impl SessionMetaCodec for WorkerMeta {
         }
         if self.question_count > 0 {
             m.insert("question_count".into(), json_u64(self.question_count));
-        }
-        if self.is_resume {
-            m.insert("is_resume".into(), JsonValue::Bool(true));
         }
         m.insert("contract_seq".into(), json_u64(self.contract_seq.max(1)));
         if !self.summary.is_empty() {
@@ -688,7 +682,6 @@ impl SessionMetaCodec for WorkerMeta {
                 .unwrap_or("verify")
                 .to_string(),
             source_id: str_field(v, "source_id"),
-            source_label: str_field(v, "source_label"),
             notes: str_field(v, "notes"),
             profile: str_field(v, "profile"),
             buffer_kind: str_field(v, "buffer_kind"),
@@ -697,10 +690,6 @@ impl SessionMetaCodec for WorkerMeta {
                 .get("question_count")
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(0),
-            is_resume: v
-                .get("is_resume")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false),
             contract_seq: v
                 .get("contract_seq")
                 .and_then(JsonValue::as_u64)
@@ -722,7 +711,6 @@ impl SessionMetaCodec for WorkerMeta {
 pub struct QueuedVerifierJob {
     pub job_id: String,
     pub source_id: String,
-    pub source_label: String,
     pub child_session_id: String,
     pub notes: String,
     pub profile: String,
@@ -735,7 +723,6 @@ impl QueuedVerifierJob {
         let mut m = BTreeMap::new();
         m.insert("job_id".into(), json_str(&self.job_id));
         m.insert("source_id".into(), json_str(&self.source_id));
-        m.insert("source_label".into(), json_str(&self.source_label));
         m.insert("child_session_id".into(), json_str(&self.child_session_id));
         if !self.notes.is_empty() {
             m.insert("notes".into(), json_str(&self.notes));
@@ -753,15 +740,9 @@ impl QueuedVerifierJob {
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let job_id = v.get("job_id")?.as_str()?.to_string();
         let source_id = str_field(v, "source_id");
-        let source_label = v
-            .get("source_label")
-            .and_then(JsonValue::as_str)
-            .map(String::from)
-            .unwrap_or_else(|| source_id.clone());
         Some(Self {
             job_id,
             source_id,
-            source_label,
             child_session_id: str_field(v, "child_session_id"),
             notes: str_field(v, "notes"),
             profile: str_field(v, "profile"),
@@ -780,7 +761,6 @@ pub struct WorkbenchJobsState {
     pub queued_verifiers: BTreeMap<String, QueuedVerifierJob>,
     pub scan_plans: BTreeMap<String, JsonValue>,
     pub scan_seq: u64,
-    pub pending_reader_reports: BTreeMap<String, String>,
 }
 
 impl WorkbenchJobsState {
@@ -840,16 +820,11 @@ impl WorkbenchJobsState {
         for (k, v) in &self.queued_verifiers {
             queued.insert(k.clone(), v.to_json());
         }
-        let mut reports = BTreeMap::new();
-        for (k, v) in &self.pending_reader_reports {
-            reports.insert(k.clone(), json_str(v));
-        }
         json_obj([
             ("ledger", self.ledger.to_json()),
             ("queued_verifiers", JsonValue::Object(queued)),
             ("scan_plans", JsonValue::Object(self.scan_plans.clone())),
             ("scan_seq", json_u64(self.scan_seq)),
-            ("pending_reader_reports", JsonValue::Object(reports)),
         ])
     }
 
@@ -879,16 +854,6 @@ impl WorkbenchJobsState {
             st.scan_plans = obj.clone();
         }
         st.scan_seq = v.get("scan_seq").and_then(JsonValue::as_u64).unwrap_or(0);
-        if let Some(obj) = v
-            .get("pending_reader_reports")
-            .and_then(JsonValue::as_object)
-        {
-            for (k, rv) in obj {
-                if let Some(s) = rv.as_str() {
-                    st.pending_reader_reports.insert(k.clone(), s.to_string());
-                }
-            }
-        }
         st
     }
 }
@@ -919,11 +884,6 @@ fn migrate_legacy_active_job(map_key: &str, jv: &JsonValue, st: &mut WorkbenchJo
         return;
     }
     let source_id = str_field(jv, "source_id");
-    let source_label = jv
-        .get("source_label")
-        .and_then(JsonValue::as_str)
-        .map(String::from)
-        .unwrap_or_else(|| source_id.clone());
     let child_session_id = str_field(jv, "child_session_id");
     let legacy_status = jv
         .get("status")
@@ -952,7 +912,6 @@ fn migrate_legacy_active_job(map_key: &str, jv: &JsonValue, st: &mut WorkbenchJo
             QueuedVerifierJob {
                 job_id,
                 source_id,
-                source_label,
                 child_session_id,
                 notes,
                 profile,
@@ -977,7 +936,6 @@ fn migrate_legacy_active_job(map_key: &str, jv: &JsonValue, st: &mut WorkbenchJo
     let meta = WorkerMeta {
         job_type,
         source_id,
-        source_label,
         notes,
         profile,
         buffer_kind: str_field(jv, "buffer_kind"),
@@ -986,10 +944,6 @@ fn migrate_legacy_active_job(map_key: &str, jv: &JsonValue, st: &mut WorkbenchJo
             .get("question_count")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0),
-        is_resume: jv
-            .get("is_resume")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false),
         contract_seq: jv
             .get("contract_seq")
             .and_then(JsonValue::as_u64)
@@ -1056,7 +1010,6 @@ impl PendingToolCall {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchRuntime {
     pub stopping: bool,
-    pub stopping_mode: Option<String>,
     pub mode: String,
     pub root_session_id: String,
     pub is_rlm_bridge: bool,
@@ -1165,9 +1118,6 @@ impl WorkbenchRuntime {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
         m.insert("stopping".into(), JsonValue::Bool(self.stopping));
-        if let Some(ref mode) = self.stopping_mode {
-            m.insert("stopping_mode".into(), json_str(mode));
-        }
         m.insert("mode".into(), json_str(&self.mode));
         m.insert("root_session_id".into(), json_str(&self.root_session_id));
         m.insert("is_rlm_bridge".into(), JsonValue::Bool(self.is_rlm_bridge));
@@ -1310,10 +1260,6 @@ impl WorkbenchRuntime {
     pub fn from_json(v: &JsonValue) -> Self {
         let mut rt = Self::default();
         rt.stopping = v.get("stopping").and_then(JsonValue::as_bool).unwrap_or(false);
-        rt.stopping_mode = v
-            .get("stopping_mode")
-            .and_then(JsonValue::as_str)
-            .map(String::from);
         rt.mode = str_field(v, "mode");
         rt.root_session_id = str_field(v, "root_session_id");
         rt.is_rlm_bridge = v

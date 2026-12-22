@@ -100,22 +100,6 @@ impl CitationBounds {
     }
 }
 
-pub fn uri_for_id(
-    token_id: &str,
-    source_ids: &BTreeSet<String>,
-    span_ids: &BTreeSet<String>,
-    note_ids: &BTreeSet<String>,
-) -> Option<String> {
-    uri_for_id_target_bounded(
-        token_id,
-        source_ids,
-        span_ids,
-        note_ids,
-        CitationBounds::exact(),
-        CitationTarget::Docked,
-    )
-}
-
 pub fn uri_for_id_target(
     token_id: &str,
     source_ids: &BTreeSet<String>,
@@ -860,23 +844,8 @@ pub fn transform_projected_item_bounded(
     json_str(expanded)
 }
 
-/// Batched fold handler for `l3.frontend.transform_projected_items` (Track A optimization:
-/// expands citations across the entire transcript in a single WASM FFI crossing).
-pub fn transform_projected_items_batch(
-    fold_env: &JsonValue,
-    source_ids: &BTreeSet<String>,
-    span_ids: &BTreeSet<String>,
-    note_ids: &BTreeSet<String>,
-) -> JsonValue {
-    transform_projected_items_batch_bounded(
-        fold_env,
-        source_ids,
-        span_ids,
-        note_ids,
-        CitationBounds::exact(),
-    )
-}
-
+/// Batched fold handler for `l3.frontend.transform_projected_items`: expands citations across
+/// the entire transcript in a single WASM FFI crossing.
 pub fn transform_projected_items_batch_bounded(
     fold_env: &JsonValue,
     source_ids: &BTreeSet<String>,

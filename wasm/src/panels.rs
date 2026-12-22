@@ -2637,10 +2637,6 @@ fn non_empty_opt(s: &str) -> Option<&str> {
     }
 }
 
-pub fn emit_panel_notice(panel_id: &str, text: &str) {
-    emit_panel_notice_with_severity(panel_id, text, "info");
-}
-
 pub fn emit_panel_notice_with_severity(panel_id: &str, text: &str, severity: &str) {
     let eff = Effect::notice(text, Some(severity), non_empty_opt(panel_id));
     let _ = ui::emit_effect(&eff);
@@ -4320,13 +4316,11 @@ mod tests {
                 meta: crate::state::WorkerMeta {
                     job_type: String::from("verify"),
                     source_id: String::from("src_02"),
-                    source_label: String::from("src_02"),
                     notes: String::new(),
                     profile: String::new(),
                     buffer_kind: String::new(),
                     text_sha256: String::new(),
                     question_count: 0,
-                    is_resume: false,
                     contract_seq: 1,
                     summary: String::new(),
                     created_seq: 1,

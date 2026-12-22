@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use regex::RegexBuilder;
 use science_core::model::{
-    ArtifactRecord, ArtifactRole, BlobStorageState, CorpusStats, DOWNGRADE_ELIGIBLE_STATUSES,
-    ReaderRunRecord, ResearchNoteRecord, SUBSTANTIVE_METADATA_FIELDS, ScienceConfig, SourceRecord,
-    SpanRecord, VerificationEvent, compute_access_tier, normalize_claim_status,
-    normalize_target_buffer, normalize_verification_status,
+    ArtifactRecord, ArtifactRole, BlobStorageState, DOWNGRADE_ELIGIBLE_STATUSES, ReaderRunRecord,
+    ResearchNoteRecord, ScienceConfig, SourceRecord, SpanRecord, VerificationEvent,
+    compute_access_tier, normalize_claim_status, normalize_target_buffer,
+    normalize_verification_status,
 };
 use science_core::normalize::{
     clean_local_path, count_lines, extract_referenced_ids, extract_source_arxiv_id,
@@ -3190,9 +3190,4 @@ pub fn handle_finalize_scan(
         "summary": summary,
         "panel_snapshot": panel_snapshot,
     }))
-}
-
-#[allow(dead_code)]
-fn _unused_stats(_: CorpusStats, _: &[&str]) {
-    let _ = SUBSTANTIVE_METADATA_FIELDS;
 }

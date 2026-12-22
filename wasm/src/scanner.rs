@@ -2,7 +2,7 @@
 
 //! Two-phase (`plan_id` dry-run -> execute) single-abstract-per-call scanner.
 //!
-//! Architecture upgrades (Track B):
+//! Architecture:
 //! - Frozen plan targets and per-item results live in SQLite (`scan_plans` / `scan_items`),
 //!   keeping `SLICE_JOBS` and `SLICE_RUNTIME` at O(concurrency) (<4 KB even for 50k sources).
 //! - Every `l1.llm.finished` response is validated **synchronously inside WASM** via
@@ -650,18 +650,7 @@ pub fn handle_scan_plan_io(op_id_str: &str, frame: &JsonValue, rt: &mut Workbenc
             ("schema", res.get("schema").cloned().unwrap_or(JsonValue::Null)),
         ]),
     );
-    while jobs.scan_plans.len() > MAX_STORED_PLANS {
-        if let Some(oldest) = jobs
-            .scan_plans
-            .iter()
-            .min_by_key(|(_, v)| v.get("saved_seq").and_then(JsonValue::as_u64).unwrap_or(0))
-            .map(|(k, _)| k.clone())
-        {
-            jobs.scan_plans.remove(&oldest);
-        } else {
-            break;
-        }
-    }
+    jobs.prune_scan_plans(MAX_STORED_PLANS);
     jobs.save();
     put_scratch_buffer(&format!("scan_plan_{plan_id}"), preview, "science://scan_plan");
     rt.save();

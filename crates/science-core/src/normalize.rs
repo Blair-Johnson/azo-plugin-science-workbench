@@ -103,10 +103,6 @@ pub fn span_buffer_id(span_id: &str) -> String {
     format!("scispan_{span_id}")
 }
 
-pub fn note_buffer_id(note_id: &str) -> String {
-    format!("scinote_{note_id}")
-}
-
 /// Canonicalizes a DOI string: strips URL/prefix wrappers repeatedly and lowercases.
 pub fn normalize_doi(raw: &str) -> String {
     let mut s = raw.trim().to_string();

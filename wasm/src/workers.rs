@@ -712,7 +712,6 @@ fn handle_verify_acquire_result(
                 QueuedVerifierJob {
                     job_id: job_id.to_string(),
                     source_id: source_id.to_string(),
-                    source_label: source_id.to_string(),
                     child_session_id: child_sid.to_string(),
                     notes: notes.to_string(),
                     profile: profile.to_string(),
@@ -850,13 +849,11 @@ fn launch_verifier_with_source(
     let meta = WorkerMeta {
         job_type: String::from("verify"),
         source_id: source_id.to_string(),
-        source_label: source_id.to_string(),
         notes: notes.to_string(),
         profile: profile.to_string(),
         buffer_kind: String::new(),
         text_sha256: String::new(),
         question_count: 0,
-        is_resume: false,
         contract_seq: 1,
         summary: format!("Verifying [{source_id}]..."),
         created_seq,
@@ -1367,13 +1364,11 @@ pub fn handle_ask_prepare_io(
     let worker_meta = WorkerMeta {
         job_type: String::from("ask"),
         source_id: source_id.to_string(),
-        source_label: source_id.to_string(),
         notes: String::new(),
         profile: profile.to_string(),
         buffer_kind: buffer_kind.to_string(),
         text_sha256: text_sha.to_string(),
         question_count: questions.len() as u64,
-        is_resume,
         contract_seq,
         summary: format!("Reading [{source_id}] ({} question(s))...", questions.len()),
         created_seq: st.job_seq,
@@ -1499,7 +1494,7 @@ pub fn handle_managed_session_io(
     rt: &mut WorkbenchRuntime,
 ) -> bool {
     let mut jobs = WorkbenchJobsState::load();
-    let Ok(Some(event)) = jobs.ledger.on_io(effect_id, op_id, frame) else {
+    let Ok(Some(event)) = jobs.ledger.on_io_json(effect_id, op_id, frame) else {
         return false;
     };
     handle_managed_events(&mut jobs, vec![event], rt);
@@ -2726,7 +2721,6 @@ mod tests {
         WorkerMeta {
             job_type: String::from(job_type),
             source_id: String::from(source_id),
-            source_label: String::from(source_id),
             notes: String::new(),
             profile: String::from("fast"),
             buffer_kind: if job_type == "ask" {
@@ -2740,7 +2734,6 @@ mod tests {
                 String::new()
             },
             question_count: if job_type == "ask" { 2 } else { 0 },
-            is_resume: false,
             contract_seq: 1,
             summary: format!("Working on [{source_id}]"),
             created_seq: 1,
@@ -2878,13 +2871,11 @@ mod tests {
         assert_eq!(r4.meta.buffer_kind, "fulltext");
         assert_eq!(r4.meta.text_sha256, "abc123");
         assert_eq!(r4.meta.question_count, 3);
-        assert!(r4.meta.is_resume);
         assert_eq!(r4.meta.contract_seq, 2);
         assert_eq!(r4.meta.finished_seq, Some(5));
 
         assert_eq!(jobs.scan_seq, 7);
         assert_eq!(jobs.scan_plans.len(), 1);
-        assert_eq!(jobs.pending_reader_reports.get("k").map(String::as_str), Some("v"));
 
         // New format roundtrips losslessly
         let roundtripped = WorkbenchJobsState::from_json(&jobs.to_json());
@@ -3114,7 +3105,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Live `ms.session.run` ops in `ledger` are guarded by Part I's `ReloadGuard`,
+        // Live `ms.session.run` ops in `ledger` are guarded by the host's `ReloadGuard`,
         // so `collect_required_reload_tags` stays empty when only ledger runs exist.
         start_test_run(
             &mut jobs,
@@ -3137,7 +3128,6 @@ mod tests {
             QueuedVerifierJob {
                 job_id: String::from("sciver_q1"),
                 source_id: String::from("src_02"),
-                source_label: String::from("src_02"),
                 child_session_id: String::from("verif_q1"),
                 notes: String::new(),
                 profile: String::new(),
@@ -3174,7 +3164,6 @@ mod tests {
             QueuedVerifierJob {
                 job_id: String::from("sciver_002"),
                 source_id: String::from("src_02"),
-                source_label: String::from("src_02"),
                 child_session_id: String::from("verif_002"),
                 notes: String::new(),
                 profile: String::new(),
@@ -3289,7 +3278,6 @@ mod tests {
             QueuedVerifierJob {
                 job_id: String::from("sciver_ok"),
                 source_id: String::from("src_ok"),
-                source_label: String::from("src_ok"),
                 child_session_id: String::from("verif_ok"),
                 notes: String::new(),
                 profile: String::new(),
@@ -3302,7 +3290,6 @@ mod tests {
             QueuedVerifierJob {
                 job_id: String::from("sciver_local_missing"),
                 source_id: String::from("src_gone"),
-                source_label: String::from("src_gone"),
                 child_session_id: String::from("verif_gone"),
                 notes: String::new(),
                 profile: String::new(),
