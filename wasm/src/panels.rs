@@ -253,14 +253,7 @@ fn span_buffer_id(sp_id: &str) -> String {
 }
 
 fn active_worker_count(jobs: &WorkbenchJobsState) -> usize {
-    jobs.active_jobs
-        .values()
-        .filter(|rec| {
-            rec.job_type != "interactive"
-                && rec.job_type != "interactive_reader"
-                && (rec.is_active() || rec.status == "spawning")
-        })
-        .count()
+    jobs.ledger.active_count() + jobs.queued_verifiers.len()
 }
 
 pub fn header_badge_summary(stats: &CorpusStats, jobs: &WorkbenchJobsState) -> String {
@@ -4312,51 +4305,33 @@ mod tests {
         let raw = sample_snapshot_json();
         let snap = PanelSnapshot::from_json(&raw, "scaling-2026");
         let mut jobs = WorkbenchJobsState::default();
-        jobs.active_jobs.insert(
+        jobs.ledger.runs.insert(
             String::from("sciver_1"),
-            crate::state::WorkerJobRecord {
-                job_id: String::from("sciver_1"),
-                job_type: String::from("verify"),
-                source_id: String::from("src_02"),
-                source_label: String::from("src_02"),
-                child_session_id: String::from("child_1"),
-                status: String::from("running"),
-                notes: String::new(),
-                profile: String::new(),
-                buffer_kind: String::new(),
-                text_sha256: String::new(),
-                question_count: 0,
-                is_resume: false,
-                contract_seq: 1,
-                active_op_id: None,
-                summary: String::new(),
-                error: String::new(),
-                created_seq: 1,
-                finished_seq: None,
-            },
-        );
-        // Interactive reader must NOT count as active background worker in badge
-        jobs.active_jobs.insert(
-            String::from("sciread_int"),
-            crate::state::WorkerJobRecord {
-                job_id: String::from("sciread_int"),
-                job_type: String::from("interactive"),
-                source_id: String::from("src_01"),
-                source_label: String::from("src_01"),
-                child_session_id: String::from("child_2"),
-                status: String::from("running"),
-                notes: String::new(),
-                profile: String::new(),
-                buffer_kind: String::new(),
-                text_sha256: String::new(),
-                question_count: 0,
-                is_resume: false,
-                contract_seq: 1,
-                active_op_id: None,
-                summary: String::new(),
-                error: String::new(),
-                created_seq: 2,
-                finished_seq: None,
+            azo_plugin_sdk::sessions::ManagedRun {
+                handle: String::from("sciver_1"),
+                session_id: String::from("child_1"),
+                placement: None,
+                op_id: None,
+                status: azo_plugin_sdk::sessions::RunStatus::Running,
+                last_event_seq: 0,
+                exit_reason: None,
+                error: None,
+                persisted: false,
+                meta: crate::state::WorkerMeta {
+                    job_type: String::from("verify"),
+                    source_id: String::from("src_02"),
+                    source_label: String::from("src_02"),
+                    notes: String::new(),
+                    profile: String::new(),
+                    buffer_kind: String::new(),
+                    text_sha256: String::new(),
+                    question_count: 0,
+                    is_resume: false,
+                    contract_seq: 1,
+                    summary: String::new(),
+                    created_seq: 1,
+                    finished_seq: None,
+                },
             },
         );
 

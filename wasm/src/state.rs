@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use azo_plugin_sdk::{
-    JsonValue, json_i64, json_obj, json_str, json_u64, query_json, session_id, state_get_json,
-    state_put_json,
+    JsonValue, UniqueId, json_i64, json_obj, json_str, json_u64, query_json, session_id,
+    sessions::{ManagedRun, ManagedSessionLedger, RunStatus, SessionMetaCodec},
+    state_get_json, state_put_json,
 };
 
 // --- Slice IDs ---
@@ -619,14 +620,13 @@ impl WorkbenchState {
 
 // --- Durable Slice 2: `science_workbench.jobs` (`on_fork: "reset"`) ---
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkerJobRecord {
-    pub job_id: String,
-    pub job_type: String, // "verify" | "ask" | "interactive"
+/// Typed durable metadata stored per owned `ms.session.run` worker inside
+/// [`ManagedSessionLedger<WorkerMeta>`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkerMeta {
+    pub job_type: String, // "verify" | "ask"
     pub source_id: String,
     pub source_label: String,
-    pub child_session_id: String,
-    pub status: String, // "queued" | "launching" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "orphaned"
     pub notes: String,
     pub profile: String,
     pub buffer_kind: String,
@@ -634,48 +634,39 @@ pub struct WorkerJobRecord {
     pub question_count: u64,
     pub is_resume: bool,
     pub contract_seq: u64,
-    pub active_op_id: Option<String>,
     pub summary: String,
-    pub error: String,
     pub created_seq: u64,
     pub finished_seq: Option<u64>,
 }
 
-impl WorkerJobRecord {
-    pub fn is_active(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "queued" | "launching" | "running" | "cancelling"
-        )
-    }
-
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "completed" | "failed" | "cancelled" | "orphaned"
-        )
-    }
-
-    pub fn to_json(&self) -> JsonValue {
+impl SessionMetaCodec for WorkerMeta {
+    fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("job_id".into(), json_str(&self.job_id));
         m.insert("job_type".into(), json_str(&self.job_type));
         m.insert("source_id".into(), json_str(&self.source_id));
         m.insert("source_label".into(), json_str(&self.source_label));
-        m.insert("child_session_id".into(), json_str(&self.child_session_id));
-        m.insert("status".into(), json_str(&self.status));
-        m.insert("notes".into(), json_str(&self.notes));
-        m.insert("profile".into(), json_str(&self.profile));
-        m.insert("buffer_kind".into(), json_str(&self.buffer_kind));
-        m.insert("text_sha256".into(), json_str(&self.text_sha256));
-        m.insert("question_count".into(), json_u64(self.question_count));
-        m.insert("is_resume".into(), JsonValue::Bool(self.is_resume));
-        m.insert("contract_seq".into(), json_u64(self.contract_seq.max(1)));
-        if let Some(ref op) = self.active_op_id {
-            m.insert("active_op_id".into(), json_str(op));
+        if !self.notes.is_empty() {
+            m.insert("notes".into(), json_str(&self.notes));
         }
-        m.insert("summary".into(), json_str(&self.summary));
-        m.insert("error".into(), json_str(&self.error));
+        if !self.profile.is_empty() {
+            m.insert("profile".into(), json_str(&self.profile));
+        }
+        if !self.buffer_kind.is_empty() {
+            m.insert("buffer_kind".into(), json_str(&self.buffer_kind));
+        }
+        if !self.text_sha256.is_empty() {
+            m.insert("text_sha256".into(), json_str(&self.text_sha256));
+        }
+        if self.question_count > 0 {
+            m.insert("question_count".into(), json_u64(self.question_count));
+        }
+        if self.is_resume {
+            m.insert("is_resume".into(), JsonValue::Bool(true));
+        }
+        m.insert("contract_seq".into(), json_u64(self.contract_seq.max(1)));
+        if !self.summary.is_empty() {
+            m.insert("summary".into(), json_str(&self.summary));
+        }
         m.insert("created_seq".into(), json_u64(self.created_seq));
         if let Some(fs) = self.finished_seq {
             m.insert("finished_seq".into(), json_u64(fs));
@@ -683,54 +674,25 @@ impl WorkerJobRecord {
         JsonValue::Object(m)
     }
 
-    pub fn from_json(v: &JsonValue) -> Option<Self> {
-        Some(Self {
-            job_id: v.get("job_id")?.as_str()?.to_string(),
+    fn from_json(v: &JsonValue) -> Result<Self, String> {
+        if matches!(v, JsonValue::Null) {
+            return Ok(Self::default());
+        }
+        if v.as_object().is_none() {
+            return Err(String::from("WorkerMeta must be a JSON object"));
+        }
+        Ok(Self {
             job_type: v
                 .get("job_type")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("verify")
                 .to_string(),
-            source_id: v
-                .get("source_id")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            source_label: v
-                .get("source_label")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            child_session_id: v
-                .get("child_session_id")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            status: v
-                .get("status")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("running")
-                .to_string(),
-            notes: v
-                .get("notes")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            profile: v
-                .get("profile")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            buffer_kind: v
-                .get("buffer_kind")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("fulltext")
-                .to_string(),
-            text_sha256: v
-                .get("text_sha256")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
+            source_id: str_field(v, "source_id"),
+            source_label: str_field(v, "source_label"),
+            notes: str_field(v, "notes"),
+            profile: str_field(v, "profile"),
+            buffer_kind: str_field(v, "buffer_kind"),
+            text_sha256: str_field(v, "text_sha256"),
             question_count: v
                 .get("question_count")
                 .and_then(JsonValue::as_u64)
@@ -744,29 +706,78 @@ impl WorkerJobRecord {
                 .and_then(JsonValue::as_u64)
                 .unwrap_or(1)
                 .max(1),
-            active_op_id: v
-                .get("active_op_id")
-                .and_then(JsonValue::as_str)
-                .map(String::from),
-            summary: v
-                .get("summary")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            error: v
-                .get("error")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string(),
-            created_seq: v.get("created_seq").and_then(JsonValue::as_u64).unwrap_or(0),
+            summary: str_field(v, "summary"),
+            created_seq: v
+                .get("created_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
             finished_seq: v.get("finished_seq").and_then(JsonValue::as_u64),
+        })
+    }
+}
+
+/// Pre-launch verifier job waiting in the SQLite `verifier_pool` FIFO queue before
+/// `ms.session.run` is submitted and tracked in [`WorkbenchJobsState::ledger`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedVerifierJob {
+    pub job_id: String,
+    pub source_id: String,
+    pub source_label: String,
+    pub child_session_id: String,
+    pub notes: String,
+    pub profile: String,
+    pub summary: String,
+    pub created_seq: u64,
+}
+
+impl QueuedVerifierJob {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("job_id".into(), json_str(&self.job_id));
+        m.insert("source_id".into(), json_str(&self.source_id));
+        m.insert("source_label".into(), json_str(&self.source_label));
+        m.insert("child_session_id".into(), json_str(&self.child_session_id));
+        if !self.notes.is_empty() {
+            m.insert("notes".into(), json_str(&self.notes));
+        }
+        if !self.profile.is_empty() {
+            m.insert("profile".into(), json_str(&self.profile));
+        }
+        if !self.summary.is_empty() {
+            m.insert("summary".into(), json_str(&self.summary));
+        }
+        m.insert("created_seq".into(), json_u64(self.created_seq));
+        JsonValue::Object(m)
+    }
+
+    pub fn from_json(v: &JsonValue) -> Option<Self> {
+        let job_id = v.get("job_id")?.as_str()?.to_string();
+        let source_id = str_field(v, "source_id");
+        let source_label = v
+            .get("source_label")
+            .and_then(JsonValue::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| source_id.clone());
+        Some(Self {
+            job_id,
+            source_id,
+            source_label,
+            child_session_id: str_field(v, "child_session_id"),
+            notes: str_field(v, "notes"),
+            profile: str_field(v, "profile"),
+            summary: str_field(v, "summary"),
+            created_seq: v
+                .get("created_seq")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
         })
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkbenchJobsState {
-    pub active_jobs: BTreeMap<String, WorkerJobRecord>,
+    pub ledger: ManagedSessionLedger<WorkerMeta>,
+    pub queued_verifiers: BTreeMap<String, QueuedVerifierJob>,
     pub scan_plans: BTreeMap<String, JsonValue>,
     pub scan_seq: u64,
     pub pending_reader_reports: BTreeMap<String, String>,
@@ -785,19 +796,24 @@ impl WorkbenchJobsState {
 
     pub fn prune_terminal_jobs(&mut self) {
         let mut terminal: Vec<(String, u64)> = self
-            .active_jobs
+            .ledger
+            .runs()
             .iter()
-            .filter(|(_, rec)| rec.is_terminal())
-            .map(|(k, rec)| (k.clone(), rec.finished_seq.unwrap_or(rec.created_seq)))
+            .filter(|(_, run)| run.status.is_terminal())
+            .map(|(k, run)| (k.clone(), run.meta.finished_seq.unwrap_or(run.meta.created_seq)))
             .collect();
         if terminal.len() <= MAX_TERMINAL_JOBS {
             return;
         }
         terminal.sort_by_key(|(_, seq)| *seq);
         let remove_count = terminal.len() - MAX_TERMINAL_JOBS;
-        for (jid, _) in terminal.into_iter().take(remove_count) {
-            self.active_jobs.remove(&jid);
-        }
+        let to_drop: BTreeSet<String> = terminal
+            .into_iter()
+            .take(remove_count)
+            .map(|(jid, _)| jid)
+            .collect();
+        self.ledger
+            .prune_terminal(|run| !to_drop.contains(&run.handle));
     }
 
     pub fn prune_scan_plans(&mut self, max_plans: usize) {
@@ -819,40 +835,44 @@ impl WorkbenchJobsState {
         }
     }
 
-    pub fn active_jobs_panel_map(&self) -> JsonValue {
-        let mut map = BTreeMap::new();
-        for (jid, rec) in &self.active_jobs {
-            if rec.is_active() {
-                map.insert(jid.clone(), rec.to_json());
-            }
-        }
-        JsonValue::Object(map)
-    }
-
     pub fn to_json(&self) -> JsonValue {
-        let mut jobs = BTreeMap::new();
-        for (k, v) in &self.active_jobs {
-            jobs.insert(k.clone(), v.to_json());
+        let mut queued = BTreeMap::new();
+        for (k, v) in &self.queued_verifiers {
+            queued.insert(k.clone(), v.to_json());
         }
         let mut reports = BTreeMap::new();
         for (k, v) in &self.pending_reader_reports {
             reports.insert(k.clone(), json_str(v));
         }
         json_obj([
-            ("active_jobs", JsonValue::Object(jobs)),
+            ("ledger", self.ledger.to_json()),
+            ("queued_verifiers", JsonValue::Object(queued)),
             ("scan_plans", JsonValue::Object(self.scan_plans.clone())),
             ("scan_seq", json_u64(self.scan_seq)),
             ("pending_reader_reports", JsonValue::Object(reports)),
         ])
     }
 
+    /// Decodes `WorkbenchJobsState` from JSON, including backward-compatible migration of legacy
+    /// `"active_jobs"` entries from pre-`ManagedSessionLedger` saved sessions.
     pub fn from_json(v: &JsonValue) -> Self {
         let mut st = Self::default();
+        if let Some(lv) = v.get("ledger")
+            && let Ok(ledger) = ManagedSessionLedger::from_json(lv)
+        {
+            st.ledger = ledger;
+        }
+        if let Some(obj) = v.get("queued_verifiers").and_then(JsonValue::as_object) {
+            for (k, qv) in obj {
+                if let Some(q) = QueuedVerifierJob::from_json(qv) {
+                    st.queued_verifiers.insert(k.clone(), q);
+                }
+            }
+        }
+        // Backward-compatible migration of legacy `"active_jobs"` saved-session format.
         if let Some(obj) = v.get("active_jobs").and_then(JsonValue::as_object) {
             for (k, jv) in obj {
-                if let Some(rec) = WorkerJobRecord::from_json(jv) {
-                    st.active_jobs.insert(k.clone(), rec);
-                }
+                migrate_legacy_active_job(k, jv, &mut st);
             }
         }
         if let Some(obj) = v.get("scan_plans").and_then(JsonValue::as_object) {
@@ -871,6 +891,130 @@ impl WorkbenchJobsState {
         }
         st
     }
+}
+
+fn migrate_legacy_active_job(map_key: &str, jv: &JsonValue, st: &mut WorkbenchJobsState) {
+    if jv.as_object().is_none() {
+        return;
+    }
+    let job_id = jv
+        .get("job_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(map_key)
+        .to_string();
+    if job_id.is_empty()
+        || st.ledger.runs.contains_key(&job_id)
+        || st.queued_verifiers.contains_key(&job_id)
+    {
+        return;
+    }
+    let job_type = jv
+        .get("job_type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("verify")
+        .to_string();
+    // Interactive readers are detached peer sessions (`ms.session.spawn`), not managed runs.
+    if matches!(job_type.as_str(), "interactive" | "interactive_reader") {
+        return;
+    }
+    let source_id = str_field(jv, "source_id");
+    let source_label = jv
+        .get("source_label")
+        .and_then(JsonValue::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| source_id.clone());
+    let child_session_id = str_field(jv, "child_session_id");
+    let legacy_status = jv
+        .get("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("running");
+    let active_op_id = jv
+        .get("active_op_id")
+        .and_then(JsonValue::as_str)
+        .and_then(UniqueId::from_wire);
+    let notes = str_field(jv, "notes");
+    let profile = str_field(jv, "profile");
+    let summary = str_field(jv, "summary");
+    let created_seq = jv
+        .get("created_seq")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+
+    // Only pre-launch queued verifiers migrate into `queued_verifiers`.
+    // Legacy `launching` verifiers (even with `active_op_id == None`) already acquired a
+    // `verifier_pool` slot, so migrate them into `ledger` as `RunStatus::Running` (`op_id: None`)
+    // so `SessionStarted(Restored)` -> `ledger.reconcile_with_ops` settles them to `Orphaned`,
+    // releasing the SQLite slot and resetting source status to `unverified`.
+    if job_type == "verify" && legacy_status == "queued" {
+        st.queued_verifiers.insert(
+            job_id.clone(),
+            QueuedVerifierJob {
+                job_id,
+                source_id,
+                source_label,
+                child_session_id,
+                notes,
+                profile,
+                summary,
+                created_seq,
+            },
+        );
+        return;
+    }
+
+    let status = match legacy_status {
+        "running" | "launching" => RunStatus::Running,
+        "cancelling" => RunStatus::Cancelling,
+        "completed" => RunStatus::Completed,
+        "exited" => RunStatus::Exited,
+        "failed" => RunStatus::Failed,
+        "cancelled" => RunStatus::Cancelled,
+        "orphaned" => RunStatus::Orphaned,
+        _ => RunStatus::Orphaned,
+    };
+    let error = str_field(jv, "error");
+    let meta = WorkerMeta {
+        job_type,
+        source_id,
+        source_label,
+        notes,
+        profile,
+        buffer_kind: str_field(jv, "buffer_kind"),
+        text_sha256: str_field(jv, "text_sha256"),
+        question_count: jv
+            .get("question_count")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0),
+        is_resume: jv
+            .get("is_resume")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        contract_seq: jv
+            .get("contract_seq")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(1)
+            .max(1),
+        summary,
+        created_seq,
+        finished_seq: jv.get("finished_seq").and_then(JsonValue::as_u64),
+    };
+    st.ledger.next_seq = st.ledger.next_seq.max(created_seq);
+    st.ledger.runs.insert(
+        job_id.clone(),
+        ManagedRun {
+            handle: job_id,
+            session_id: child_session_id,
+            placement: None,
+            op_id: active_op_id,
+            status,
+            last_event_seq: 0,
+            exit_reason: None,
+            error: if error.is_empty() { None } else { Some(error) },
+            persisted: false,
+            meta,
+        },
+    );
 }
 
 // --- Ephemeral Slice 3: `science_workbench.runtime` (`durable: false`) ---

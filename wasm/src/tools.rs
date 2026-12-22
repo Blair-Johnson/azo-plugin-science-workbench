@@ -1347,13 +1347,13 @@ pub fn resolve_reader_parent_and_root_sids() -> (String, String) {
             );
         }
     }
-    // 3. Check subagent.contract param (JSON or legacy binary)
+    // 3. Check subagent.contract param
     if let Some(b64) = meta
         .get("params")
-        .and_then(|p| p.get(crate::subagent_wire::PARAM_KEY_SUBAGENT_CONTRACT))
+        .and_then(|p| p.get(azo_plugin_sdk::subagent::PARAM_KEY_SUBAGENT_CONTRACT))
         .and_then(JsonValue::as_str)
         && let Ok(bytes) = azo_plugin_sdk::decode_base64(b64)
-        && let Ok(contract) = crate::subagent_wire::decode_child_contract(&bytes)
+        && let Ok(contract) = azo_plugin_sdk::subagent::ChildContract::from_json_bytes(&bytes)
     {
         let p = contract.parent_session_id;
         let r = contract.root_session_id;
